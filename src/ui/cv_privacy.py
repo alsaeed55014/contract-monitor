@@ -1472,6 +1472,129 @@ def remove_emails_and_phones_from_text(text):
 
     return cleaned, phones_found, emails_found, labels_found
 
+def _detect_sensitive_boxes_from_ocr_words(boxes):
+    """
+    Detect sensitive bounding boxes (emails, phones, labels) from OCR word boxes.
+    Same logic as the image-cleaning path. Returns (sensitive_boxes, phones_found, emails_found).
+    """
+    sensitive_boxes = []
+    phones_found = []
+    emails_found = []
+    labels_found = []
+
+    # ── Pass 1: Line-level detection ──
+    line_to_words = {}
+    for w in boxes:
+        line_key = w.get('line', '').strip()
+        if line_key:
+            line_to_words.setdefault(line_key, []).append(w)
+
+    line_has_sensitive = set()
+    for line_text, line_words in line_to_words.items():
+        # Email on line
+        if re.findall(EMAIL_PATTERN, line_text):
+            line_has_sensitive.add(line_text)
+            for em in re.findall(EMAIL_PATTERN, line_text):
+                if em not in emails_found:
+                    emails_found.append(em)
+            continue
+        # Phone on line
+        for pat in PHONE_PATTERNS:
+            if re.findall(pat, line_text):
+                line_has_sensitive.add(line_text)
+                for ph in re.findall(pat, line_text):
+                    if ph not in phones_found:
+                        phones_found.append(ph)
+                break
+
+    # Mark ALL words on sensitive lines for redaction
+    for w in boxes:
+        if w.get('line', '').strip() in line_has_sensitive:
+            if w not in sensitive_boxes:
+                sensitive_boxes.append(w)
+
+    # ── Pass 2: Per-word checks (labels, digit fallback, remaining) ──
+    for w in boxes:
+        if w in sensitive_boxes:
+            continue
+        txt = w.get('text', '').strip()
+
+        # Check phone by digit sequence (fallback for fragmented OCR)
+        txt_digits = re.sub(r'\D', '', txt)
+        if len(txt_digits) >= 6:
+            for kp in phones_found:
+                kp_digits = re.sub(r'\D', '', kp)
+                if kp_digits and (kp_digits in txt_digits or txt_digits in kp_digits):
+                    sensitive_boxes.append(w)
+                    break
+        if w in sensitive_boxes:
+            continue
+
+        # Check labels
+        for lab_pat in LABEL_PATTERNS:
+            if re.search(lab_pat, txt, re.IGNORECASE):
+                sensitive_boxes.append(w)
+                labels_found.append(txt)
+                break
+
+    # ── Pass 3: Fallback ──
+    if not sensitive_boxes and (phones_found or emails_found):
+        for w in boxes:
+            txt = w.get('text', '').strip()
+            line = w.get('line', '').strip()
+            combined = (txt + ' ' + line).strip()
+
+            # Any box containing '@' → likely part of an email
+            if '@' in combined:
+                if w not in sensitive_boxes:
+                    sensitive_boxes.append(w)
+                continue
+
+            # Any box with 7+ digits matching a known phone
+            combined_digits = re.sub(r'\D', '', combined)
+            if len(combined_digits) >= 7:
+                for kp in phones_found:
+                    kp_digits = re.sub(r'\D', '', kp)
+                    if kp_digits and kp_digits in combined_digits:
+                        if w not in sensitive_boxes:
+                            sensitive_boxes.append(w)
+                        break
+
+    return sensitive_boxes, phones_found, emails_found
+
+
+def _redact_pdf_pages_as_images(doc, sensitive_boxes_per_page):
+    """
+    Redact sensitive boxes on each page of an image-based PDF by rendering pages
+    to images, masking sensitive regions, and rebuilding a new PDF.
+    Returns new PDF bytes.
+    """
+    import fitz as fitz_module
+    new_doc = fitz_module.open()
+
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        # Render page to image at 150 DPI
+        mat = fitz_module.Matrix(150 / 72, 150 / 72)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        img_bytes = pix.tobytes("png")
+
+        # Redact sensitive boxes using the image redactor
+        cleaned_img_bytes, cleaned_pdf_bytes = redact_image_sensitive_data(
+            img_bytes, sensitive_boxes_per_page[page_num], file_ext="png"
+        )
+
+        # Insert the cleaned page image into the new PDF (fit to page rect)
+        new_page = new_doc.new_page(width=page.rect.width, height=page.rect.height)
+        new_page.insert_image(new_page.rect, stream=cleaned_img_bytes)
+
+    output = io.BytesIO()
+    new_doc.save(output, garbage=4, deflate=True)
+    new_doc.close()
+    output.seek(0)
+    return output.read()
+
+
 def clean_pdf_preserve_format(pdf_bytes):
     """Remove emails and phone numbers from PDF while preserving images, fonts, layout, and formatting.
     Returns cleaned PDF bytes."""
@@ -1482,6 +1605,7 @@ def clean_pdf_preserve_format(pdf_bytes):
     total_emails = 0
     total_phones = 0
 
+    # ── Pass 1: Text-based redaction (native PDF text layer) ──
     for page_num in range(len(doc)):
         page = doc[page_num]
 
@@ -1545,6 +1669,51 @@ def clean_pdf_preserve_format(pdf_bytes):
         for page_num in range(len(doc)):
             page = doc[page_num]
             page.apply_redactions()
+
+    # ── Pass 2: Image-based PDF fallback (scanned PDF with no text layer) ──
+    if total_emails == 0 and total_phones == 0:
+        # Check whether any page has extractable text
+        has_any_text = False
+        for page_num in range(len(doc)):
+            if doc[page_num].get_text().strip():
+                has_any_text = True
+                break
+
+        if not has_any_text:
+            try:
+                sensitive_boxes_per_page = []
+                ocr_phones_all = []
+                ocr_emails_all = []
+
+                for page_num in range(len(doc)):
+                    page = doc[page_num]
+                    # Render page to image at 150 DPI
+                    mat = fitz_module.Matrix(150 / 72, 150 / 72)
+                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                    img_bytes = pix.tobytes("png")
+
+                    # OCR to get words with bounding boxes
+                    ocr_res = extract_text_and_boxes_from_image(img_bytes, f"page_{page_num}.png")
+                    boxes = ocr_res.get('words', [])
+
+                    # Detect sensitive boxes using shared OCR detection logic
+                    sensitive_boxes, phones_found, emails_found = _detect_sensitive_boxes_from_ocr_words(boxes)
+
+                    sensitive_boxes_per_page.append(sensitive_boxes)
+                    ocr_phones_all.extend(phones_found)
+                    ocr_emails_all.extend(emails_found)
+
+                total_phones = len(set(ocr_phones_all))
+                total_emails = len(set(ocr_emails_all))
+
+                # Redact sensitive boxes on each page image and rebuild PDF
+                if total_emails > 0 or total_phones > 0:
+                    redacted_pdf_bytes = _redact_pdf_pages_as_images(doc, sensitive_boxes_per_page)
+                    doc.close()
+                    return redacted_pdf_bytes, total_emails, total_phones
+
+            except Exception as e:
+                print(f"OCR fallback for image-based PDF failed: {e}")
 
     output = io.BytesIO()
     doc.save(output, garbage=4, deflate=True)
@@ -2030,7 +2199,10 @@ def render_cv_privacy_cleaner_content():
                             c_txt, _, _, l_found = remove_emails_and_phones_from_text(st.session_state.get('cv_original_text', ''))
                             st.session_state.cv_cleaned_text = c_txt
                             st.session_state.cv_labels_count = len(l_found)
-                            st.success(t("cv_cleaned_success", lang))
+                            if email_count > 0 or phone_count > 0:
+                                st.success(t("cv_cleaned_success", lang))
+                            else:
+                                st.info("ℹ️ " + ("لم يتم العثور على أرقام هواتف أو إيميلات في الملف" if is_ar else "No phone numbers or emails found in the file"))
                         except Exception as e:
                             st.error("خطأ في تنظيف PDF: " + str(e) if is_ar else "Error cleaning PDF: " + str(e))
 
@@ -2160,7 +2332,10 @@ def render_cv_privacy_cleaner_content():
                         st.session_state.cv_emails_count = len(set(emails_found))
                         st.session_state.cv_labels_count = len(set(labels_found))
 
-                        st.success(t("cv_cleaned_success", lang))
+                        if st.session_state.cv_phones_count > 0 or st.session_state.cv_emails_count > 0:
+                            st.success(t("cv_cleaned_success", lang))
+                        else:
+                            st.info("ℹ️ " + ("لم يتم العثور على أرقام هواتف أو إيميلات في الملف" if is_ar else "No phone numbers or emails found in the file"))
                     except Exception as e:
                         st.error(f"خطأ أثناء تنظيف الصورة: {str(e)}" if is_ar else f"Error cleaning image: {str(e)}")
 
@@ -2170,7 +2345,10 @@ def render_cv_privacy_cleaner_content():
                     st.session_state.cv_phones_count = len(phones)
                     st.session_state.cv_emails_count = len(emails)
                     st.session_state.cv_labels_count = len(labels)
-                    st.success(t("cv_cleaned_success", lang))
+                    if len(phones) > 0 or len(emails) > 0:
+                        st.success(t("cv_cleaned_success", lang))
+                    else:
+                        st.info("ℹ️ " + ("لم يتم العثور على أرقام هواتف أو إيميلات في الملف" if is_ar else "No phone numbers or emails found in the file"))
                 else:
                     st.warning("الرجاء رفع ملف أولاً" if is_ar else "Please upload a file first")
 
