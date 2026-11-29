@@ -7999,7 +7999,7 @@ def render_order_processing_content():
                 if time_part:
                     info_html += info_cell("⏰", "وقت الطلب" if lang == 'ar' else "Order Time", time_part)
             
-            info_html += info_cell("📍", t('work_location', lang), str(customer_row.get(c_location, "")), force_ar=True)
+            info_html += info_cell("📍", t('work_location', lang), str(customer_row.get(c_location, "")), force_ar=False)
             info_html += info_cell("💼", t('work_nature', lang), str(customer_row.get(c_work_nature, "")))
             info_html += info_cell("👤", t('responsible_name', lang), responsible_val)
             info_html += info_cell("👥", t('required_category', lang), str(customer_row.get(c_category, "")))

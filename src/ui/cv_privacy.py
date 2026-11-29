@@ -1509,11 +1509,19 @@ def clean_pdf_preserve_format(pdf_bytes):
 
                     # ── Emails: aggressive — if ANY span in the line has '@', redact the whole line ──
                     has_email = ("@" in span_text) or bool(re.findall(EMAIL_PATTERN, span_text))
-                    if has_email and line_bbox:
-                        rect = fitz_module.Rect(line_bbox)
-                        page.add_redact_annot(rect, fill=(1, 1, 1))
-                        total_emails += 1
-                        line_has_email = True
+                    if has_email:
+                        # Prefer span bbox, fallback to line bbox
+                        rect_bbox = span_bbox if span_bbox else line_bbox
+                        if rect_bbox:
+                            rect = fitz_module.Rect(rect_bbox)
+                            page.add_redact_annot(rect, fill=(1, 1, 1))
+                            total_emails += 1
+                            line_has_email = True
+                        elif line_bbox:
+                            rect = fitz_module.Rect(line_bbox)
+                            page.add_redact_annot(rect, fill=(1, 1, 1))
+                            total_emails += 1
+                            line_has_email = True
                         break  # line redacted; move to next line
 
                     # ── Phones ── (only if this span/line is not an email line)
@@ -2019,10 +2027,9 @@ def render_cv_privacy_cleaner_content():
                             st.session_state.cv_cleaned_pdf_bytes = cleaned_pdf_bytes
                             st.session_state.cv_emails_count = email_count
                             st.session_state.cv_phones_count = phone_count
-                            if st.session_state.get('cv_original_text'):
-                                c_txt, _, _, l_found = remove_emails_and_phones_from_text(st.session_state.cv_original_text)
-                                st.session_state.cv_cleaned_text = c_txt
-                                st.session_state.cv_labels_count = len(l_found)
+                            c_txt, _, _, l_found = remove_emails_and_phones_from_text(st.session_state.get('cv_original_text', ''))
+                            st.session_state.cv_cleaned_text = c_txt
+                            st.session_state.cv_labels_count = len(l_found)
                             st.success(t("cv_cleaned_success", lang))
                         except Exception as e:
                             st.error("خطأ في تنظيف PDF: " + str(e) if is_ar else "Error cleaning PDF: " + str(e))
@@ -2111,6 +2118,30 @@ def render_cv_privacy_cleaner_content():
                                         elif '@' in kw and kw not in emails_found:
                                             emails_found.append(kw)
 
+                        # ── Pass 3: Fallback — if no boxes matched but we detected phones/emails from text,
+                        # scan all OCR boxes for any containing '@' or phone-like patterns ──
+                        if not sensitive_boxes and (phones_found or emails_found):
+                            for w in boxes:
+                                txt = w.get('text', '').strip()
+                                line = w.get('line', '').strip()
+                                combined = (txt + ' ' + line).strip()
+
+                                # Any box containing '@' → likely part of an email
+                                if '@' in combined:
+                                    if w not in sensitive_boxes:
+                                        sensitive_boxes.append(w)
+                                    continue
+
+                                # Any box with 7+ digits matching a known phone
+                                combined_digits = re.sub(r'\D', '', combined)
+                                if len(combined_digits) >= 7:
+                                    for kp in known_phones:
+                                        kp_digits = re.sub(r'\D', '', kp)
+                                        if kp_digits and kp_digits in combined_digits:
+                                            if w not in sensitive_boxes:
+                                                sensitive_boxes.append(w)
+                                            break
+
                         # Clean image and generate both Image and PDF outputs
                         cleaned_img, cleaned_pdf = redact_image_sensitive_data(
                             img_bytes, sensitive_boxes, file_ext=file_ext
@@ -2119,12 +2150,11 @@ def render_cv_privacy_cleaner_content():
                         st.session_state.cv_cleaned_image_bytes = cleaned_img
                         st.session_state.cv_cleaned_pdf_bytes = cleaned_pdf
 
-                        if orig_text:
-                            c_txt, p_l, e_l, l_l = remove_emails_and_phones_from_text(orig_text)
-                            st.session_state.cv_cleaned_text = c_txt
-                            phones_found.extend(p_l)
-                            emails_found.extend(e_l)
-                            labels_found.extend(l_l)
+                        c_txt, p_l, e_l, l_l = remove_emails_and_phones_from_text(orig_text)
+                        st.session_state.cv_cleaned_text = c_txt
+                        phones_found.extend(p_l)
+                        emails_found.extend(e_l)
+                        labels_found.extend(l_l)
 
                         st.session_state.cv_phones_count = len(set(phones_found))
                         st.session_state.cv_emails_count = len(set(emails_found))
@@ -2134,7 +2164,7 @@ def render_cv_privacy_cleaner_content():
                     except Exception as e:
                         st.error(f"خطأ أثناء تنظيف الصورة: {str(e)}" if is_ar else f"Error cleaning image: {str(e)}")
 
-                elif st.session_state.get('cv_original_text'):
+                elif 'cv_original_text' in st.session_state:
                     cleaned_text, phones, emails, labels = remove_emails_and_phones_from_text(st.session_state.cv_original_text)
                     st.session_state.cv_cleaned_text = cleaned_text
                     st.session_state.cv_phones_count = len(phones)
