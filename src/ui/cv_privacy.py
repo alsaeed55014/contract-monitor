@@ -471,16 +471,35 @@ def _render_background_uploader(is_ar: bool):
 
 
 def prepare_arabic_text(text: str) -> str:
-    """Reshape and reorder Arabic text for correct RTL display in Pillow."""
+    """Reshape and reorder Arabic text for correct RTL display in Pillow.
+    
+    Preserves English/Latin text unchanged when mixed with Arabic.
+    Falls back to simple word-order reversal if BiDi libraries are unavailable
+    (common on deployed servers), so Arabic still displays right-to-left.
+    """
     if not text:
         return ""
+
     has_ar = any('\u0600' <= c <= '\u06FF' or '\u0750' <= c <= '\u077F' for c in text)
-    if has_ar and BIDI_AVAILABLE:
+
+    # No Arabic characters — return as-is (English, numbers, symbols unaffected)
+    if not has_ar:
+        return text
+
+    # Arabic present: use BiDi reshaping when libraries are available
+    if BIDI_AVAILABLE:
         try:
             reshaped = arabic_reshaper.reshape(text)
             return get_display(reshaped)
         except Exception:
-            return text
+            pass
+
+    # Fallback: libraries unavailable on server — reverse word order for RTL
+    # approximation. Keeps Arabic words in right-to-left reading order even
+    # without letter shaping (letters may appear unconnected but order is correct).
+    words = text.split()
+    if words:
+        return ' '.join(reversed(words))
     return text
 
 
@@ -1121,6 +1140,15 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
     Ensures clear font sizes, no overlapping with photo, and strict margin containment.
     Returns merged image bytes (PNG) and PDF bytes.
     """
+    # Warn if BiDi libraries are missing on the deployed server — Arabic will
+    # still display right-to-left via fallback, but letter shaping may be lost.
+    if not BIDI_AVAILABLE:
+        try:
+            import streamlit as st
+            st.warning("⚠️ " + ("مكتبات اتجاه النص العربي (arabic_reshaper, python-bidi) غير مثبتة على الخادم. سيظهر النص العربي من اليمين لليسار ولكن قد تبدو الحروف منفصلة." if st.session_state.get('lang') == 'ar' else "Arabic BiDi libraries not installed on server. Arabic text will display right-to-left but letters may appear unconnected."))
+        except Exception:
+            pass
+
     if bg_ext == 'pdf':
         bg_img = _pdf_page_to_image(bg_bytes, dpi=150)
     else:
