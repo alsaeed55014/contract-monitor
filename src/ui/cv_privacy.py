@@ -1869,14 +1869,25 @@ def _get_pytesseract():
         return None
 
 def _ocr_pytesseract(img_bytes):
-    """Tier 1: Local PyTesseract OCR."""
+    """Tier 1: Local PyTesseract OCR with Arabic language support."""
     pyt = _get_pytesseract()
     if not pyt:
         return None
     try:
         img = _load_image_clean(img_bytes)
-        data = pyt.image_to_data(img, output_type=pyt.Output.DICT)
-        text = pyt.image_to_string(img)
+        # Try Arabic+English first, then Arabic only, then English fallback
+        ocr_lang = None
+        for lang_candidate in ['ara+eng', 'ara', 'eng']:
+            try:
+                data = pyt.image_to_data(img, output_type=pyt.Output.DICT, lang=lang_candidate)
+                text = pyt.image_to_string(img, lang=lang_candidate)
+                if text and text.strip():
+                    ocr_lang = lang_candidate
+                    break
+            except Exception:
+                continue
+        if ocr_lang is None:
+            return None
         words = []
         # Group words by (block, par, line) so we can reconstruct full line text
         line_groups = {}
@@ -1915,7 +1926,7 @@ def _ocr_space(img_bytes, filename="cv_img.jpg"):
         try:
             payload = {
                 'apikey': key,
-                'language': 'eng',
+                'language': 'ara',
                 'isOverlayRequired': True,
                 'detectOrientation': True,
                 'scale': True,
@@ -1992,7 +2003,7 @@ def _ocr_google_vision(img_bytes):
     return None
 
 def extract_text_and_boxes_from_image(img_bytes, filename="cv.jpg"):
-    """Multi-tier OCR pipeline for images."""
+    """Multi-tier OCR pipeline for images with Arabic language support."""
     res = _ocr_pytesseract(img_bytes)
     if res and res.get('text', '').strip():
         return res
@@ -2002,6 +2013,12 @@ def extract_text_and_boxes_from_image(img_bytes, filename="cv.jpg"):
     res = _ocr_google_vision(img_bytes)
     if res and res.get('text', '').strip():
         return res
+    # All OCR tiers failed or returned empty — flag for UI warning
+    try:
+        import streamlit as st
+        st.session_state['cv_ocr_arabic_failed'] = True
+    except Exception:
+        pass
     return {'text': '', 'words': []}
 
 def redact_image_sensitive_data(img_bytes, sensitive_boxes, file_ext="jpg"):
@@ -2178,6 +2195,15 @@ def render_cv_privacy_cleaner_content():
                         st.session_state.cv_original_text = ocr_data.get('text', '')
                         st.session_state.cv_image_boxes = ocr_data.get('words', [])
                         st.session_state.cv_ocr_done = True
+
+                    # Show warning if Arabic OCR failed across all tiers
+                    if st.session_state.get('cv_ocr_arabic_failed'):
+                        st.warning(
+                            "⚠️ " + ("فشل التعرف على النص العربي في جميع مستويات OCR (pytesseract، OCR.space، Google Vision). "
+                                   "تأكد من تثبيت حزمة اللغة العربية لـ Tesseract (tesseract-ocr-ara) على السيرفر." if is_ar else
+                                   "Arabic OCR failed across all tiers (pytesseract, OCR.space, Google Vision). "
+                                   "Please install the Arabic language pack for Tesseract (tesseract-ocr-ara) on the server.")
+                        )
 
                 # Pre-detect sensitive items in extracted text
                 extracted_txt = st.session_state.get('cv_original_text', '')
