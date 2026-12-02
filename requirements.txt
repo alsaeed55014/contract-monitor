@@ -19,3 +19,4 @@ pytesseract
 arabic-reshaper
 python-bidi
 reportlab
+python-docx
