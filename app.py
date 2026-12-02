@@ -3605,10 +3605,17 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                 def _sh(_t):
                     _t = _emoji_rx.sub('', str(_t))
                     if _ar_rx.search(_t):
-                        try:
-                            return _bidi_disp(_ar_resh.reshape(_t))
-                        except Exception:
-                            return _t
+                        # Count Arabic vs Latin characters to decide if text is predominantly Arabic
+                        _ar_count = len(_ar_rx.findall(_t))
+                        _lat_count = len(_rx2.findall(r'[A-Za-z]', _t))
+                        # Only apply Arabic reshaping + BiDi if Arabic chars significantly outnumber Latin chars
+                        # This preserves mixed Arabic/English text (like "محمد Ali" or "CV في الرياض")
+                        # Use ratio: Arabic must be at least 60% of all alphabetic chars
+                        if _ar_count > 0 and _ar_count / (_ar_count + _lat_count + 1e-6) > 0.6:
+                            try:
+                                return _bidi_disp(_ar_resh.reshape(_t))
+                            except Exception:
+                                return _t
                     return _t
 
                 _rtl = bool(is_ar)
