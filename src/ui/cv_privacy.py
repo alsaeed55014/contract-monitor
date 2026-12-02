@@ -2107,23 +2107,32 @@ def render_cv_privacy_cleaner_content():
         raw_bytes = uploaded_file.getvalue()
 
         # Convert Word (.doc / .docx) to PDF so it can be cleaned & merged like a normal CV PDF
-        if is_doc and DOCX_AVAILABLE and 'cv_pdf_bytes' not in st.session_state:
-            with st.spinner("جاري تحويل ملف وورد إلى PDF..." if is_ar else "Converting Word file to PDF..."):
-                conv_pdf_bytes, conv_text, convertible = doc_to_pdf(raw_bytes, uploaded_file.name)
-                if convertible and conv_pdf_bytes:
-                    st.session_state.cv_pdf_bytes = conv_pdf_bytes
-                    st.session_state.cv_original_text = conv_text
-                    is_pdf = True  # treat as PDF for the cleaning & merge flow below
-                else:
-                    if uploaded_file.name.lower().endswith(".doc"):
-                        st.error(
-                            "ملفات وورد القديمة (.doc) تتطلب تحويلها إلى صيغة .docx أولاً لوجود برنامج LibreOffice غير متوفر في هذا السيرفر. "
-                            "يرجى فتح الملف في وورد وحفظه كملف Word (.docx) ثم إعادة رفعه." if is_ar else
-                            "Legacy Word (.doc) files require saving as .docx first (LibreOffice is not available on this server). "
-                            "Please open the file in Word and save it as Word (.docx), then re-upload."
-                        )
+        if is_doc and 'cv_pdf_bytes' not in st.session_state:
+            if not DOCX_AVAILABLE:
+                st.error(
+                    "مكتبة python-docx غير مثبتة على السيرفر، لا يمكن معالجة ملفات وورد (.docx). "
+                    "يرجى تثبيت المكتبة أو رفع الملف كملف PDF أو صورة." if is_ar else
+                    "python-docx library is not installed on the server, cannot process Word files (.docx). "
+                    "Please install the library or upload the file as PDF or image."
+                )
+            else:
+                with st.spinner("جاري تحويل ملف وورد إلى PDF..." if is_ar else "Converting Word file to PDF..."):
+                    conv_pdf_bytes, conv_text, convertible = doc_to_pdf(raw_bytes, uploaded_file.name)
+                    if convertible and conv_pdf_bytes:
+                        st.session_state.cv_pdf_bytes = conv_pdf_bytes
+                        st.session_state.cv_original_text = conv_text
+                        is_pdf = True  # treat as PDF for the cleaning & merge flow below
+                        st.success("✅ " + ("تم تحويل ملف وورد إلى PDF بنجاح!" if is_ar else "Word file converted to PDF successfully!"))
                     else:
-                        st.error("فشل تحويل ملف وورد إلى PDF" if is_ar else "Failed to convert Word file to PDF")
+                        if uploaded_file.name.lower().endswith(".doc"):
+                            st.error(
+                                "ملفات وورد القديمة (.doc) تتطلب تحويلها إلى صيغة .docx أولاً. "
+                                "يرجى فتح الملف في وورد وحفظه كملف Word (.docx) ثم إعادة رفعه." if is_ar else
+                                "Legacy Word (.doc) files require saving as .docx first. "
+                                "Please open the file in Word and save it as Word (.docx), then re-upload."
+                            )
+                        else:
+                            st.error("فشل تحويل ملف وورد إلى PDF" if is_ar else "Failed to convert Word file to PDF")
 
         if is_pdf and 'cv_pdf_bytes' not in st.session_state:
             st.session_state.cv_pdf_bytes = raw_bytes
