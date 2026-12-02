@@ -2121,7 +2121,7 @@ def render_cv_privacy_cleaner_content():
                     if convertible and conv_pdf_bytes:
                         st.session_state.cv_pdf_bytes = conv_pdf_bytes
                         st.session_state.cv_original_text = conv_text
-                        is_pdf = True  # treat as PDF for the cleaning & merge flow below
+                        st.session_state.cv_is_pdf = True  # Mark as PDF for subsequent reruns
                         st.success("✅ " + ("تم تحويل ملف وورد إلى PDF بنجاح!" if is_ar else "Word file converted to PDF successfully!"))
                     else:
                         if uploaded_file.name.lower().endswith(".doc"):
@@ -2133,6 +2133,9 @@ def render_cv_privacy_cleaner_content():
                             )
                         else:
                             st.error("فشل تحويل ملف وورد إلى PDF" if is_ar else "Failed to convert Word file to PDF")
+
+        # Use session state flag if available (persists across reruns), otherwise use local calculation
+        is_pdf = st.session_state.get('cv_is_pdf', file_ext == "pdf")
 
         if is_pdf and 'cv_pdf_bytes' not in st.session_state:
             st.session_state.cv_pdf_bytes = raw_bytes
@@ -2146,8 +2149,10 @@ def render_cv_privacy_cleaner_content():
 
             if is_pdf:
                 try:
+                    # Use cv_pdf_bytes from session state (works for both direct PDF uploads and Word-converted PDFs)
+                    pdf_source = st.session_state.get('cv_pdf_bytes', raw_bytes)
                     if 'cv_original_text' not in st.session_state:
-                        pdf_text = extract_text_from_pdf(io.BytesIO(raw_bytes))
+                        pdf_text = extract_text_from_pdf(io.BytesIO(pdf_source))
                         st.session_state.cv_original_text = pdf_text
                     st.text_area("PDF Content", st.session_state.get('cv_original_text', ''), height=400, key="cv_original_pdf")
 
