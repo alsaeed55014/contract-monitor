@@ -7694,7 +7694,7 @@ def render_order_processing_content():
         
         # Detect if this is a phone/number/date/time field for LTR direction and skipping translation
         is_phone_field = any(kw in label_text.lower() for kw in ["phone", "mobile", "جوال", "هاتف", "موبايل"])
-        is_numeric_or_date = any(kw in label_text.lower() for kw in ["تاريخ", "date", "وقت", "time", "ساعات", "hours", "راتب", "salary", "عدد", "employees", "يوم", "days", "كفالة"])
+        is_numeric_or_date = any(kw in label_text.lower() for kw in ["تاريخ", "date", "وقت", "time", "ساعات", "hours", "عدد", "employees", "يوم", "days", "كفالة"])
         
         if is_phone_field or is_numeric_or_date:
             disp_val = val_raw
