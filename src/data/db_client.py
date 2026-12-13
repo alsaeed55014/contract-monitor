@@ -159,7 +159,14 @@ class DBClient:
         return None
 
     def delete_row(self, row_number, url=None):
-        """Permanently deletes a row from Google Sheets."""
+        """Permanently deletes a row from Google Sheets (Admin only when in a user session)."""
+        try:
+            user = st.session_state.get("user")
+            if user is not None and (not isinstance(user, dict) or user.get("role") != "admin"):
+                return False, "Admin permission required"
+        except Exception:
+            pass
+
         if url is None:
             url = "https://docs.google.com/spreadsheets/d/1u87sScIve_-xT_jDG56EKFMXegzAxOqwVJCh3Irerrw/edit"
 

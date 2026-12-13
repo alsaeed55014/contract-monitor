@@ -3008,8 +3008,10 @@ HR Manager"""
                 st.error(st.session_state.wa_msg_save_error)
                 del st.session_state.wa_msg_save_error
 
-            # Manage / Delete Templates
-            if custom_templates:
+            # Manage / Delete Templates (Admin Only)
+            _wa_user = st.session_state.get("user")
+            _is_wa_admin = isinstance(_wa_user, dict) and _wa_user.get("role") == "admin"
+            if custom_templates and _is_wa_admin:
                 st.markdown("---")
                 st.markdown(lbl['wa_manage_templates'])
                 for t_name in list(custom_templates.keys()):
@@ -3017,6 +3019,9 @@ HR Manager"""
                     m_col1.text(t_name)
                     
                     def delete_tpl(name=t_name):
+                        u = st.session_state.get("user")
+                        if not isinstance(u, dict) or u.get("role") != "admin":
+                            return
                         del templates_data["custom"][name]
                         save_templates(templates_data)
 
