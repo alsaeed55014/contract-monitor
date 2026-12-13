@@ -180,6 +180,13 @@ class AuthManager:
         return False
 
     def delete_user(self, username):
+        try:
+            current_user = st.session_state.get("user")
+            if current_user is not None and (not isinstance(current_user, dict) or current_user.get("role") != "admin"):
+                return False, "هذه العملية متاحة لصلاحيات المدير (admin) فقط"
+        except Exception:
+            pass
+
         if not username:
             return False, "اسم المستخدم فارغ"
         
@@ -251,6 +258,12 @@ class AuthManager:
         """Get the base64-encoded profile photo for the user, or None."""
         target = str(username).lower().strip()
         return self.users.get(target, {}).get("avatar", None)
+
+def is_current_user_admin() -> bool:
+    """Return True only when the logged-in user has the 'admin' role."""
+    user = st.session_state.get("user")
+    return isinstance(user, dict) and user.get("role") == "admin"
+
 
 DEVICE_REMEMBER_COOKIE = "_recruitment_remember_token"
 DEVICE_REMEMBER_SECRET = b"alwazzan_luxury_recruitment_salt_2026_auth"
@@ -3333,14 +3346,15 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                             f"</div>"
                         )
                         st.html(card_html)
-                        _fuid = _fld_uid(item["col_key"])
-                        if st.button(
-                            "🗑️ " + ("حذف هذا السؤال" if is_ar else "Delete this Q&A"),
-                            key=f"del_field_{key_prefix}_{worker_id}_{_fuid}",
-                            help=("إخفاء مؤقت لهذا العامل فقط — يعود تلقائياً عند إغلاق النافذة وإعادة فتحها (لا يحذف من الشيت)" if is_ar else "Temporary hide for this worker only — restored automatically on close & reopen (kept in Sheet)"),
-                        ):
-                            st.session_state[_hide_key].add(item["col_key"])
-                            st.rerun()
+                        if is_current_user_admin():
+                            _fuid = _fld_uid(item["col_key"])
+                            if st.button(
+                                "🗑️ " + ("حذف هذا السؤال" if is_ar else "Delete this Q&A"),
+                                key=f"del_field_{key_prefix}_{worker_id}_{_fuid}",
+                                help=("إخفاء مؤقت لهذا العامل فقط — يعود تلقائياً عند إغلاق النافذة وإعادة فتحها (لا يحذف من الشيت)" if is_ar else "Temporary hide for this worker only — restored automatically on close & reopen (kept in Sheet)"),
+                            ):
+                                st.session_state[_hide_key].add(item["col_key"])
+                                st.rerun()
 
         with tab_table:
             st.markdown(f"<div style='direction:{d}; text-align:{a};'>", unsafe_allow_html=True)
@@ -4101,18 +4115,7 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                     finally: trans_loader.empty()
                 else: st.warning("رابط السيرة الذاتية غير موجود أو غير صالح.")
 
-    # Permanent Deletion with Confirmation
-    sheet_row = worker_row.get('__sheet_row')
-    if not sheet_row: sheet_row = worker_row.get('__sheet_row_backup') # Try backup key
-    
-    # Fallback lookup if ID is missing (Sync issues)
-    if not sheet_row:
-        if hasattr(st.session_state.db, "find_row_by_data"):
-            with st.spinner("⏳ محاولة البحث عن معرف السطر..."):
-                sheet_row = st.session_state.db.find_row_by_data(worker_name)
-        else:
-            st.warning("⚠️ ميزة الحذف الذكي تتطلب تحديث ملف `src/data/db_client.py`. يرجى رفعه لتجنب الأخطاء.")
-
+    # Permanent Deletion with Confirmation (Admin Only)
     is_op_mode = str(key_prefix).startswith("op_")
     
     if is_op_mode:
@@ -4124,7 +4127,18 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                 st.rerun()
         else:
             st.info("⚠️ الحذف غير متاح في هذا النموذج.")
-    else:
+    elif is_current_user_admin():
+        sheet_row = worker_row.get('__sheet_row')
+        if not sheet_row: sheet_row = worker_row.get('__sheet_row_backup') # Try backup key
+        
+        # Fallback lookup if ID is missing (Sync issues)
+        if not sheet_row:
+            if hasattr(st.session_state.db, "find_row_by_data"):
+                with st.spinner("⏳ محاولة البحث عن معرف السطر..."):
+                    sheet_row = st.session_state.db.find_row_by_data(worker_name)
+            else:
+                st.warning("⚠️ ميزة الحذف الذكي تتطلب تحديث ملف `src/data/db_client.py`. يرجى رفعه لتجنب الأخطاء.")
+
         # Original Deletion Logic for Search/Contract Board
         if sheet_row:
             with st.popover(f"🗑️ {t('delete_btn', lang)}", width='stretch'):
@@ -5567,7 +5581,7 @@ def dashboard():
     }
     
     # Permission check for restricted pages
-    if page in ["permissions", "login_history"] and user.get("role") == "viewer":
+    if page in ["permissions", "login_history"] and not is_current_user_admin():
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if lang == 'ar' else "🔒 Access Denied")
         st.session_state.page = "dashboard"
         st.rerun()
@@ -6933,6 +6947,9 @@ def render_login_history_content():
 
 def render_permissions_content():
     lang = st.session_state.lang
+    if not is_current_user_admin():
+        st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if lang == 'ar' else "🔒 Access Denied")
+        return
     st.title(f" {t('permissions_title', lang)}")
     
     # Persistent Success Message after Rerun
@@ -6993,7 +7010,11 @@ def render_permissions_content():
             st.markdown(f"**⚙️ {t('permissions', lang)}**")
             current_perms = current_data.get("permissions", [])
             bengali_perm = st.toggle(t("perm_bengali_supply", lang), value="bengali_supply" in current_perms)
-            delete_perm = st.toggle(t("perm_delete_global", lang), value="can_delete" in current_perms)
+            st.toggle(
+                t("perm_delete_global", lang) + (" (للمدير admin فقط)" if lang == 'ar' else " (Admin only)"),
+                value=(current_data.get("role") == "admin"),
+                disabled=True,
+            )
             
             if st.form_submit_button(t("update_btn", lang)):
                 # Prepare permission list
@@ -7004,7 +7025,7 @@ def render_permissions_content():
                 
                 if bengali_perm:
                     if "bengali_supply" not in new_perms: new_perms.append("bengali_supply")
-                if delete_perm:
+                if new_role == "admin":
                     if "can_delete" not in new_perms: new_perms.append("can_delete")
                 
                 st.session_state.auth.update_permissions(selected_user, new_perms)
@@ -7792,8 +7813,13 @@ def render_order_processing_content():
     search_lbl = "🔍 بحث عن بطاقة طلب (الجوال، المسؤول، الموقع، الجنسية، المهنة، الملاحظات)" if lang == 'ar' else "🔍 Search Request (Mobile, Manager, Location, Nationality, Job, Notes)"
     
     # --- Search & Export Row ---
-    c_search_1, c_search_2 = st.columns([4, 1])
-    with c_search_1:
+    is_admin = isinstance(st.session_state.get("user"), dict) and st.session_state.user.get("role") == "admin"
+    if is_admin:
+        c_search_1, c_search_2 = st.columns([4, 1])
+        with c_search_1:
+            cust_search_q = st.text_input(search_lbl, key="order_processing_cust_search", label_visibility="collapsed", placeholder=search_lbl).strip()
+    else:
+        c_search_2 = None
         cust_search_q = st.text_input(search_lbl, key="order_processing_cust_search", label_visibility="collapsed", placeholder=search_lbl).strip()
     
     # --- Search Helper Functions (Defined before usage) ---
@@ -7868,29 +7894,30 @@ def render_order_processing_content():
                     
         filtered_indices.append(idx)
 
-    # --- Export Button for Customers ---
-    with c_search_2:
-        if filtered_indices:
-            from src.utils.phone_utils import format_phone_number, render_pasha_export_button
-            export_cust_list = []
-            for f_idx in filtered_indices:
-                crow = customers_df.loc[f_idx]
-                r_name = str(crow.get(c_responsible, "")).strip()
-                r_comp = str(crow.get(c_company, "")).strip()
-                full_name = f"{r_name} ({r_comp})" if r_comp else r_name
-                raw_phone = str(crow.get(c_mobile, "")).strip()
-                clean_phone = format_phone_number(raw_phone)
+    # --- Export Button for Customers (Admin Only) ---
+    if is_admin and c_search_2 is not None:
+        with c_search_2:
+            if filtered_indices:
+                from src.utils.phone_utils import format_phone_number, render_pasha_export_button
+                export_cust_list = []
+                for f_idx in filtered_indices:
+                    crow = customers_df.loc[f_idx]
+                    r_name = str(crow.get(c_responsible, "")).strip()
+                    r_comp = str(crow.get(c_company, "")).strip()
+                    full_name = f"{r_name} ({r_comp})" if r_comp else r_name
+                    raw_phone = str(crow.get(c_mobile, "")).strip()
+                    clean_phone = format_phone_number(raw_phone)
+                    
+                    if clean_phone:
+                        export_cust_list.append({
+                            "Name": full_name,
+                            "Phone": clean_phone
+                        })
                 
-                if clean_phone:
-                    export_cust_list.append({
-                        "Name": full_name,
-                        "Phone": clean_phone
-                    })
-            
-            if export_cust_list:
-                cust_export_df = pd.DataFrame(export_cust_list)
-                btn_label = "📤 " + ("تصدير العملاء" if lang == 'ar' else "Export Clients")
-                render_pasha_export_button(cust_export_df, btn_label, f"Clients_WhatsApp_{datetime.now().strftime('%M%S')}.xlsx", "عملاء_المعالجة", key="btn_exp_cust_op")
+                if export_cust_list:
+                    cust_export_df = pd.DataFrame(export_cust_list)
+                    btn_label = "📤 " + ("تصدير العملاء" if lang == 'ar' else "Export Clients")
+                    render_pasha_export_button(cust_export_df, btn_label, f"Clients_WhatsApp_{datetime.now().strftime('%M%S')}.xlsx", "عملاء_المعالجة", key="btn_exp_cust_op")
         
     # ---------------- 🚀 PAGINATION LOGIC ----------------
     PAGE_SIZE = 15
@@ -8043,9 +8070,8 @@ def render_order_processing_content():
                     
                     st.markdown('<div style="margin-top: 20px;"></div>', unsafe_allow_html=True)
                     
-                    # Delete with confirmation (Permission check)
-                    user_perms = st.session_state.user.get('permissions', [])
-                    if "can_delete" in user_perms or "all" in user_perms:
+                    # Delete with confirmation (Admin Only)
+                    if is_current_user_admin():
                         with st.popover("🗑️ حذف" if lang == 'ar' else "🗑️ Delete"):
                             st.warning("⚠️ هل أنت متأكد من حذف هذا الطلب نهائياً؟" if lang == 'ar' else "⚠️ Delete this request permanently?")
                             if st.button("نعم، حذف" if lang == 'ar' else "Yes, Delete", key=f"del_cust_{idx}", type="primary", width='stretch'):
@@ -8062,8 +8088,6 @@ def render_order_processing_content():
                                         st.error("فشل الحذف" if lang == 'ar' else "Delete failed")
                                 else:
                                     st.error("تعذر تحديد رقم الصف" if lang == 'ar' else "Could not determine row number")
-                    else:
-                        st.caption("🔒 لا تملك صلاحية الحذف" if lang == 'ar' else "🔒 No delete permission")
                 else:
                     st.markdown('<div style="height: 10px;"></div>', unsafe_allow_html=True)
                     st.caption("🔒 وضع المشاهد" if lang == 'ar' else "🔒 Viewer Mode")
@@ -8114,8 +8138,12 @@ def render_order_processing_content():
                     placeholder="مثال: تواصلت مع العميل يوم 14/07/2026، مهتم بالعمال، طلب إرسال السير الذاتية..." if lang == 'ar' else "Example: Contacted client on 14/07/2026, interested in workers, requested CVs..."
                 )
                 
-                # Save button
-                col_save, col_clear = st.columns([1, 1])
+                # Save button (Clear Notes is Admin Only)
+                if is_current_user_admin():
+                    col_save, col_clear = st.columns([1, 1])
+                else:
+                    col_save = st.container()
+                    col_clear = None
                 with col_save:
                     if st.button("💾 حفظ الملاحظات" if lang == 'ar' else "💾 Save Notes", key=f"save_notes_{idx}_{lang}", type="primary"):
                         # Update session state (language-specific)
@@ -8140,10 +8168,11 @@ def render_order_processing_content():
                         else:
                             st.warning("⚠️ تعذر حفظ الملاحظات في Google Sheets" if lang == 'ar' else "⚠️ Could not save notes to Google Sheets")
                 
-                with col_clear:
-                    if st.button("🗑️ مسح الملاحظات" if lang == 'ar' else "🗑️ Clear Notes", key=f"clear_notes_{idx}_{lang}"):
-                        st.session_state[follow_up_key] = ""
-                        st.rerun()
+                if col_clear is not None:
+                    with col_clear:
+                        if st.button("🗑️ مسح الملاحظات" if lang == 'ar' else "🗑️ Clear Notes", key=f"clear_notes_{idx}_{lang}"):
+                            st.session_state[follow_up_key] = ""
+                            st.rerun()
 
             # --- Workers ---
             matches, scores, city_count, region_count = find_matching_workers(customer_row)
@@ -8691,7 +8720,7 @@ def render_bengali_supply_content():
             f"🏢 {t('employers_tab', lang)} ({len(filtered_e)})"
         ])
         
-        can_edit_delete = True 
+        can_edit_delete = is_current_user_admin() 
         
         with m_t1:
             st.markdown(f"#### 👷 {t('workers_tab', lang)}")

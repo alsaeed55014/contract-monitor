@@ -122,6 +122,14 @@ class AuthManager:
         return False
 
     def delete_user(self, username):
+        try:
+            import streamlit as st
+            current_user = st.session_state.get("user")
+            if current_user is not None and (not isinstance(current_user, dict) or current_user.get("role") != "admin"):
+                return False, "هذه العملية متاحة لصلاحيات المدير (admin) فقط"
+        except Exception:
+            pass
+
         if not username:
             return False, "اسم المستخدم فارغ"
         

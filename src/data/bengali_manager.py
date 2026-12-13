@@ -158,7 +158,20 @@ class BengaliDataManager:
                 return True
         return False
 
+    def _ensure_admin_session(self):
+        """Block deletion when running inside a non-admin Streamlit user session."""
+        try:
+            import streamlit as st
+            user = st.session_state.get("user")
+            if user is not None and (not isinstance(user, dict) or user.get("role") != "admin"):
+                return False
+        except Exception:
+            pass
+        return True
+
     def delete_supplier(self, sup_id):
+        if not self._ensure_admin_session():
+            return False
         initial_count = len(self.data.get("suppliers", []))
         self.data["suppliers"] = [s for s in self.data.get("suppliers", []) if isinstance(s, dict) and s.get("id") != sup_id]
         if len(self.data["suppliers"]) < initial_count:
@@ -177,6 +190,8 @@ class BengaliDataManager:
         return False
 
     def delete_employer(self, emp_id):
+        if not self._ensure_admin_session():
+            return False
         initial_count = len(self.data.get("employers", []))
         self.data["employers"] = [e for e in self.data.get("employers", []) if isinstance(e, dict) and e.get("id") != emp_id]
         if len(self.data["employers"]) < initial_count:
@@ -188,6 +203,8 @@ class BengaliDataManager:
         return self.data.get("workers", [])
 
     def delete_worker(self, worker_uuid):
+        if not self._ensure_admin_session():
+            return False
         initial_count = len(self.data.get("workers", []))
         self.data["workers"] = [w for w in self.data.get("workers", []) if isinstance(w, dict) and w.get("worker_uuid") != worker_uuid]
         if len(self.data["workers"]) < initial_count:
