@@ -470,37 +470,51 @@ def _render_background_uploader(is_ar: bool):
     return "cv_bg_bytes" in st.session_state
 
 
-def prepare_arabic_text(text: str) -> str:
-    """Reshape and reorder Arabic text for correct RTL display in Pillow.
-    
-    Preserves English/Latin text unchanged when mixed with Arabic.
-    Falls back to simple word-order reversal if BiDi libraries are unavailable
-    (common on deployed servers), so Arabic still displays right-to-left.
-    """
+_PUA_BULLET_RX = re.compile(r'[\uf0b7\uf0a7\uf0d8\uf076\uf0fc\u25aa\u25ab\u25cf\u25cb\u25c6\u25c7\u27a2\u27a4\u2713\u2714]')
+_EMOJI_STRIP_RX = re.compile(r'[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0E\uFE0F]')
+_ZERO_WIDTH_RX = re.compile(r'[\u200b\u200c\u200d\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
+
+
+def _clean_render_text(text: str) -> str:
+    """Normalize PDF PUA bullets and strip unsupported glyphs before Pillow rendering."""
     if not text:
         return ""
+    s = str(text).replace('\xa0', ' ')
+    s = _PUA_BULLET_RX.sub('•', s)
+    s = _EMOJI_STRIP_RX.sub('', s)
+    s = _ZERO_WIDTH_RX.sub('', s)
+    return s
 
-    has_ar = any('\u0600' <= c <= '\u06FF' or '\u0750' <= c <= '\u077F' for c in text)
+
+def prepare_arabic_text(text: str) -> str:
+    """Reshape and reorder Arabic text for correct RTL display in Pillow.
+
+    Preserves English/Latin text unchanged when no Arabic characters exist,
+    and avoids double-reordering when paired with Pillow's BASIC layout engine.
+    """
+    clean = _clean_render_text(text)
+    if not clean:
+        return ""
+
+    has_ar = any('\u0600' <= c <= '\u06FF' or '\u0750' <= c <= '\u077F' for c in clean)
 
     # No Arabic characters — return as-is (English, numbers, symbols unaffected)
     if not has_ar:
-        return text
+        return clean
 
     # Arabic present: use BiDi reshaping when libraries are available
     if BIDI_AVAILABLE:
         try:
-            reshaped = arabic_reshaper.reshape(text)
-            return get_display(reshaped)
+            reshaped = arabic_reshaper.reshape(clean)
+            return get_display(reshaped, base_dir='R')
         except Exception:
             pass
 
     # Fallback: libraries unavailable on server — reverse word order for RTL
-    # approximation. Keeps Arabic words in right-to-left reading order even
-    # without letter shaping (letters may appear unconnected but order is correct).
-    words = text.split()
+    words = clean.split()
     if words:
         return ' '.join(reversed(words))
-    return text
+    return clean
 
 
 def wrap_arabic_text(text: str, font, max_width: int, draw: ImageDraw.ImageDraw) -> list:
@@ -525,29 +539,55 @@ def wrap_arabic_text(text: str, font, max_width: int, draw: ImageDraw.ImageDraw)
     return lines
 
 
+def _load_ttf_basic(path: str, size: int):
+    """Load a TrueType font with BASIC layout so python-bidi is never double-reversed by Libraqm."""
+    from PIL import ImageFont
+    layout_basic = getattr(getattr(ImageFont, "Layout", None), "BASIC", getattr(ImageFont, "LAYOUT_BASIC", 0))
+    try:
+        return ImageFont.truetype(path, size, layout_engine=layout_basic)
+    except TypeError:
+        return ImageFont.truetype(path, size)
+
+
 def _get_arabic_fonts():
-    """Load Arabic-compatible TrueType fonts across Windows and Linux environments."""
+    """Load bilingual (Arabic + Latin/English) TrueType fonts across Windows and Linux."""
+    fonts_dir = os.path.join(BASE_DIR, "fonts")
+    win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
     font_paths = [
-        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "tahoma.ttf"),
-        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "tahomabd.ttf"),
-        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "arial.ttf"),
-        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "arialbd.ttf"),
-        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "segoeui.ttf"),
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        # 1. Bundled Arial (full Arabic + Presentation Forms + Latin + Punctuation)
+        os.path.join(fonts_dir, "arial.ttf"),
+        os.path.join(fonts_dir, "arialbd.ttf"),
+        # 2. Windows system bilingual fonts
+        os.path.join(win_fonts, "tahoma.ttf"),
+        os.path.join(win_fonts, "tahomabd.ttf"),
+        os.path.join(win_fonts, "arial.ttf"),
+        os.path.join(win_fonts, "arialbd.ttf"),
+        os.path.join(win_fonts, "segoeui.ttf"),
+        # 3. Linux system bilingual fonts (Latin + Arabic)
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        # 4. Arabic-only fallback only if no bilingual font is available
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
     ]
     reg_path = None
     bold_path = None
     for p in font_paths:
-        if os.path.exists(p):
-            lp = p.lower()
-            if not reg_path and "bd" not in lp and "bold" not in lp:
-                reg_path = p
-            elif not bold_path and ("bd" in lp or "bold" in lp):
-                bold_path = p
+        if not os.path.exists(p):
+            continue
+        try:
+            _load_ttf_basic(p, 17)
+        except Exception:
+            continue
+        lp = os.path.basename(p).lower()
+        is_bold = ("bd" in lp or "bold" in lp)
+        if not reg_path and not is_bold:
+            reg_path = p
+        elif not bold_path and is_bold:
+            bold_path = p
+        if reg_path and bold_path:
+            break
     if not reg_path and bold_path:
         reg_path = bold_path
     if not bold_path and reg_path:
@@ -555,22 +595,10 @@ def _get_arabic_fonts():
 
     from PIL import ImageFont
     try:
-        if bold_path:
-            title_font = ImageFont.truetype(bold_path, 30)
-            header_font = ImageFont.truetype(bold_path, 21)
-        elif reg_path:
-            title_font = ImageFont.truetype(reg_path, 30)
-            header_font = ImageFont.truetype(reg_path, 21)
-        else:
-            title_font = ImageFont.load_default()
-            header_font = ImageFont.load_default()
-
-        if reg_path:
-            body_font = ImageFont.truetype(reg_path, 17)
-            small_font = ImageFont.truetype(reg_path, 14)
-        else:
-            body_font = ImageFont.load_default()
-            small_font = ImageFont.load_default()
+        title_font = _load_ttf_basic(bold_path, 30) if bold_path else ImageFont.load_default()
+        header_font = _load_ttf_basic(bold_path, 21) if bold_path else ImageFont.load_default()
+        body_font = _load_ttf_basic(reg_path, 17) if reg_path else ImageFont.load_default()
+        small_font = _load_ttf_basic(reg_path, 14) if reg_path else ImageFont.load_default()
     except Exception:
         title_font = ImageFont.load_default()
         header_font = ImageFont.load_default()
@@ -1249,7 +1277,7 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
 
         # Draw items
         for it in items:
-            s_item = it.strip()
+            s_item = _clean_render_text(it).strip()
             if not s_item:
                 continue
 
