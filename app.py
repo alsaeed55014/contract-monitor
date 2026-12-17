@@ -122,7 +122,10 @@ class AuthManager:
                 continue
             rec = {k: v for k, v in cdata.items() if k != "avatar"}
             rec["username"] = rec.get("username") or key
-            if key in local_avatars:
+            cloud_avatar = str(cdata.get("avatar") or "")
+            if cloud_avatar:
+                rec["avatar"] = cloud_avatar
+            elif key in local_avatars:
                 rec["avatar"] = local_avatars[key]
             merged[key] = rec
         admin_missing = "admin" not in merged
@@ -393,20 +396,40 @@ class AuthManager:
         return ok
 
     def update_avatar(self, username, avatar_b64):
-        """Save a base64-encoded profile photo for the user (local-only field)."""
-        def _apply(users):
-            target = str(username).strip().lower()
-            match = None
-            for u in users:
-                if u.lower() == target:
-                    match = u
-                    break
+        """Save a base64-encoded profile photo locally and mirror it to the
+        cloud so it survives restarts (oversized photos are compressed by
+        users_cloud.push_users before syncing)."""
+        target = str(username).strip().lower()
+        try:
+            from src.logic.users_cloud import USERS_LOCK, pull_users, push_users
+        except Exception as e:
+            print(f"[AUTH] cloud module unavailable: {e}")
+            match = next((u for u in self.users if u.lower() == target), None)
             if not match:
-                return False, False
-            users[match]["avatar"] = avatar_b64
-            return True, True
-        ok, _ = self._run_mutation(_apply)
-        return ok
+                return False
+            self.users[match]["avatar"] = avatar_b64
+            return self._write_local_users()
+
+        with USERS_LOCK:
+            # Refresh other users' latest data, but never let a cloud failure
+            # prevent the local avatar from being saved.
+            try:
+                self._reload_latest_cloud_locked(pull_users)
+            except Exception as e:
+                print(f"[AUTH] cloud pull failed: {e}")
+            match = next((u for u in self.users if u.lower() == target), None)
+            if not match:
+                return False
+            self.users[match]["avatar"] = avatar_b64
+            if not self._write_local_users():
+                return False
+            try:
+                push_users(self.users)
+            except Exception as e:
+                # Keep the local avatar; the UI can still display it now and
+                # a later user update will retry the cloud sync.
+                print(f"[AUTH] avatar cloud mirror failed: {e}")
+            return True
 
     def get_avatar(self, username):
         """Get the base64-encoded profile photo for the user, or None."""
@@ -7306,6 +7329,9 @@ def render_permissions_content():
     if st.session_state.get('permissions_success'):
         show_toast(st.session_state.permissions_success, "success")
         del st.session_state.permissions_success
+    if st.session_state.get('permissions_error'):
+        show_toast(st.session_state.permissions_error, "error")
+        del st.session_state.permissions_error
 
     with st.expander(t("add_user", lang), expanded=False):
         with st.form("new_user"):
@@ -7420,7 +7446,7 @@ def render_permissions_content():
                     left = (w - side) // 2
                     top  = (h - side) // 2
                     img_cropped = img.crop((left, top, left + side, top + side))
-                    img_cropped = img_cropped.resize((400, 400), Image.LANCZOS)
+                    img_cropped = img_cropped.resize((256, 256), Image.LANCZOS)
                     
                     # Preview
                     prev_buf = io.BytesIO()
@@ -7441,8 +7467,11 @@ def render_permissions_content():
                         avatar_b64 = base64.b64encode(avatar_bytes).decode('utf-8')
                         full_uri = f"data:image/jpeg;base64,{avatar_b64}"
                         
-                        st.session_state.auth.update_avatar(selected_user, full_uri)
-                        show_toast("✅ " + ("تم حفظ الصورة بنجاح" if lang == 'ar' else "Photo saved successfully!"), "success")
+                        saved_ok = st.session_state.auth.update_avatar(selected_user, full_uri)
+                        if saved_ok:
+                            st.session_state.permissions_success = "✅ " + ("تم حفظ الصورة بنجاح" if lang == 'ar' else "Photo saved successfully!")
+                        else:
+                            st.session_state.permissions_error = "❌ " + ("تعذر حفظ الصورة، حاول مرة أخرى" if lang == 'ar' else "Could not save the photo, please try again")
                         st.rerun()
                 except Exception as e:
                     st.error("عذراً، حدث خطأ أثناء معالجة الصورة. الرجاء التأكد من أن الملف سليم." if lang == 'ar' else "Error processing image. Please ensure valid file.")
