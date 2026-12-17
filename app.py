@@ -37,7 +37,11 @@ if SRC_DIR not in sys.path:
 
 try:
     from src.core.contracts import ContractManager
-    from src.core.runtime_locks import LOGIN_HISTORY_LOCK, ONLINE_USERS_LOCK
+    from src.core.runtime_locks import (
+        LOGIN_HISTORY_LOCK, ONLINE_USERS_LOCK,
+        ACTIVE_STREAMLIT_SESSIONS, DISCONNECTED_LOGIN_SESSIONS,
+        ACTIVE_STREAMLIT_SESSIONS_LOCK,
+    )
     from src.data.bengali_manager import BengaliDataManager
     from src.utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from src.utils.data_utils import sort_by_reg_date_desc
@@ -45,7 +49,11 @@ try:
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
-    from core.runtime_locks import LOGIN_HISTORY_LOCK, ONLINE_USERS_LOCK
+    from core.runtime_locks import (
+        LOGIN_HISTORY_LOCK, ONLINE_USERS_LOCK,
+        ACTIVE_STREAMLIT_SESSIONS, DISCONNECTED_LOGIN_SESSIONS,
+        ACTIVE_STREAMLIT_SESSIONS_LOCK,
+    )
     from data.bengali_manager import BengaliDataManager
     from utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from utils.data_utils import sort_by_reg_date_desc
@@ -5273,6 +5281,7 @@ def record_login_event(username, user_obj=None):
             st.session_state["login_session_id"] = session_id
         except Exception:
             pass
+        _register_streamlit_session(u_clean, session_id)
         entry = {
             "username": u_clean,
             "display_name": _login_display_name(u_clean, user_obj),
@@ -5294,7 +5303,7 @@ def record_login_event(username, user_obj=None):
     except Exception:
         pass
 
-def record_logout_event(username, session_id=None):
+def record_logout_event(username, session_id=None, auto=False):
     """Records the logout time for an open session of the given user.
 
     When session_id is provided the exact session is closed; otherwise the
@@ -5319,13 +5328,112 @@ def record_logout_event(username, session_id=None):
                     continue
                 if session_id and entry.get("session_id") != session_id:
                     continue
-                _apply_logout(entry, logout_ts, auto=False)
+                _apply_logout(entry, logout_ts, auto=auto)
                 changed = True
                 break
             if changed:
                 _write_login_log_unlocked(log)
     except Exception:
         pass
+
+def _get_streamlit_session_id():
+    """Returns the current Streamlit (websocket) session id, if available."""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        ctx = get_script_run_ctx()
+        return getattr(ctx, "session_id", None) if ctx else None
+    except Exception:
+        return None
+
+def _register_streamlit_session(username, login_session_id):
+    """Links the current Streamlit websocket session to its login-history row."""
+    try:
+        st_sid = _get_streamlit_session_id()
+        if not st_sid or not login_session_id:
+            return
+        with ACTIVE_STREAMLIT_SESSIONS_LOCK:
+            ACTIVE_STREAMLIT_SESSIONS[st_sid] = {
+                "username": str(username or "").lower().strip(),
+                "login_session_id": login_session_id,
+                "ts": time.time(),
+            }
+    except Exception:
+        pass
+
+def _login_session_recently_disconnected(login_session_id):
+    """True if this login row was just closed because its browser disconnected.
+
+    Guards against an in-flight heartbeat/rerun re-opening the row right after
+    the close. After a short guard window a real heartbeat means the session
+    reconnected (e.g. network blip), so the row may be re-opened.
+    """
+    if not login_session_id:
+        return False
+    try:
+        with ACTIVE_STREAMLIT_SESSIONS_LOCK:
+            ts = DISCONNECTED_LOGIN_SESSIONS.get(login_session_id)
+            if ts is None:
+                return False
+            if (time.time() - ts) < 5:
+                return True
+            DISCONNECTED_LOGIN_SESSIONS.pop(login_session_id, None)
+            return False
+    except Exception:
+        return False
+
+def _on_streamlit_session_disconnect(streamlit_session_id):
+    """Records logout the moment a browser tab/window disconnects.
+
+    Runs on Streamlit's event-loop thread (no st.session_state access).
+    Marked auto=True so a reconnecting session (page refresh / brief network
+    drop) re-opens the row via its next heartbeat.
+    """
+    try:
+        if not streamlit_session_id:
+            return
+        with ACTIVE_STREAMLIT_SESSIONS_LOCK:
+            info = ACTIVE_STREAMLIT_SESSIONS.pop(streamlit_session_id, None)
+            login_sid = info.get("login_session_id") if info else None
+            if login_sid:
+                now_ts = time.time()
+                DISCONNECTED_LOGIN_SESSIONS[login_sid] = now_ts
+                # prune old guard entries
+                for sid_key in [k for k, v in DISCONNECTED_LOGIN_SESSIONS.items() if now_ts - v > 3600]:
+                    DISCONNECTED_LOGIN_SESSIONS.pop(sid_key, None)
+        if not info:
+            return
+        username = info.get("username")
+        if username and login_sid:
+            record_logout_event(username, login_sid, auto=True)
+    except Exception:
+        pass
+
+def _install_streamlit_disconnect_hook():
+    """Patches Runtime.disconnect_session once per process so closing the
+    browser writes the logout date/time immediately (not after a delay)."""
+    try:
+        import streamlit.runtime as _st_runtime
+        runtime_cls = getattr(_st_runtime, "Runtime", None)
+        if runtime_cls is None:
+            return False
+        orig = getattr(runtime_cls, "disconnect_session", None)
+        if orig is None:
+            return False
+        if getattr(orig, "_login_tracker_hook", False):
+            return True
+
+        def _hooked_disconnect(self, session_id, *args, **kwargs):
+            try:
+                _on_streamlit_session_disconnect(session_id)
+            except Exception:
+                pass
+            return orig(self, session_id, *args, **kwargs)
+
+        _hooked_disconnect._login_tracker_hook = True
+        runtime_cls.disconnect_session = _hooked_disconnect
+        return True
+    except Exception:
+        return False
 
 def ensure_login_session_id(username):
     """Returns the current login session id, attaching a legacy open row if needed.
@@ -5339,6 +5447,9 @@ def ensure_login_session_id(username):
     except Exception:
         sid = None
     if sid:
+        if _login_session_recently_disconnected(sid):
+            return sid
+        _register_streamlit_session(username, sid)
         return sid
     if not username:
         return None
@@ -5361,6 +5472,7 @@ def ensure_login_session_id(username):
                 _write_login_log_unlocked(log)
                 break
         st.session_state["login_session_id"] = sid
+        _register_streamlit_session(u_clean, sid)
     except Exception:
         pass
     return sid
@@ -5373,6 +5485,8 @@ def _touch_login_session_heartbeat(session_id, username=None):
     still inside the app.
     """
     if not session_id:
+        return
+    if _login_session_recently_disconnected(session_id):
         return
     try:
         now_ts = time.time()
@@ -9498,6 +9612,12 @@ def render_bengali_supply_content():
                                         bm.delete_employer(e['id'])
                                         st.rerun()
 
+
+# Record logout immediately when the browser tab/window is closed
+try:
+    _install_streamlit_disconnect_hook()
+except Exception:
+    pass
 
 # 11. Main Entry
 # IMMEDIATE UI CLEANUP: Hide login screen elements the millisecond we are authenticated
