@@ -13,6 +13,7 @@ import pytz
 import base64
 import re
 import hmac
+import uuid
 import urllib.parse
 
 # Saudi Arabia timezone for consistent time display
@@ -36,6 +37,7 @@ if SRC_DIR not in sys.path:
 
 try:
     from src.core.contracts import ContractManager
+    from src.core.runtime_locks import LOGIN_HISTORY_LOCK, ONLINE_USERS_LOCK
     from src.data.bengali_manager import BengaliDataManager
     from src.utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from src.utils.data_utils import sort_by_reg_date_desc
@@ -43,6 +45,7 @@ try:
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
+    from core.runtime_locks import LOGIN_HISTORY_LOCK, ONLINE_USERS_LOCK
     from data.bengali_manager import BengaliDataManager
     from utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from utils.data_utils import sort_by_reg_date_desc
@@ -4866,6 +4869,20 @@ def silent_notification_monitor():
     if not st.session_state.get('user'):
         return
 
+    # Keep the session alive in online-users + login history, and auto-close
+    # records of browsers that were closed without pressing logout.
+    try:
+        _hb_user = st.session_state.get('user') or {}
+        _hb_sid = ensure_login_session_id(_hb_user.get('username', ''))
+        update_user_heartbeat(
+            _hb_user.get('username', ''),
+            _hb_user,
+            _hb_sid,
+        )
+        reconcile_open_login_sessions()
+    except Exception:
+        pass
+
     # Prime audio engine on first run
     if not st.session_state.get('audio_primed'):
         st.components.v1.html("""
@@ -5139,44 +5156,94 @@ def check_notifications():
     except Exception as e:
         print(f"[ERROR] Notification check failed: {e}")
 
-def update_user_heartbeat(username, user_info=None):
-    """Tracks active user sessions with last seen timestamp."""
+def update_user_heartbeat(username, user_info=None, session_id=None):
+    """Tracks active user sessions with last seen timestamp.
+
+    Also refreshes the login-history heartbeat of the current session, so a
+    session that never logs out (browser closed) can be closed automatically.
+    """
     try:
         active_file = os.path.join(BASE_DIR, "online_users.json")
-        data = {}
-        if os.path.exists(active_file):
-            try:
-                with open(active_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except:
-                data = {}
-        
-        now_ts = time.time()
-        data = {u: info for u, info in data.items() if isinstance(info, dict) and now_ts - info.get("last_seen", 0) < 300}
-        
-        if username:
-            u_clean = str(username).lower().strip()
-            display_name = u_clean
-            if user_info and isinstance(user_info, dict):
-                fn_ar = user_info.get("first_name_ar", "")
-                fa_ar = user_info.get("father_name_ar", "")
-                fn_en = user_info.get("first_name_en", "")
-                fa_en = user_info.get("father_name_en", "")
-                if fn_ar or fa_ar: display_name = f"{fn_ar} {fa_ar}".strip()
-                elif fn_en or fa_en: display_name = f"{fn_en} {fa_en}".strip()
-            
-            data[u_clean] = {
-                "username": u_clean,
-                "display_name": display_name,
-                "last_seen": now_ts
-            }
-        
-        with open(active_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with ONLINE_USERS_LOCK:
+            data = {}
+            if os.path.exists(active_file):
+                try:
+                    with open(active_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except:
+                    data = {}
+
+            now_ts = time.time()
+            data = {u: info for u, info in data.items() if isinstance(info, dict) and now_ts - info.get("last_seen", 0) < 300}
+
+            if username:
+                u_clean = str(username).lower().strip()
+                display_name = u_clean
+                if user_info and isinstance(user_info, dict):
+                    fn_ar = user_info.get("first_name_ar", "")
+                    fa_ar = user_info.get("father_name_ar", "")
+                    fn_en = user_info.get("first_name_en", "")
+                    fa_en = user_info.get("father_name_en", "")
+                    if fn_ar or fa_ar: display_name = f"{fn_ar} {fa_ar}".strip()
+                    elif fn_en or fa_en: display_name = f"{fn_en} {fa_en}".strip()
+
+                data[u_clean] = {
+                    "username": u_clean,
+                    "display_name": display_name,
+                    "last_seen": now_ts,
+                    "session_id": session_id,
+                }
+
+            with open(active_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
         pass
 
+    # Refresh the open login-history record for this session
+    try:
+        _touch_login_session_heartbeat(session_id, username)
+    except Exception:
+        pass
+
 LOGIN_HISTORY_FILE = os.path.join(BASE_DIR, "login_history.json")
+# If a session stops sending heartbeats for this long, it is considered closed
+# (browser/PC shut down). The logout time is the last heartbeat timestamp.
+LOGIN_SESSION_GRACE_SECONDS = 180
+_login_last_reconcile_ts = 0.0
+
+def _saudi_parts(ts):
+    """Converts an epoch timestamp to (date, time) strings in Saudi time."""
+    try:
+        dt = datetime.fromtimestamp(float(ts), SAUDI_TZ)
+    except Exception:
+        dt = get_saudi_time()
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%I:%M %p").replace("AM", "ص").replace("PM", "م")
+
+def _read_login_log_unlocked():
+    """Reads the login log. Caller must hold LOGIN_HISTORY_LOCK."""
+    if not os.path.exists(LOGIN_HISTORY_FILE):
+        return []
+    try:
+        with open(LOGIN_HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("log"), list):
+            return data["log"]
+    except Exception:
+        pass
+    return []
+
+def _write_login_log_unlocked(log):
+    """Atomically writes the login log. Caller must hold LOGIN_HISTORY_LOCK."""
+    tmp_file = LOGIN_HISTORY_FILE + ".tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump({"log": log}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, LOGIN_HISTORY_FILE)
+
+def _apply_logout(entry, logout_ts, auto=False):
+    """Stores logout date/time on a login entry (Saudi time)."""
+    entry["logout_ts"] = float(logout_ts)
+    entry["logout_date"], entry["logout_time"] = _saudi_parts(logout_ts)
+    entry["auto_closed"] = bool(auto)
 
 def _login_display_name(username, user_obj=None):
     """Display name for login records (Arabic name preferred)."""
@@ -5199,56 +5266,177 @@ def record_login_event(username, user_obj=None):
             return
         u_clean = str(username).lower().strip()
         now = get_saudi_time()
+        now_ts = time.time()
+        session_id = uuid.uuid4().hex
+        # Remember which history row belongs to this browser session
+        try:
+            st.session_state["login_session_id"] = session_id
+        except Exception:
+            pass
         entry = {
             "username": u_clean,
             "display_name": _login_display_name(u_clean, user_obj),
             "role": (user_obj.get("role", "") if isinstance(user_obj, dict) else ""),
-            "ts": time.time(),
+            "session_id": session_id,
+            "ts": now_ts,
+            "last_seen_ts": now_ts,
             "date": now.strftime("%Y-%m-%d"),
             "time": now.strftime("%I:%M %p").replace("AM", "ص").replace("PM", "م"),
             "logout_ts": None,
             "logout_date": None,
             "logout_time": None,
+            "auto_closed": False,
         }
-        log = []
-        if os.path.exists(LOGIN_HISTORY_FILE):
-            try:
-                with open(LOGIN_HISTORY_FILE, "r", encoding="utf-8") as f:
-                    log = json.load(f).get("log", [])
-            except:
-                log = []
-        log.append(entry)
-        with open(LOGIN_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"log": log}, f, ensure_ascii=False, indent=2)
+        with LOGIN_HISTORY_LOCK:
+            log = _read_login_log_unlocked()
+            log.append(entry)
+            _write_login_log_unlocked(log)
     except Exception:
         pass
 
-def record_logout_event(username):
-    """Records the logout time for the latest open (no logout) session of the given user."""
+def record_logout_event(username, session_id=None):
+    """Records the logout time for an open session of the given user.
+
+    When session_id is provided the exact session is closed; otherwise the
+    latest open session of that user is used (legacy fallback).
+    """
     try:
         if not username:
             return
         u_clean = str(username).lower().strip()
-        if not os.path.exists(LOGIN_HISTORY_FILE):
-            return
-        try:
-            with open(LOGIN_HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                log = data.get("log", []) if isinstance(data, dict) else []
-        except Exception:
-            return
-        now = get_saudi_time()
         logout_ts = time.time()
-        # Find the latest entry for this user that has no logout_time yet
-        for entry in reversed(log):
-            if isinstance(entry, dict) and str(entry.get("username", "")).lower().strip() == u_clean:
-                if entry.get("logout_ts") is None:
-                    entry["logout_ts"] = logout_ts
-                    entry["logout_date"] = now.strftime("%Y-%m-%d")
-                    entry["logout_time"] = now.strftime("%I:%M %p").replace("AM", "ص").replace("PM", "م")
-                    break
-        with open(LOGIN_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"log": log}, f, ensure_ascii=False, indent=2)
+        with LOGIN_HISTORY_LOCK:
+            log = _read_login_log_unlocked()
+            if not log:
+                return
+            changed = False
+            for entry in reversed(log):
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("username", "")).lower().strip() != u_clean:
+                    continue
+                if entry.get("logout_ts") is not None:
+                    continue
+                if session_id and entry.get("session_id") != session_id:
+                    continue
+                _apply_logout(entry, logout_ts, auto=False)
+                changed = True
+                break
+            if changed:
+                _write_login_log_unlocked(log)
+    except Exception:
+        pass
+
+def ensure_login_session_id(username):
+    """Returns the current login session id, attaching a legacy open row if needed.
+
+    Sessions that were already logged in before this tracking existed have no
+    session_id yet; the latest open record for the user is adopted so it can
+    still receive heartbeats and be auto-closed later.
+    """
+    try:
+        sid = st.session_state.get("login_session_id")
+    except Exception:
+        sid = None
+    if sid:
+        return sid
+    if not username:
+        return None
+    sid = uuid.uuid4().hex
+    u_clean = str(username).lower().strip()
+    try:
+        now_ts = time.time()
+        with LOGIN_HISTORY_LOCK:
+            log = _read_login_log_unlocked()
+            for entry in reversed(log):
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("username", "")).lower().strip() != u_clean:
+                    continue
+                if entry.get("logout_ts") is not None:
+                    continue
+                entry["session_id"] = sid
+                entry["last_seen_ts"] = now_ts
+                entry["auto_closed"] = False
+                _write_login_log_unlocked(log)
+                break
+        st.session_state["login_session_id"] = sid
+    except Exception:
+        pass
+    return sid
+
+def _touch_login_session_heartbeat(session_id, username=None):
+    """Refreshes last_seen_ts of this session's open login record.
+
+    Also re-opens a record that was auto-closed while the browser was only
+    suspended (mobile/background tab): a live heartbeat proves the user is
+    still inside the app.
+    """
+    if not session_id:
+        return
+    try:
+        now_ts = time.time()
+        with LOGIN_HISTORY_LOCK:
+            log = _read_login_log_unlocked()
+            if not log:
+                return
+            changed = False
+            for entry in reversed(log):
+                if not isinstance(entry, dict) or entry.get("session_id") != session_id:
+                    continue
+                if entry.get("logout_ts") is not None:
+                    if entry.get("auto_closed"):
+                        entry["logout_ts"] = None
+                        entry["logout_date"] = None
+                        entry["logout_time"] = None
+                        entry["auto_closed"] = False
+                        entry["last_seen_ts"] = now_ts
+                        changed = True
+                elif now_ts - float(entry.get("last_seen_ts") or 0) >= 15:
+                    entry["last_seen_ts"] = now_ts
+                    changed = True
+                break
+            if changed:
+                _write_login_log_unlocked(log)
+    except Exception:
+        pass
+
+def reconcile_open_login_sessions(grace_seconds=LOGIN_SESSION_GRACE_SECONDS, force=False):
+    """Auto-closes login records whose browser stopped sending heartbeats.
+
+    This is what fills the logout date/time when a user closes the browser
+    without pressing the logout button: the logout time is the last heartbeat
+    received from that session.
+    """
+    global _login_last_reconcile_ts
+    now_ts = time.time()
+    if not force and (now_ts - _login_last_reconcile_ts) < 60:
+        return
+    _login_last_reconcile_ts = now_ts
+    try:
+        current_sid = None
+        try:
+            current_sid = st.session_state.get("login_session_id")
+        except Exception:
+            pass
+        with LOGIN_HISTORY_LOCK:
+            log = _read_login_log_unlocked()
+            if not log:
+                return
+            changed = False
+            for entry in log:
+                if not isinstance(entry, dict) or entry.get("logout_ts") is not None:
+                    continue
+                sid = entry.get("session_id")
+                # Legacy rows (no session_id) are left untouched
+                if not sid or sid == current_sid:
+                    continue
+                last_seen = entry.get("last_seen_ts") or entry.get("ts") or 0
+                if last_seen and (now_ts - float(last_seen)) > grace_seconds:
+                    _apply_logout(entry, last_seen, auto=True)
+                    changed = True
+            if changed:
+                _write_login_log_unlocked(log)
     except Exception:
         pass
 
@@ -5283,11 +5471,8 @@ def inject_browser_close_logout_script(username):
 def load_login_history():
     """Returns login log list (oldest first)."""
     try:
-        if os.path.exists(LOGIN_HISTORY_FILE):
-            with open(LOGIN_HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data.get("log", [])
+        with LOGIN_HISTORY_LOCK:
+            return _read_login_log_unlocked()
     except Exception:
         pass
     return []
@@ -5295,8 +5480,8 @@ def load_login_history():
 def clear_login_history():
     """Clears the login history file."""
     try:
-        with open(LOGIN_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"log": []}, f, ensure_ascii=False, indent=2)
+        with LOGIN_HISTORY_LOCK:
+            _write_login_log_unlocked([])
         return True
     except Exception:
         return False
@@ -5387,7 +5572,11 @@ def render_top_banner():
     notif_count = len(notifs)
 
     if user:
-        update_user_heartbeat(user.get('username', ''), user)
+        update_user_heartbeat(
+            user.get('username', ''),
+            user,
+            ensure_login_session_id(user.get('username', '')),
+        )
 
     # 2. Styling and Content
     if lang == 'ar':
@@ -5839,7 +6028,10 @@ def dashboard():
             # Record logout time before ending session
             current_user = st.session_state.get("user", {})
             if isinstance(current_user, dict) and current_user.get("username"):
-                record_logout_event(current_user.get("username"))
+                record_logout_event(
+                    current_user.get("username"),
+                    st.session_state.get("login_session_id"),
+                )
             st.session_state.user = None
             # If this login had "remember me" enabled, hand the saved username
             # + persist flag to the login screen through query params so it
@@ -7284,6 +7476,11 @@ def render_login_history_content():
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if is_ar else "🔒 Access Denied")
         return
     st.title("🕓 " + t("login_history_title", lang))
+    # Fill logout date/time for sessions whose browser was closed without logout
+    try:
+        reconcile_open_login_sessions(force=True)
+    except Exception:
+        pass
     log = load_login_history()
     rows = [e for e in log if isinstance(e, dict)]
     rows = sorted(rows, key=lambda e: e.get("ts", 0), reverse=True)
