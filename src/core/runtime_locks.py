@@ -24,3 +24,16 @@ DISCONNECTED_LOGIN_SESSIONS = {}
 
 # Protects both registries above
 ACTIVE_STREAMLIT_SESSIONS_LOCK = threading.RLock()
+
+# Ensures only one background login-session reaper thread is started per process
+LOGIN_REAPER_STARTED = False
+
+
+def try_claim_login_reaper():
+    """Returns True exactly once per process, for starting the reaper thread."""
+    global LOGIN_REAPER_STARTED
+    with ACTIVE_STREAMLIT_SESSIONS_LOCK:
+        if LOGIN_REAPER_STARTED:
+            return False
+        LOGIN_REAPER_STARTED = True
+        return True
