@@ -270,6 +270,68 @@ DEVICE_REMEMBER_SECRET = b"alwazzan_luxury_recruitment_salt_2026_auth"
 DEVICE_USER_COOKIE = "_rec_saved_user"
 DEVICE_PERSIST_COOKIE = "_rec_saved_persist"
 
+def _decode_saved_password(raw_p: str) -> str:
+    """Decode the base64 password saved by the browser remember-me engine."""
+    if not raw_p:
+        return ""
+    try:
+        decoded = urllib.parse.unquote(str(raw_p)).strip()
+        if not decoded:
+            return ""
+        decoded += "=" * (-len(decoded) % 4)
+        return base64.b64decode(decoded).decode("utf-8")
+    except Exception:
+        return ""
+
+def _emit_remember_update(payload: Dict[str, Any]) -> None:
+    """Persist or clear the remembered login (username + password) in the browser.
+
+    Executed on the dashboard right after a successful login so it works whether
+    the user submitted the form with the mouse or with the Enter key.
+    """
+    try:
+        persist = bool(payload.get("persist"))
+        username = str(payload.get("u", "") or "").strip()
+        password = str(payload.get("p", "") or "")
+        u_enc = urllib.parse.quote(username, safe="")
+        p_b64 = base64.b64encode(password.encode("utf-8")).decode("ascii") if password else ""
+        p_cookie = urllib.parse.quote(p_b64, safe="")
+        data = json.dumps({"persist": persist, "u": u_enc, "p": p_b64, "pc": p_cookie})
+        script = f"""
+<script>
+(function() {{
+    var d = {data};
+    var secure = (window.location && window.location.protocol === "https:") ? "; Secure" : "";
+    var maxAge = "; path=/; max-age=31536000; SameSite=Lax" + secure;
+    function delCookie(name) {{
+        document.cookie = name + "=; path=/; max-age=0; SameSite=Lax" + secure;
+    }}
+    try {{
+        if (d.persist && d.u) {{
+            window.localStorage.setItem("_rec_saved_user", d.u);
+            window.localStorage.setItem("_rec_saved_persist", "1");
+            if (d.p) {{ window.localStorage.setItem("_rec_saved_pass_enc", d.p); }}
+            else {{ window.localStorage.removeItem("_rec_saved_pass_enc"); }}
+            document.cookie = "_rec_saved_user=" + d.u + maxAge;
+            document.cookie = "_rec_saved_persist=1" + maxAge;
+            if (d.pc) {{ document.cookie = "_rec_saved_pass_enc=" + d.pc + maxAge; }}
+            else {{ delCookie("_rec_saved_pass_enc"); }}
+        }} else {{
+            window.localStorage.removeItem("_rec_saved_user");
+            window.localStorage.removeItem("_rec_saved_persist");
+            window.localStorage.removeItem("_rec_saved_pass_enc");
+            delCookie("_rec_saved_user");
+            delCookie("_rec_saved_persist");
+            delCookie("_rec_saved_pass_enc");
+        }}
+    }} catch(e) {{}}
+}})();
+</script>
+"""
+        st.html(script, unsafe_allow_javascript=True)
+    except Exception as e:
+        print(f"[REMEMBER] failed to emit remember update: {e}")
+
 def get_device_saved_credentials() -> Dict[str, Any]:
     """Read saved login convenience data from client browser cookies or query params bootstrap.
 
@@ -284,13 +346,24 @@ def get_device_saved_credentials() -> Dict[str, Any]:
             u_param = qp.get("_u", "")
             if u_param:
                 u_clean = urllib.parse.unquote(u_param)
+                # Merge the password from cookies when this browser has them
+                # (localhost / normal deployments); otherwise the client-side
+                # engine fills the password from localStorage.
+                p_cookie = ""
+                try:
+                    cookies = st.context.cookies
+                    ck_user = urllib.parse.unquote(cookies.get(DEVICE_USER_COOKIE, "") or "")
+                    if ck_user == u_clean:
+                        p_cookie = _decode_saved_password(cookies.get("_rec_saved_pass_enc", ""))
+                except Exception:
+                    p_cookie = ""
                 try:
                     del qp["_p"]
                     if "_u" in qp:
                         del qp["_u"]
                 except Exception:
                     pass
-                return {"u": u_clean, "p": "", "persist": True}
+                return {"u": u_clean, "p": p_cookie, "persist": True}
     except Exception:
         pass
 
@@ -303,7 +376,7 @@ def get_device_saved_credentials() -> Dict[str, Any]:
                 raw_u = cookies.get(DEVICE_USER_COOKIE, "")
                 raw_p = cookies.get("_rec_saved_pass_enc", "")
                 u = urllib.parse.unquote(raw_u) if raw_u else ""
-                p = urllib.parse.unquote(raw_p) if raw_p else ""
+                p = _decode_saved_password(raw_p)
                 if u:
                     return {"u": u, "p": p, "persist": True}
         except Exception:
@@ -4233,17 +4306,23 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
     else: st.info("لا يتوفر رابط معاينة لهذا العامل.")
 
 def login_screen():
-    # 1. Bootstrap script: Synchronizes localStorage saved user & persist flag to Python
-    # This solves the Streamlit Cloud / Cloudflare cookie-stripping problem from its roots!
+    # 1. Bootstrap once per page load: when this browser has a saved login in
+    #    localStorage (the storage that always survives, including Streamlit
+    #    Cloud where custom cookies may be dropped by proxies), pass username +
+    #    persist flag through the URL so Python renders the login form with the
+    #    username filled and the checkbox already checked server-side.
     st.html("""
 <script>
 (function() {
     try {
-        var sp = localStorage.getItem("_rec_saved_persist");
-        var su = localStorage.getItem("_rec_saved_user");
+        if (window.__recRememberBootstrapRan) return;
+        window.__recRememberBootstrapRan = true;
+        var sp = window.localStorage.getItem("_rec_saved_persist");
+        var su = window.localStorage.getItem("_rec_saved_user");
         if (sp === "1" && su) {
             var url = new URL(window.location.href);
-            var decU = decodeURIComponent(su);
+            var decU = su;
+            try { decU = decodeURIComponent(su); } catch(e) {}
             if (url.searchParams.get("_u") !== decU || url.searchParams.get("_p") !== "1") {
                 url.searchParams.set("_u", decU);
                 url.searchParams.set("_p", "1");
@@ -4266,43 +4345,85 @@ if ('Notification' in window && Notification.permission === 'default') {
 </script>
 """, unsafe_allow_javascript=True)
 
-    # 3. Comprehensive React 18 compatible Autofill and Persistence Engine
+    # 3. Remember-Me engine (Arabic & English login screens)
+    #    - Restores saved username + password from this browser's localStorage
+    #      (with cookie fallback) into empty login fields.
+    #    - Never clicks the checkbox from JS (that would trigger a rerun that
+    #      wipes the filled values). The checkbox is rendered checked by
+    #      Python via the bootstrap above.
+    #    - Clears the saved login as soon as the user unchecks the box.
+    #    Saving on successful login is written server-side via
+    #    _emit_remember_update() so it works for both click and Enter submits.
     st.html("""
 <script>
 (function() {
-    function btoa_utf8(str) {
-        try { return window.btoa(unescape(encodeURIComponent(str))); } catch(e) { return window.btoa(str); }
-    }
+    try {
+        if (window.__recRememberAutofill) {
+            window.__recRememberAutofill();
+            return;
+        }
+    } catch(e) {}
     function atob_utf8(str) {
         try { return decodeURIComponent(escape(window.atob(str))); } catch(e) { return window.atob(str); }
     }
     function lsGet(name) {
         try { return window.localStorage.getItem(name); } catch(e) { return null; }
     }
-    function lsSet(name, val) {
-        try {
-            if (val === null || val === undefined) { window.localStorage.removeItem(name); }
-            else { window.localStorage.setItem(name, val); }
-        } catch(e) {}
-    }
     function lsDel(name) {
         try { window.localStorage.removeItem(name); } catch(e) {}
     }
-    function setCookie(name, value, days) {
-        var expires = "";
-        if (days) {
-            var date = new Date();
-            date.setTime(date.getTime() + (days * 24 * 60 * 60 * 1000));
-            expires = "; expires=" + date.toUTCString();
-        }
-        var secure = (window.location && window.location.protocol === "https:") ? "; Secure" : "";
-        document.cookie = name + "=" + (value || "") + expires + "; path=/; SameSite=Lax" + secure;
+    function getCookie(name) {
+        try {
+            var parts = document.cookie ? document.cookie.split('; ') : [];
+            for (var i = 0; i < parts.length; i++) {
+                var idx = parts[i].indexOf('=');
+                if (idx !== -1 && parts[i].substring(0, idx) === name) {
+                    return parts[i].substring(idx + 1);
+                }
+            }
+            return null;
+        } catch(e) { return null; }
     }
     function deleteCookie(name) {
-        document.cookie = name + '=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;';
+        try {
+            var secure = (window.location && window.location.protocol === "https:") ? "; Secure" : "";
+            document.cookie = name + "=; path=/; max-age=0; SameSite=Lax" + secure;
+        } catch(e) {}
     }
 
-    // React 18 value tracker setter for text/password inputs
+    function readSaved() {
+        var persist = lsGet("_rec_saved_persist");
+        if (persist !== "1" && persist !== "true") persist = getCookie("_rec_saved_persist");
+        var rawU = lsGet("_rec_saved_user");
+        if (!rawU) rawU = getCookie("_rec_saved_user");
+        var rawP = lsGet("_rec_saved_pass_enc");
+        if (!rawP) rawP = getCookie("_rec_saved_pass_enc");
+
+        var u = "";
+        var p = "";
+        try { if (rawU) u = decodeURIComponent(rawU); } catch(e) { u = rawU || ""; }
+        try {
+            if (rawP) {
+                var enc = rawP;
+                try { enc = decodeURIComponent(rawP); } catch(e2) {}
+                p = atob_utf8(enc);
+            }
+        } catch(e) { p = ""; }
+        return { persist: (persist === "1" || persist === "true"), u: u, p: p };
+    }
+
+    function clearSaved() {
+        lsDel("_rec_saved_user");
+        lsDel("_rec_saved_persist");
+        lsDel("_rec_saved_pass_enc");
+        deleteCookie("_rec_saved_user");
+        deleteCookie("_rec_saved_persist");
+        deleteCookie("_rec_saved_pass_enc");
+    }
+
+    var filling = false;
+
+    // React 18 compatible value setter for controlled text/password inputs
     function setReactValue(input, value) {
         if (!input || input.value === value) return;
         var lastVal = input.value;
@@ -4322,95 +4443,130 @@ if ('Notification' in window && Notification.permission === 'default') {
         input.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    function getFormFields(form) {
+        var inputs = Array.from(form.querySelectorAll('input'));
+        var ui = null, pi = null, ci = null;
+        var textInputs = [];
+        inputs.forEach(function(inp) {
+            var t = (inp.getAttribute('type') || 'text').toLowerCase();
+            if (t === 'checkbox') { ci = inp; }
+            else if (t === 'password') { pi = inp; textInputs.push(inp); }
+            else if (t === 'text' || t === '') { textInputs.push(inp); }
+        });
+        textInputs.forEach(function(inp) {
+            var al = ((inp.getAttribute('aria-label') || '') + ' ' + (inp.getAttribute('placeholder') || '')).toLowerCase();
+            if (al.indexOf('pass') !== -1 || al.indexOf('مرور') !== -1) { pi = inp; }
+            else if (al.indexOf('user') !== -1 || al.indexOf('مستخدم') !== -1) { ui = inp; }
+        });
+        if (!ui) {
+            for (var i = 0; i < textInputs.length; i++) {
+                if (textInputs[i] !== pi) { ui = textInputs[i]; break; }
+            }
+        }
+        if (!pi) {
+            for (var j = 0; j < textInputs.length; j++) {
+                if (textInputs[j] !== ui) { pi = textInputs[j]; break; }
+            }
+        }
+        return { ui: ui, pi: pi, ci: ci };
+    }
+
+    // Track the remember-me checkbox reliably. Browser/React event order for
+    // checkboxes is inconsistent, so we never trust ci.checked inside the event
+    // itself: we only clear after the click/change has fully settled.
+    function syncCheckbox(ci) {
+        if (!ci) return;
+        if (ci.checked) {
+            ci._recWasChecked = true;
+        } else if (ci._recWasChecked) {
+            ci._recWasChecked = false;
+            var cur = readSaved();
+            if (cur.persist) clearSaved();
+        }
+    }
+
+    function attachGuards(ui, pi, ci) {
+        function markTouched(el) {
+            if (!el || el._recGuard) return;
+            el._recGuard = true;
+            // Any input/change not caused by our own autofill counts as the
+            // user taking control of the field (so we never overwrite it).
+            el.addEventListener('input', function() {
+                if (!filling) el._recTouched = true;
+            }, true);
+            el.addEventListener('change', function() {
+                if (!filling) el._recTouched = true;
+            }, true);
+        }
+        markTouched(ui);
+        markTouched(pi);
+        if (ci && !ci._recGuard) {
+            ci._recGuard = true;
+            var uncheckTimer = null;
+            function scheduleUncheckCheck() {
+                if (uncheckTimer) return;
+                uncheckTimer = setTimeout(function() {
+                    uncheckTimer = null;
+                    syncCheckbox(ci);
+                }, 60);
+            }
+            ci.addEventListener('click', scheduleUncheckCheck, true);
+            ci.addEventListener('change', scheduleUncheckCheck, true);
+        }
+    }
+
     function doAutofill() {
         try {
-            var savedPersist = lsGet("_rec_saved_persist");
-            if (savedPersist !== "1") return;
-
-            var savedU = lsGet("_rec_saved_user");
-            var savedP = lsGet("_rec_saved_pass_enc");
-            if (savedU) savedU = decodeURIComponent(savedU);
-
             var forms = Array.from(document.querySelectorAll('div[data-testid="stForm"], form'));
             forms.forEach(function(form) {
-                var inputs = Array.from(form.querySelectorAll('input'));
-                var ui = null, pi = null, ci = null;
-                inputs.forEach(function(inp) {
-                    var t = (inp.getAttribute('type') || 'text').toLowerCase();
-                    if (t === 'password') { pi = inp; }
-                    else if (t === 'checkbox') { ci = inp; }
-                    else if (t === 'text' || t === '') { ui = inp; }
-                });
+                var f = getFormFields(form);
+                attachGuards(f.ui, f.pi, f.ci);
+                syncCheckbox(f.ci);
 
-                // Auto-fill Username if empty
-                if (ui && savedU && !ui.value) {
-                    setReactValue(ui, savedU);
+                var saved = readSaved();
+                if (!saved.persist) return;
+
+                // Restore Username if empty and untouched by the user
+                if (f.ui && saved.u && !f.ui.value && !f.ui._recTouched) {
+                    filling = true;
+                    try { setReactValue(f.ui, saved.u); } finally { filling = false; }
                 }
 
-                // Auto-fill Password
-                if (pi && savedP && !pi.value) {
-                    var decP = atob_utf8(savedP);
-                    if (decP) {
-                        setReactValue(pi, decP);
-                    }
+                // Restore Password if empty and untouched by the user.
+                // The checkbox itself is rendered checked by Python via the
+                // bootstrap params, so JS never clicks it (clicking would
+                // trigger a rerun that resets the just-filled values).
+                if (f.pi && saved.p && !f.pi.value && !f.pi._recTouched) {
+                    filling = true;
+                    try { setReactValue(f.pi, saved.p); } finally { filling = false; }
                 }
-
-                // Auto-check the remember checkbox
-                if (ci && !ci.checked) {
-                    ci.click();
-                }
-
-                // Hook Submit Button(s)
-                var buttons = form.querySelectorAll('button');
-                buttons.forEach(function(btn) {
-                    if (btn._remHooked) return;
-                    btn._remHooked = true;
-                    btn.addEventListener('click', function() {
-                        var curU = ui ? ui.value.trim() : '';
-                        var curP = pi ? pi.value : '';
-                        var curC = ci ? ci.checked : false;
-
-                        if (curU && curC) {
-                            var encU = encodeURIComponent(curU);
-                            lsSet("_rec_saved_user", encU);
-                            lsSet("_rec_saved_persist", "1");
-                            setCookie("_rec_saved_user", encU, 365);
-                            setCookie("_rec_saved_persist", "1", 365);
-                            if (curP) {
-                                var encP = btoa_utf8(curP);
-                                lsSet("_rec_saved_pass_enc", encP);
-                                setCookie("_rec_saved_pass_enc", encP, 365);
-                            }
-                        } else if (curU && !curC) {
-                            // User explicitly unchecked the box - clear saved data
-                            lsDel("_rec_saved_user");
-                            lsDel("_rec_saved_persist");
-                            lsDel("_rec_saved_pass_enc");
-                            deleteCookie("_rec_saved_user");
-                            deleteCookie("_rec_saved_persist");
-                            deleteCookie("_rec_saved_pass_enc");
-                        }
-                    }, true);
-                });
             });
         } catch(err) {
             console.error("Autofill error:", err);
         }
     }
 
-    // Run autofill immediately and on DOM changes
+    // Expose so reruns of this st.html block reuse the same engine instead of
+    // stacking duplicate observers and timers.
+    window.__recRememberAutofill = doAutofill;
+
+    // Run immediately and keep retrying: Streamlit can hydrate/rerender the
+    // form after the script first executes, and a language toggle or a failed
+    // login rerun can recreate the inputs.
     doAutofill();
     setTimeout(doAutofill, 100);
-    setTimeout(doAutofill, 500);
-    setTimeout(doAutofill, 1200);
+    setTimeout(doAutofill, 300);
+    setTimeout(doAutofill, 700);
+    setTimeout(doAutofill, 1500);
     setTimeout(doAutofill, 2500);
-
+    setTimeout(doAutofill, 4000);
     try {
         var obs = new MutationObserver(function() { doAutofill(); });
         if (document.body) {
             obs.observe(document.body, { childList: true, subtree: true });
         }
     } catch(e) {}
+    try { setInterval(doAutofill, 800); } catch(e) {}
 })();
 </script>
 """, unsafe_allow_javascript=True)
@@ -4430,24 +4586,29 @@ if ('Notification' in window && Notification.permission === 'default') {
     st.markdown(f'<div id="login-container-wrapper"><div class="luxury-main-title">{title_text}</div>', unsafe_allow_html=True)
     
     def render_login_box(suffix):
-        user_key = f"user_{suffix}"
-        pass_key = f"pass_{suffix}"
-        persist_key = f"persist_{suffix}"
+        # The generation nonce gives each fresh login form (after logout or
+        # clearing saved data) brand-new widget keys so the browser can never
+        # restore stale widget values from an earlier login form.
+        _gen = int(st.session_state.get("_login_form_gen", 0))
+        user_key = f"user_{suffix}_{_gen}"
+        pass_key = f"pass_{suffix}_{_gen}"
+        persist_key = f"persist_{suffix}_{_gen}"
         
         saved = get_device_saved_credentials()
-        saved_u = saved["u"]
+        saved_u = saved.get("u", "")
+        saved_p = saved.get("p", "")
         # Persist flag is per-device (this browser's own cookies only):
         # the box appears checked solely for the owner who enabled it,
         # and stays off for anyone opening the link elsewhere.
         saved_persist = bool(saved.get("persist", False))
 
-        # Username/persist convenience defaults live in Session State only
-        # (per-device cookies); the per-device JS fills the password field.
-        if (user_key not in st.session_state or not st.session_state.get(user_key)) and saved_u:
+        # Only seed widget defaults on first render so the user can freely edit
+        # or clear the fields afterwards without JS/Python refilling them.
+        if user_key not in st.session_state:
             st.session_state[user_key] = saved_u
-        
-        # Set persist checkbox state from cookies/storage
-        if persist_key not in st.session_state or not st.session_state.get(persist_key):
+        if pass_key not in st.session_state and saved_persist and saved_p:
+            st.session_state[pass_key] = saved_p
+        if persist_key not in st.session_state:
             st.session_state[persist_key] = saved_persist
 
         with st.form(f"login_form_{suffix}"):
@@ -4487,17 +4648,21 @@ if ('Notification' in window && Notification.permission === 'default') {
                         st.session_state.last_login_time = time.time()
                         record_login_event(user['username'], user)
                         st.session_state.show_welcome = True
-                        
-                        # Handle Remember Me for THIS device ONLY: username +
-                        # persist flag in cookies (for field defaults).
-                        # Username/password/persist flag in this browser's
-                        # localStorage are saved by the form's click-hook
-                        # from the live fields (untouched here). No auto-login:
-                        # the login form is always shown explicitly.
-                        should_persist = st.session_state.get(persist_key, False)
-                        if should_persist:
-                            st.session_state["_auth_saved_user"] = u.strip()
 
+                        # Queue writing/clearing remembered login for THIS
+                        # browser. The update runs on the dashboard so it works
+                        # for both click and Enter-key form submission.
+                        _persist_now = bool(st.session_state.get(persist_key, persist))
+                        st.session_state["_remember_enabled"] = _persist_now
+                        if _persist_now:
+                            st.session_state["_remember_username"] = u.strip()
+                        else:
+                            st.session_state.pop("_remember_username", None)
+                        st.session_state["_pending_remember_update"] = {
+                            "persist": _persist_now,
+                            "u": u.strip(),
+                            "p": p.strip(),
+                        }
                         st.rerun()
                     else:
                         st.error(t("invalid_creds", lang))
@@ -5210,6 +5375,12 @@ def dashboard():
     user = st.session_state.user
     lang = st.session_state.lang
 
+    # Persist or clear remembered login credentials in this browser right
+    # after a successful login (covers both click and Enter submissions).
+    _pending_remember = st.session_state.pop("_pending_remember_update", None)
+    if _pending_remember:
+        _emit_remember_update(_pending_remember)
+
     # --- 1. Ready for Welcome Animation ---
     
     # --- 2. Welcome Message ---
@@ -5493,6 +5664,24 @@ def dashboard():
             if isinstance(current_user, dict) and current_user.get("username"):
                 record_logout_event(current_user.get("username"))
             st.session_state.user = None
+            # If this login had "remember me" enabled, hand the saved username
+            # + persist flag to the login screen through query params so it
+            # renders prefilled & checked again even when custom cookies are
+            # stripped (Streamlit Cloud).
+            if st.session_state.get("_remember_enabled") and st.session_state.get("_remember_username"):
+                try:
+                    st.query_params["_u"] = st.session_state["_remember_username"]
+                    st.query_params["_p"] = "1"
+                except Exception:
+                    pass
+            # Reset login widget state so the remembered credentials are
+            # re-loaded cleanly from this browser's storage on the next login.
+            for _k in list(st.session_state.keys()):
+                if str(_k).startswith(("user_main", "pass_main", "persist_main")):
+                    st.session_state.pop(_k, None)
+            st.session_state["_login_form_gen"] = int(st.session_state.get("_login_form_gen", 0)) + 1
+            for _k in ("_pending_remember_update", "_remember_enabled", "_remember_username"):
+                st.session_state.pop(_k, None)
             st.html(f"""
             <script>
             (function() {{
@@ -5542,6 +5731,13 @@ def dashboard():
                 })();
                 </script>
                 """, unsafe_allow_javascript=True)
+                for _k in list(st.session_state.keys()):
+                    if str(_k).startswith(("user_main", "pass_main", "persist_main")):
+                        st.session_state.pop(_k, None)
+                st.session_state["_login_form_gen"] = int(st.session_state.get("_login_form_gen", 0)) + 1
+                for _k in ("_pending_remember_update", "_remember_username"):
+                    st.session_state.pop(_k, None)
+                st.session_state["_remember_enabled"] = False
                 st.success("تم مسح بيانات الدخول المحفوظة!" if lang == 'ar' else "Saved login data cleared!")
                 time.sleep(1)
                 st.rerun()
