@@ -53,7 +53,10 @@ class AuthManager:
                 continue
             rec = {k: v for k, v in cdata.items() if k != "avatar"}
             rec["username"] = rec.get("username") or key
-            if key in local_avatars:
+            cloud_avatar = str(cdata.get("avatar") or "")
+            if cloud_avatar:
+                rec["avatar"] = cloud_avatar
+            elif key in local_avatars:
                 rec["avatar"] = local_avatars[key]
             merged[key] = rec
         admin_missing = "admin" not in merged

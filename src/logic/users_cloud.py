@@ -5,8 +5,9 @@ Waking the app reboots it from the Git repo, wiping the ephemeral filesystem.
 Users are therefore mirrored to a hidden "AppUsers" worksheet inside the
 workers Google Spreadsheet (the service account already has access to it via
 DBClient). Local users.json stays as a fast cache; the sheet is the source
-of truth across restarts. Avatars (hundreds of KB of base64) are NOT synced
-— cells are limited to 50k chars — they remain local-only.
+of truth across restarts. Avatars are synced too: uploads are compressed to a
+small JPEG, and oversized legacy photos are shrunk before writing (Sheets
+cells are limited to 50k characters).
 
 NOTE: background only, no UI. The permissions page shows no banner/backup.
 """
@@ -17,7 +18,12 @@ import time
 
 WORKSHEET_TITLE = "AppUsers"
 HEADER = ["username", "password", "role", "first_name_ar", "father_name_ar",
-          "first_name_en", "father_name_en", "permissions", "updated_at"]
+          "first_name_en", "father_name_en", "permissions", "updated_at", "avatar"]
+
+# Google Sheets cell limit is 50,000 characters. Avatars are compressed on
+# upload, and oversized legacy avatars are shrunk before syncing so they never
+# break the whole users sync.
+MAX_AVATAR_CHARS = 45000
 
 # Serializes pull/push operations inside the process so concurrent sessions
 # cannot interleave read-modify-write cycles on the users database.
@@ -97,14 +103,45 @@ def pull_users():
                     "permissions": perms,
                     "username": uname,
                 }
+                avatar = col("avatar")
+                if avatar:
+                    users[uname]["avatar"] = avatar
             return users
         except Exception as e:
             print(f"[USERS_CLOUD] pull failed: {e}")
             return None
 
 
+def _avatar_for_cloud(avatar):
+    """Return an avatar that fits a Sheets cell, shrinking legacy oversized
+    photos (kept in users.json) to a small JPEG before syncing."""
+    avatar = str(avatar or "")
+    if not avatar or len(avatar) <= MAX_AVATAR_CHARS:
+        return avatar
+    try:
+        import base64
+        import io
+        from PIL import Image
+        if not avatar.startswith("data:image/"):
+            return ""
+        _header, b64 = avatar.split(",", 1)
+        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+        w, h = img.size
+        side = min(w, h)
+        img = img.crop(((w - side) // 2, (h - side) // 2,
+                        (w + side) // 2, (h + side) // 2))
+        img = img.resize((256, 256), Image.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=78, optimize=True)
+        compact = "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("utf-8")
+        return compact if len(compact) <= MAX_AVATAR_CHARS else ""
+    except Exception as e:
+        print(f"[USERS_CLOUD] avatar compress skipped: {e}")
+        return ""
+
+
 def push_users(users):
-    """Writes users to the cloud sheet (core fields only, no avatars).
+    """Writes users (including compressed avatars) to the cloud sheet.
 
     New rows are written over the top of the sheet first and any leftover old
     rows are cleared afterwards (instead of clear-then-write), so a concurrent
@@ -121,6 +158,7 @@ def push_users(users):
     for uname, u in (users or {}).items():
         if not isinstance(u, dict):
             continue
+        avatar = _avatar_for_cloud(u.get("avatar"))
         rows.append([
             str(uname).lower().strip(),
             str(u.get("password", "")),
@@ -131,6 +169,7 @@ def push_users(users):
             str(u.get("father_name_en", "")),
             json.dumps(u.get("permissions", []), ensure_ascii=False),
             now_s,
+            avatar,
         ])
 
     with USERS_LOCK:
@@ -142,9 +181,11 @@ def push_users(users):
                 old_len = len(old_values)
                 if len(rows) > ws.row_count:
                     ws.add_rows(len(rows) - ws.row_count)
+                if len(HEADER) > ws.col_count:
+                    ws.add_cols(len(HEADER) - ws.col_count)
                 ws.update(values=rows, range_name="A1")
                 if old_len > len(rows):
-                    ws.batch_clear([f"A{len(rows) + 1}:I{old_len}"])
+                    ws.batch_clear([f"A{len(rows) + 1}:J{old_len}"])
                 return True
             except Exception as e:
                 last_err = e
