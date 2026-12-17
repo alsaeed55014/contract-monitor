@@ -1,12 +1,8 @@
 """Durable cloud persistence for app users (fixes Streamlit Cloud sleep-reset bug).
 
 Problem: Streamlit Community Cloud puts free apps to sleep after inactivity.
-Waking the app (the "Yes, get this app back up!" button in the screenshot)
-reboots it from the Git repo, wiping the ephemeral filesystem. Since
-users.json is committed to the repo, every password change / new user made
-at runtime is LOST on wake-up (the app "reverts" to the old file).
-
-Fix: mirror the users database to a hidden "AppUsers" worksheet inside the
+Waking the app reboots it from the Git repo, wiping the ephemeral filesystem.
+Users are therefore mirrored to a hidden "AppUsers" worksheet inside the
 workers Google Spreadsheet (the service account already has access to it via
 DBClient). Local users.json stays as a fast cache; the sheet is the source
 of truth across restarts. Avatars (hundreds of KB of base64) are NOT synced
@@ -16,10 +12,16 @@ NOTE: background only, no UI. The permissions page shows no banner/backup.
 """
 
 import json
+import threading
+import time
 
 WORKSHEET_TITLE = "AppUsers"
 HEADER = ["username", "password", "role", "first_name_ar", "father_name_ar",
           "first_name_en", "father_name_en", "permissions", "updated_at"]
+
+# Serializes pull/push operations inside the process so concurrent sessions
+# cannot interleave read-modify-write cycles on the users database.
+USERS_LOCK = threading.RLock()
 
 
 def _get_sheet():
@@ -51,60 +53,70 @@ def _get_sheet():
         ws = sh.worksheet(WORKSHEET_TITLE)
     except Exception:
         ws = sh.add_worksheet(title=WORKSHEET_TITLE, rows=200, cols=len(HEADER))
-        ws.update("A1", [HEADER])
+        ws.update(values=[HEADER], range_name="A1")
     return ws
 
 
 def pull_users():
     """Reads users from the cloud sheet. Returns dict or None on any failure."""
-    try:
-        ws = _get_sheet()
-        values = ws.get_all_values()
-        if not values or len(values) < 2:
-            return {}
-        header = [str(h).strip() for h in values[0]]
-        idx = {h: i for i, h in enumerate(header)}
-        users = {}
-        for row in values[1:]:
-            if not row or not str(row[0]).strip():
-                continue
-            uname = str(row[0]).strip().lower()
+    with USERS_LOCK:
+        try:
+            ws = _get_sheet()
+            values = ws.get_all_values()
+            if not values or len(values) < 2:
+                return {}
+            header = [str(h).strip() for h in values[0]]
+            idx = {h: i for i, h in enumerate(header)}
+            users = {}
+            for row in values[1:]:
+                if not row or not str(row[0]).strip():
+                    continue
+                uname = str(row[0]).strip().lower()
+                # Ignore duplicate leftover rows (first occurrence is the newest
+                # because push_users writes new rows from the top then clears the tail).
+                if uname in users:
+                    continue
 
-            def col(name):
-                i = idx.get(name)
-                return str(row[i]).strip() if i is not None and i < len(row) else ""
+                def col(name):
+                    i = idx.get(name)
+                    return str(row[i]).strip() if i is not None and i < len(row) else ""
 
-            try:
-                perms = json.loads(col("permissions") or "[]")
-                if not isinstance(perms, list):
+                try:
+                    perms = json.loads(col("permissions") or "[]")
+                    if not isinstance(perms, list):
+                        perms = []
+                except Exception:
                     perms = []
-            except Exception:
-                perms = []
-            users[uname] = {
-                "password": col("password"),
-                "role": col("role") or "viewer",
-                "first_name_ar": col("first_name_ar"),
-                "father_name_ar": col("father_name_ar"),
-                "first_name_en": col("first_name_en"),
-                "father_name_en": col("father_name_en"),
-                "permissions": perms,
-                "username": uname,
-            }
-        return users
-    except Exception as e:
-        print(f"[USERS_CLOUD] pull failed: {e}")
-        return None
+                users[uname] = {
+                    "password": col("password"),
+                    "role": col("role") or "viewer",
+                    "first_name_ar": col("first_name_ar"),
+                    "father_name_ar": col("father_name_ar"),
+                    "first_name_en": col("first_name_en"),
+                    "father_name_en": col("father_name_en"),
+                    "permissions": perms,
+                    "username": uname,
+                }
+            return users
+        except Exception as e:
+            print(f"[USERS_CLOUD] pull failed: {e}")
+            return None
 
 
 def push_users(users):
-    """Writes users to the cloud sheet (core fields only, no avatars)."""
+    """Writes users to the cloud sheet (core fields only, no avatars).
+
+    New rows are written over the top of the sheet first and any leftover old
+    rows are cleared afterwards (instead of clear-then-write), so a concurrent
+    pull never sees an empty sheet. Retries transient API errors. Raises on
+    final failure so callers can roll back instead of silently losing a change.
+    """
     from datetime import datetime as _dt
     try:
         import pytz
         now_s = _dt.now(pytz.timezone("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M")
     except Exception:
         now_s = _dt.now().strftime("%Y-%m-%d %H:%M")
-    ws = _get_sheet()
     rows = [HEADER]
     for uname, u in (users or {}).items():
         if not isinstance(u, dict):
@@ -120,7 +132,23 @@ def push_users(users):
             json.dumps(u.get("permissions", []), ensure_ascii=False),
             now_s,
         ])
-    ws.clear()
-    if rows:
-        ws.update("A1", rows)
-    return True
+
+    with USERS_LOCK:
+        last_err = None
+        for attempt in range(3):
+            try:
+                ws = _get_sheet()
+                old_values = ws.get_all_values()
+                old_len = len(old_values)
+                if len(rows) > ws.row_count:
+                    ws.add_rows(len(rows) - ws.row_count)
+                ws.update(values=rows, range_name="A1")
+                if old_len > len(rows):
+                    ws.batch_clear([f"A{len(rows) + 1}:I{old_len}"])
+                return True
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+        print(f"[USERS_CLOUD] push failed: {last_err}")
+        raise last_err

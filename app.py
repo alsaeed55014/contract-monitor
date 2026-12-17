@@ -3,6 +3,7 @@ import pandas as pd
 import os
 import sys
 import json
+import copy
 import hashlib
 import threading
 import time
@@ -54,97 +55,227 @@ class AuthManager:
         self.users = {}
         self.is_bilingual = True # Version marker for session refresh
         self._cloud_sync_started = False
+        self._cloud_sync_done = threading.Event()
+        self._cloud_loaded = False
+        self._local_loaded = False
         # 1. حمِّن المستخدمين من الملف المحلي أولاً حتى تظهر شاشة الدخول فوراً
         self.load_users()
         # 2. مزامنة السحابة في خيط خلفي لا يمنع واجهة المستخدم
         self._start_cloud_sync()
 
+    def _default_admin_record(self):
+        return {
+            "password": self.hash_password("266519111"), # User's preferred password
+            "role": "admin",
+            "first_name_ar": "السعيد",
+            "father_name_ar": "الوزان",
+            "first_name_en": "Alsaeed",
+            "father_name_en": "Alwazzan",
+            "permissions": ["all"]
+        }
+
     def load_users(self):
         """تحميل المستخدمين من المخبأ المحلي (users.json) فقط — سريع وبدون شبكة.
         تتم مزامنة السحابة بشكل منفصل في خيط خلفي عبر _start_cloud_sync()."""
+        self.users = {}
+        self._local_loaded = False
         if os.path.exists(self.users_file):
             try:
                 with open(self.users_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    self.users = data.get("users", {})
+                    loaded = data.get("users", {})
+                    if isinstance(loaded, dict) and loaded:
+                        self.users = loaded
+                        self._local_loaded = True
             except Exception as e:
                 # Store error for UI feedback
                 self.load_error = str(e)
                 self.users = {}
 
-        # Ensure Default Admin
+        # Ensure Default Admin (in memory only here): on a fresh host without
+        # users.json, saving/pushing now would overwrite the cloud sheet with
+        # only the admin account before the real users are pulled.
         if "admin" not in self.users:
-            self.users["admin"] = {
-                "password": self.hash_password("266519111"), # User's preferred password
-                "role": "admin",
-                "first_name_ar": "السعيد",
-                "father_name_ar": "الوزان",
-                "first_name_en": "Alsaeed",
-                "father_name_en": "Alwazzan",
-                "permissions": ["all"]
-            }
-            self.save_users()
+            self.users["admin"] = self._default_admin_record()
 
     def _start_cloud_sync(self):
         """دمج مستخدمي السحابة على خيط خلفي بحيث لا تُحجب الواجهة أبداً."""
         if self._cloud_sync_started:
             return
         self._cloud_sync_started = True
-        t = threading.Thread(target=self._pull_and_merge_cloud, daemon=True, name="auth-cloud-sync")
+        t = threading.Thread(target=self._sync_from_cloud, daemon=True, name="auth-cloud-sync")
         t.start()
 
-    def _pull_and_merge_cloud(self):
-        """جلب المستخدمين من ورقة السحابة ودمجهم في self.users (في الخلفية)."""
+    def _build_cloud_merged(self, cloud):
+        """Build users dict from the cloud sheet (source of truth) while
+        preserving local-only avatars. Returns (merged_users, admin_missing)."""
+        local_avatars = {}
+        for uname, udata in self.users.items():
+            if isinstance(udata, dict) and udata.get("avatar"):
+                local_avatars[str(uname).strip().lower()] = udata["avatar"]
+        merged = {}
+        for uname, cdata in cloud.items():
+            if not isinstance(cdata, dict):
+                continue
+            key = str(uname).strip().lower()
+            if not key:
+                continue
+            rec = {k: v for k, v in cdata.items() if k != "avatar"}
+            rec["username"] = rec.get("username") or key
+            if key in local_avatars:
+                rec["avatar"] = local_avatars[key]
+            merged[key] = rec
+        admin_missing = "admin" not in merged
+        if admin_missing:
+            adm = self.users.get("admin")
+            merged["admin"] = dict(adm) if isinstance(adm, dict) else self._default_admin_record()
+        return merged, admin_missing
+
+    def _sync_from_cloud(self):
+        """جلب المستخدمين من ورقة السحابة واعتمادها كمصدر رسمي للحقيقة.
+        أي مستخدم محذوف من السحابة يُحذف محلياً ولا يُعاد إضافته أبداً."""
         try:
-            from src.logic.users_cloud import pull_users, push_users
-            cloud = pull_users()
-        except Exception:
-            cloud = None
-        if not isinstance(cloud, dict) or not cloud:
-            return
+            from src.logic.users_cloud import USERS_LOCK, pull_users, push_users
+            with USERS_LOCK:
+                try:
+                    cloud = pull_users()
+                except Exception as e:
+                    print(f"[AUTH] cloud pull failed: {e}")
+                    cloud = None
+                if isinstance(cloud, dict):
+                    if cloud:
+                        # Cloud is authoritative: replace the local list so
+                        # deleted users cannot be resurrected from stale files.
+                        merged, admin_missing = self._build_cloud_merged(cloud)
+                        self.users = merged
+                        self._cloud_loaded = True
+                        self._write_local_users()
+                        if admin_missing:
+                            try:
+                                push_users(self.users)
+                            except Exception as e:
+                                print(f"[AUTH] cloud mirror failed: {e}")
+                    else:
+                        # Sheet exists but is empty (brand-new install): seed
+                        # it once from local users (including default admin).
+                        try:
+                            push_users(self.users)
+                            self._cloud_loaded = True
+                            self._write_local_users()
+                        except Exception as e:
+                            print(f"[AUTH] cloud seed failed: {e}")
+        except Exception as e:
+            print(f"[AUTH] cloud sync failed: {e}")
+        finally:
+            self._cloud_sync_done.set()
+
+    def _write_local_users(self):
+        """Atomically persist self.users to the local users.json cache."""
+        tmp_path = self.users_file + ".tmp"
         try:
-            local_only = [u for u in self.users if u not in cloud]
-            for uname, cdata in cloud.items():
-                if uname in self.users and isinstance(self.users[uname], dict):
-                    av = self.users[uname].get("avatar")
-                    self.users[uname].update({k: v for k, v in cdata.items() if k != "avatar"})
-                    if av and not self.users[uname].get("avatar"):
-                        self.users[uname]["avatar"] = av
-                else:
-                    self.users[uname] = cdata
-            # Persist merged result locally so it survives cloud-unreachable restarts
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump({"users": self.users}, f, ensure_ascii=False, indent=4)
+            os.replace(tmp_path, self.users_file)
+            return True
+        except Exception as e:
+            print(f"Error saving users: {e}")
             try:
-                with open(self.users_file, 'w', encoding='utf-8') as f:
-                    json.dump({"users": self.users}, f, ensure_ascii=False, indent=4)
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
             except Exception:
                 pass
-            # Converge: push back any local-only users so nothing is lost
-            if local_only:
-                try:
-                    push_users(self.users)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+            return False
+
+    def _reload_latest_cloud_locked(self, pull_users):
+        """Make cloud the source of truth before applying any mutation so a
+        stale session can never re-push a deleted user back to the sheet.
+        Caller must hold USERS_LOCK. Returns True when cloud was reachable."""
+        try:
+            cloud = pull_users()
+        except Exception as e:
+            print(f"[AUTH] cloud pull failed: {e}")
+            return False
+        if not isinstance(cloud, dict):
+            return False
+        if cloud:
+            merged, _admin_missing = self._build_cloud_merged(cloud)
+            self.users = merged
+            self._cloud_loaded = True
+            self._write_local_users()
+        return True
+
+    def _run_mutation(self, apply_fn):
+        """Pull latest cloud users, apply change, write local + cloud, and roll
+        back both if the cloud write fails. Returns (ok, result)."""
+        try:
+            from src.logic.users_cloud import USERS_LOCK, pull_users, push_users
+        except Exception as e:
+            print(f"[AUTH] cloud module unavailable: {e}")
+            snapshot = copy.deepcopy(self.users)
+            try:
+                ok, result = apply_fn(self.users)
+            except Exception as ex:
+                self.users = snapshot
+                return False, f"خطأ: {ex}"
+            if not ok:
+                return False, result
+            if not self._write_local_users():
+                self.users = snapshot
+                return False, "تعذر حفظ البيانات محلياً"
+            return True, result
+
+        with USERS_LOCK:
+            self._reload_latest_cloud_locked(pull_users)
+            snapshot = copy.deepcopy(self.users)
+            try:
+                ok, result = apply_fn(self.users)
+            except Exception as ex:
+                self.users = snapshot
+                return False, f"خطأ: {ex}"
+            if not ok:
+                return False, result
+            if not self._write_local_users():
+                self.users = snapshot
+                return False, "تعذر حفظ البيانات محلياً"
+            try:
+                push_users(self.users)
+            except Exception as e:
+                print(f"[AUTH] cloud mirror failed: {e}")
+                self.users = snapshot
+                self._write_local_users()
+                return False, "تعذر حفظ التعديل في السحابة. تحقق من الاتصال وحاول مرة أخرى"
+            return True, result
 
     def save_users(self):
         try:
-            with open(self.users_file, 'w', encoding='utf-8') as f:
-                json.dump({"users": self.users}, f, ensure_ascii=False, indent=4)
+            from src.logic.users_cloud import USERS_LOCK, push_users
+            with USERS_LOCK:
+                if not self._write_local_users():
+                    return False
+                try:
+                    push_users(self.users)
+                except Exception as e:
+                    print(f"[AUTH] cloud mirror failed: {e}")
+                    return False
+            return True
         except Exception as e:
-            print(f"Error saving users: {e}")
-        # Silent background mirror so password changes / new users survive sleep/wake
-        try:
-            from src.logic.users_cloud import push_users
-            push_users(self.users)
-        except Exception as e:
-            print(f"[AUTH] cloud mirror failed: {e}")
+            print(f"[AUTH] save failed: {e}")
+            return False
 
     def hash_password(self, password):
         return hashlib.sha256(str(password).encode()).hexdigest()
 
     def authenticate(self, username, password):
         username = username.lower().strip()
+        # On a fresh host (no local users.json) or for a user not yet in the
+        # local cache, wait briefly for the initial cloud sync to finish so
+        # cloud users (and the real admin password) are available.
+        if not self._cloud_sync_done.is_set() and (not self._local_loaded or username not in self.users):
+            self._cloud_sync_done.wait(timeout=10.0)
+        # Never allow logging in with the synthesized default admin when there
+        # is no local database and the cloud could not be loaded.
+        if not self._local_loaded and not self._cloud_loaded:
+            return None
         if username in self.users:
             stored_hash = self.users[username].get("password")
             if stored_hash == self.hash_password(password):
@@ -153,31 +284,34 @@ class AuthManager:
 
     def add_user(self, username, password, role="viewer", f_ar="", fa_ar="", f_en="", fa_en=""):
         username = username.lower().strip()
-        if username in self.users:
-            return False, "User already exists"
-        self.users[username] = {
-            "password": self.hash_password(password),
-            "role": role,
-            "first_name_ar": f_ar, "father_name_ar": fa_ar,
-            "first_name_en": f_en, "father_name_en": fa_en,
-            "permissions": ["all"] if role == "admin" else []
-        }
-        self.save_users()
-        return True, "User added successfully"
+        def _apply(users):
+            if not username:
+                return False, "اسم المستخدم فارغ"
+            if username in users:
+                return False, "User already exists"
+            users[username] = {
+                "password": self.hash_password(password),
+                "role": role,
+                "first_name_ar": f_ar, "father_name_ar": fa_ar,
+                "first_name_en": f_en, "father_name_en": fa_en,
+                "permissions": ["all"] if role == "admin" else []
+            }
+            return True, "User added successfully"
+        return self._run_mutation(_apply)
 
     def update_password(self, username, new_password):
-        username = str(username).strip()
-        target = None
-        for u in self.users:
-            if u.lower() == username.lower():
-                target = u
-                break
-        
-        if target:
-            self.users[target]["password"] = self.hash_password(new_password)
-            self.save_users()
-            return True
-        return False
+        def _apply(users):
+            target = None
+            for u in users:
+                if u.lower() == str(username).strip().lower():
+                    target = u
+                    break
+            if not target:
+                return False, False
+            users[target]["password"] = self.hash_password(new_password)
+            return True, True
+        ok, _ = self._run_mutation(_apply)
+        return ok
 
     def delete_user(self, username):
         try:
@@ -193,66 +327,86 @@ class AuthManager:
         target = str(username).strip().lower()
         if target == "admin":
             return False, "لا يمكن حذف المدير الرئيسي"
-            
-        # find original key
-        user_to_del = None
-        for u in self.users:
-            if u.lower() == target:
-                user_to_del = u
-                break
-        
-        if user_to_del:
-            try:
-                del self.users[user_to_del]
-                self.save_users()
-                return True, "تم الحذف"
-            except Exception as e:
-                return False, f"خطأ أثناء الحذف: {str(e)}"
-        
-        return False, "المستخدم غير موجود في النظام"
+
+        def _apply(users):
+            user_to_del = None
+            for u in users:
+                if u.lower() == target:
+                    user_to_del = u
+                    break
+            if not user_to_del:
+                return False, "المستخدم غير موجود في النظام"
+            del users[user_to_del]
+            return True, "تم الحذف"
+
+        ok, result = self._run_mutation(_apply)
+        if not ok:
+            return False, result
+        return True, result
 
     def update_role(self, username, new_role):
-        username = str(username).strip()
-        target = None
-        for u in self.users:
-            if u.lower() == username.lower():
-                target = u
-                break
-        
-        if target:
-            self.users[target]["role"] = new_role
-            self.users[target]["permissions"] = ["read"] if new_role == "viewer" else ["all"]
-            self.save_users()
-            return True
-        return False
+        def _apply(users):
+            target = None
+            for u in users:
+                if u.lower() == str(username).strip().lower():
+                    target = u
+                    break
+            if not target:
+                return False, False
+            users[target]["role"] = new_role
+            users[target]["permissions"] = ["read"] if new_role == "viewer" else ["all"]
+            return True, True
+        ok, _ = self._run_mutation(_apply)
+        return ok
 
     def update_profile(self, username, f_ar=None, fa_ar=None, f_en=None, fa_en=None):
-        target = str(username).lower().strip()
-        if target in self.users:
-            if f_ar is not None: self.users[target]["first_name_ar"] = f_ar
-            if fa_ar is not None: self.users[target]["father_name_ar"] = fa_ar
-            if f_en is not None: self.users[target]["first_name_en"] = f_en
-            if fa_en is not None: self.users[target]["father_name_en"] = fa_en
-            self.save_users()
-            return True
-        return False
+        def _apply(users):
+            target = str(username).strip().lower()
+            match = None
+            for u in users:
+                if u.lower() == target:
+                    match = u
+                    break
+            if not match:
+                return False, False
+            if f_ar is not None: users[match]["first_name_ar"] = f_ar
+            if fa_ar is not None: users[match]["father_name_ar"] = fa_ar
+            if f_en is not None: users[match]["first_name_en"] = f_en
+            if fa_en is not None: users[match]["father_name_en"] = fa_en
+            return True, True
+        ok, _ = self._run_mutation(_apply)
+        return ok
 
     def update_permissions(self, username, perms_list):
-        target = str(username).lower().strip()
-        if target in self.users:
-            self.users[target]["permissions"] = perms_list
-            self.save_users()
-            return True
-        return False
+        def _apply(users):
+            target = str(username).strip().lower()
+            match = None
+            for u in users:
+                if u.lower() == target:
+                    match = u
+                    break
+            if not match:
+                return False, False
+            users[match]["permissions"] = perms_list
+            return True, True
+        ok, _ = self._run_mutation(_apply)
+        return ok
 
     def update_avatar(self, username, avatar_b64):
-        """Save a base64-encoded profile photo for the user."""
-        target = str(username).lower().strip()
-        if target in self.users:
-            self.users[target]["avatar"] = avatar_b64
-            self.save_users()
-            return True
-        return False
+        """Save a base64-encoded profile photo for the user (local-only field)."""
+        def _apply(users):
+            target = str(username).strip().lower()
+            match = None
+            for u in users:
+                if u.lower() == target:
+                    match = u
+                    break
+            if not match:
+                return False, False
+            users[match]["avatar"] = avatar_b64
+            return True, True
+        ok, _ = self._run_mutation(_apply)
+        return ok
 
     def get_avatar(self, username):
         """Get the base64-encoded profile photo for the user, or None."""
