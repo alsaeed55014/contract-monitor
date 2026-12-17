@@ -5358,7 +5358,10 @@ def _get_streamlit_session_id():
     """Returns the current Streamlit (websocket) session id, if available."""
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
-        ctx = get_script_run_ctx()
+        try:
+            ctx = get_script_run_ctx(suppress_warning=True)
+        except TypeError:
+            ctx = get_script_run_ctx()
         return getattr(ctx, "session_id", None) if ctx else None
     except Exception:
         return None
@@ -7714,6 +7717,30 @@ def render_translator_content():
         </div>
         """, unsafe_allow_html=True)
 
+def _format_session_duration(login_ts, logout_ts, is_ar=True):
+    """Formats elapsed time between login and logout (e.g. 1 س 20 د)."""
+    try:
+        if login_ts is None or logout_ts is None:
+            return "—"
+        seconds = int(round(float(logout_ts) - float(login_ts)))
+        if seconds < 0:
+            seconds = 0
+        days, rem = divmod(seconds, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, secs = divmod(rem, 60)
+        parts = []
+        if days:
+            parts.append(f"{days} ي" if is_ar else f"{days}d")
+        if hours:
+            parts.append(f"{hours} س" if is_ar else f"{hours}h")
+        if minutes:
+            parts.append(f"{minutes} د" if is_ar else f"{minutes}m")
+        if not parts:
+            parts.append(f"{secs} ث" if is_ar else f"{secs}s")
+        return " ".join(parts)
+    except Exception:
+        return "—"
+
 def render_login_history_content():
     """Admin-only login history log: view, clear, or keep records as-is."""
     lang = st.session_state.lang
@@ -7743,6 +7770,7 @@ def render_login_history_content():
             ("وقت الدخول" if is_ar else "Login Time"): e.get("time", ""),
             ("تاريخ الخروج" if is_ar else "Logout Date"): e.get("logout_date") or ("—" if is_ar else "—"),
             ("وقت الخروج" if is_ar else "Logout Time"): e.get("logout_time") or ("لم يسجل خروج" if is_ar else "Not logged out"),
+            ("مدة الجلسة" if is_ar else "Session Duration"): _format_session_duration(e.get("ts"), e.get("logout_ts"), is_ar),
         } for e in rows])
         st.dataframe(disp, width="content", hide_index=True, column_config=__apply_pinned_columns(disp))
     st.divider()
