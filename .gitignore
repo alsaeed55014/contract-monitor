@@ -22,6 +22,7 @@ whatsapp_history.json
 whatsapp_history_*.json
 login_history.json
 online_users.json
+activity_log.jsonl
 credentials.json
 service_account.json
 users.json

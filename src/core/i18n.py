@@ -34,6 +34,8 @@ TRANSLATIONS = {
     "order_processing": {"ar": "معالجة الطلبات", "en": "Order Processing"},
     "permissions": {"ar": "الصلاحيات", "en": "Permissions"},
     "login_history": {"ar": "تاريخ الدخول", "en": "Login History"},
+    "employee_reports": {"ar": "تقارير الموظفين", "en": "Employee Reports"},
+    "employee_reports_title": {"ar": "تقارير الموظفين والنشاط", "en": "Employee Activity Reports"},
     "login_history_title": {"ar": "سجل تاريخ الدخول", "en": "Login History Log"},
     "last_login": {"ar": "آخر دخول", "en": "Last login"},
     "clear_history_btn": {"ar": "🗑️ مسح السجل", "en": "🗑️ Clear History"},

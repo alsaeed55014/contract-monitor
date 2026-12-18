@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import io
 import os
 import sys
 import json
@@ -42,6 +43,12 @@ try:
         ACTIVE_STREAMLIT_SESSIONS, DISCONNECTED_LOGIN_SESSIONS,
         ACTIVE_STREAMLIT_SESSIONS_LOCK, try_claim_login_reaper,
     )
+    from src.core.activity_tracker import (
+        configure_activity_log, log_activity, load_activity_events,
+        clear_activity_events, track_current_action, page_label as activity_page_label,
+        action_label as activity_action_label, format_duration as activity_format_duration,
+        event_summary as activity_event_summary, get_display_name as activity_display_name,
+    )
     from src.data.bengali_manager import BengaliDataManager
     from src.utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from src.utils.data_utils import sort_by_reg_date_desc
@@ -54,10 +61,21 @@ except ImportError:
         ACTIVE_STREAMLIT_SESSIONS, DISCONNECTED_LOGIN_SESSIONS,
         ACTIVE_STREAMLIT_SESSIONS_LOCK, try_claim_login_reaper,
     )
+    from core.activity_tracker import (
+        configure_activity_log, log_activity, load_activity_events,
+        clear_activity_events, track_current_action, page_label as activity_page_label,
+        action_label as activity_action_label, format_duration as activity_format_duration,
+        event_summary as activity_event_summary, get_display_name as activity_display_name,
+    )
     from data.bengali_manager import BengaliDataManager
     from utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from utils.data_utils import sort_by_reg_date_desc
     from core.matcher import CandidateMatcher, format_match_result, _find_city_region, _fuzzy_match, REGION_PROXIMITY, REGION_MAP
+
+try:
+    configure_activity_log(BASE_DIR)
+except Exception:
+    pass
 
 # 2. Local Auth Class to prevent Import/Sync Errors
 class AuthManager:
@@ -2759,6 +2777,35 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
         </h2>
     </div>
     """, unsafe_allow_html=True)
+
+    # Tracked copy-phone action: quick copy for the worker with an activity log entry.
+    try:
+        _act_ident = _extract_worker_identity(worker_row)
+        _act_worker_name = _act_ident.get("name") or str(worker_name or "Worker")
+        _act_worker_phone = _act_ident.get("phone") or ""
+        if _act_worker_phone:
+            if st.button(
+                "📋 " + ("نسخ رقم الهاتف: " if lang == 'ar' else "Copy phone: ") + _act_worker_phone,
+                key=f"copy_phone_{key_prefix}_{worker_id}",
+                width='content',
+            ):
+                _activity_track(
+                    "copy_phone",
+                    summary_ar=f"نسخ رقم هاتف العامل: {_act_worker_name} — {_act_worker_phone}",
+                    summary_en=f"Copied worker phone: {_act_worker_name} — {_act_worker_phone}",
+                    target=f"{_act_worker_name} — {_act_worker_phone}",
+                    details={
+                        "name": _act_worker_name,
+                        "phone": _act_worker_phone,
+                        "nationality": _act_ident.get("nationality", ""),
+                        "job": _act_ident.get("job", ""),
+                        "source_page": st.session_state.get("page", "search"),
+                    },
+                )
+                _copy_text_to_clipboard(_act_worker_phone)
+                st.toast("✅ " + ("تم نسخ رقم الهاتف" if lang == 'ar' else "Phone copied"))
+    except Exception:
+        pass
     
     col_a, col_b = st.columns([1, 1])
     
@@ -5736,6 +5783,377 @@ def clear_login_history():
     except Exception:
         return False
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Employee activity tracking helpers (page visits, searches, worker actions)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _activity_track(action, summary_ar="", summary_en="", target="", details=None, page=None):
+    """Records an activity event for the current logged-in user (best effort)."""
+    try:
+        user = st.session_state.get("user")
+        if not isinstance(user, dict) or not user.get("username"):
+            return None
+        try:
+            if _is_current_streamlit_run_stale():
+                return None
+        except Exception:
+            pass
+        username = str(user.get("username", "")).lower().strip()
+        if not username:
+            return None
+        sid = None
+        try:
+            sid = st.session_state.get("login_session_id")
+            if not sid:
+                sid = ensure_login_session_id(username)
+        except Exception:
+            sid = None
+        cur_page = page or st.session_state.get("page", "dashboard")
+        return log_activity(
+            username=username,
+            display_name=activity_display_name(user, username),
+            role=user.get("role", ""),
+            session_id=sid,
+            page=cur_page,
+            action=action,
+            summary_ar=summary_ar,
+            summary_en=summary_en,
+            target=target,
+            details=details or {},
+        )
+    except Exception:
+        return None
+
+def _track_page_visit(page):
+    """Logs page entry and previous page dwell time once per navigation."""
+    try:
+        if not isinstance(st.session_state.get("user"), dict):
+            return
+        try:
+            if _is_current_streamlit_run_stale():
+                return
+        except Exception:
+            pass
+        now_ts = time.time()
+        prev_page = st.session_state.get("_activity_current_page")
+        if prev_page == page:
+            return
+        prev_started = st.session_state.get("_activity_page_started_ts")
+        if prev_page:
+            try:
+                dwell = max(0, int(round(now_ts - float(prev_started)))) if prev_started else 0
+            except Exception:
+                dwell = 0
+            p_ar, p_en = activity_page_label(prev_page)
+            _activity_track(
+                "page_leave",
+                summary_ar=f"غادر صفحة {p_ar} — المدة: {activity_format_duration(dwell, True)}",
+                summary_en=f"Left {p_en} — duration: {activity_format_duration(dwell, False)}",
+                target=p_ar,
+                details={"page": prev_page, "duration_seconds": dwell},
+                page=prev_page,
+            )
+        p_ar, p_en = activity_page_label(page)
+        _activity_track(
+            "page_view",
+            summary_ar=f"فتح صفحة {p_ar}",
+            summary_en=f"Opened {p_en}",
+            target=p_ar,
+            details={"page": page},
+            page=page,
+        )
+        st.session_state["_activity_current_page"] = page
+        st.session_state["_activity_page_started_ts"] = now_ts
+        st.session_state.pop("_activity_last_worker_view", None)
+    except Exception:
+        pass
+
+def _finish_activity_page():
+    """Logs leaving the current page (used on explicit logout)."""
+    try:
+        prev_page = st.session_state.get("_activity_current_page")
+        if not prev_page:
+            return
+        started = st.session_state.get("_activity_page_started_ts")
+        try:
+            dwell = max(0, int(round(time.time() - float(started)))) if started else 0
+        except Exception:
+            dwell = 0
+        p_ar, p_en = activity_page_label(prev_page)
+        _activity_track(
+            "page_leave",
+            summary_ar=f"غادر صفحة {p_ar} — المدة: {activity_format_duration(dwell, True)}",
+            summary_en=f"Left {p_en} — duration: {activity_format_duration(dwell, False)}",
+            target=p_ar,
+            details={"page": prev_page, "duration_seconds": dwell},
+            page=prev_page,
+        )
+        st.session_state.pop("_activity_current_page", None)
+        st.session_state.pop("_activity_page_started_ts", None)
+    except Exception:
+        pass
+
+def _worker_cell_text(value):
+    try:
+        if value is None:
+            return ""
+        import pandas as _pd
+        try:
+            missing = _pd.isna(value)
+            if isinstance(missing, bool) and missing:
+                return ""
+        except Exception:
+            pass
+        text = str(value).strip()
+        if text.lower() in ("nan", "none", "null", "<na>", "nat"):
+            return ""
+        if text.endswith(".0") and text[:-2].isdigit():
+            text = text[:-2]
+        return text
+    except Exception:
+        return ""
+
+def _extract_worker_identity(worker_row):
+    """Extracts worker name/phone/nationality/job from a row (Series/dict)."""
+    out = {"name": "", "phone": "", "nationality": "", "job": ""}
+    try:
+        items = []
+        if isinstance(worker_row, dict):
+            items = list(worker_row.items())
+        elif hasattr(worker_row, "items"):
+            items = list(worker_row.items())
+        elif hasattr(worker_row, "index"):
+            items = [(k, worker_row[k]) for k in worker_row.index]
+        norm_items = []
+        for k, v in items:
+            k_norm = " ".join(str(k).lower().replace("?", "").replace("↓", "").strip(": ").split())
+            val = _worker_cell_text(v)
+            if val:
+                norm_items.append((k_norm, str(k), val))
+
+        def first_exact(aliases):
+            for alias in aliases:
+                a = " ".join(str(alias).lower().replace("?", "").replace("↓", "").strip(": ").split())
+                for kn, _, val in norm_items:
+                    if kn == a:
+                        return val
+            return ""
+
+        def first_contains(keywords):
+            for kw in keywords:
+                for kn, _, val in norm_items:
+                    if kw in kn:
+                        return val
+            return ""
+
+        name = first_exact(["full name", "الاسم الكامل", "name", "الاسم", "worker name", "اسم العامل"])
+        if not name:
+            name = first_contains(["full name", "الاسم الكامل", "worker name", "اسم العامل"])
+        phone = first_exact([
+            "phone", "phone number", "mobile", "mobile number", "mobile no",
+            "رقم الجوال", "رقم الهاتف", "رقم الموبايل", "الهاتف", "الجوال", "جوال", "هاتف", "موبايل",
+        ])
+        if not phone:
+            phone = first_contains(["phone", "mobile", "whatsapp", "هاتف", "جوال", "موبايل"])
+        if phone and sum(ch.isdigit() for ch in phone) < 6:
+            phone = ""
+        nationality = first_exact(["nationality", "الجنسية", "جنسية"])
+        if not nationality:
+            nationality = first_contains(["nationality", "الجنسية"])
+        job = first_exact([
+            "الوظيفة المطلوبة", "الوظيفه المطلوبه", "which job are you looking for",
+            "targeted job title", "job", "الوظيفة", "المهنة في الإقامة", "occupation listed on your iqama",
+        ])
+        if not job:
+            job = first_contains(["job", "وظيفة", "مهنة", "profession"])
+        out["name"] = name
+        out["phone"] = phone
+        out["nationality"] = nationality
+        out["job"] = job
+    except Exception:
+        pass
+    return out
+
+def _track_worker_view(worker_row, source="search", extra=None):
+    """Logs opening/viewing a worker profile (deduped per current selection)."""
+    try:
+        ident = _extract_worker_identity(worker_row)
+        name = ident.get("name") or "عامل بدون اسم"
+        phone = ident.get("phone") or ""
+        key = f"{source}|{name}|{phone}|{ident.get('nationality','')}"
+        if st.session_state.get("_activity_last_worker_view") == key:
+            return
+        target = f"{name} — {phone}" if phone else name
+        summary_ar = f"عرض بيانات العامل: {name}" + (f" — الهاتف: {phone}" if phone else "")
+        summary_en = f"Viewed worker: {name}" + (f" — phone: {phone}" if phone else "")
+        details = dict(ident)
+        details["source"] = source
+        if isinstance(extra, dict):
+            details.update(extra)
+        _activity_track("worker_view", summary_ar=summary_ar, summary_en=summary_en, target=target, details=details)
+        st.session_state["_activity_last_worker_view"] = key
+    except Exception:
+        pass
+
+def _describe_search_filters(filters):
+    """Returns (Arabic, English) human-readable summary of active filters."""
+    try:
+        f = filters if isinstance(filters, dict) else {}
+        ar_parts, en_parts = [], []
+        if f.get("age_enabled"):
+            ar_parts.append(f"العمر: {f.get('age_min')}–{f.get('age_max')}")
+            en_parts.append(f"Age: {f.get('age_min')}-{f.get('age_max')}")
+        if f.get("contract_enabled"):
+            ar_parts.append(f"انتهاء العقد: {f.get('contract_end_start')} إلى {f.get('contract_end_end')}")
+            en_parts.append(f"Contract end: {f.get('contract_end_start')} to {f.get('contract_end_end')}")
+        if f.get("date_enabled"):
+            ar_parts.append(f"تاريخ التسجيل: {f.get('date_start')} إلى {f.get('date_end')}")
+            en_parts.append(f"Registration: {f.get('date_start')} to {f.get('date_end')}")
+        if f.get("expired_only"):
+            ar_parts.append("العقود المنتهية فقط")
+            en_parts.append("Expired contracts only")
+        if f.get("not_working_only"):
+            ar_parts.append("غير موظف")
+            en_parts.append("Not working")
+        if f.get("no_huroob"):
+            ar_parts.append("بدون بلاغ هروب")
+            en_parts.append("No huroob")
+        if f.get("yes_huroob"):
+            ar_parts.append("عليه بلاغ هروب")
+            en_parts.append("Has huroob")
+        if f.get("sponsor_transfer"):
+            ar_parts.append("نقل الكفالة متاح")
+            en_parts.append("Sponsor transfer")
+        if f.get("work_outside_city"):
+            ar_parts.append("يعمل خارج المدينة")
+            en_parts.append("Works outside city")
+        if f.get("domestic_worker"):
+            ar_parts.append("عامل منزلي")
+            en_parts.append("Domestic worker")
+        if f.get("transfer_count"):
+            ar_parts.append(f"عدد مرات النقل: {f.get('transfer_count')}")
+            en_parts.append(f"Transfer count: {f.get('transfer_count')}")
+        if f.get("ready_to_work"):
+            val_ar = "نعم" if f.get("ready_to_work") == "Yes" else "لا"
+            val_en = f.get("ready_to_work")
+            ar_parts.append(f"جاهز للعمل: {val_ar}")
+            en_parts.append(f"Ready to work: {val_en}")
+        if f.get("iqama_valid"):
+            val_ar = "نعم" if f.get("iqama_valid") == "Yes" else "لا"
+            val_en = f.get("iqama_valid")
+            ar_parts.append(f"الإقامة سارية: {val_ar}")
+            en_parts.append(f"Iqama valid: {val_en}")
+        if f.get("experience_op") or f.get("experience_val") is not None:
+            ar_parts.append(f"الخبرة: {f.get('experience_op') or ''} {f.get('experience_val')}")
+            en_parts.append(f"Experience: {f.get('experience_op') or ''} {f.get('experience_val')}")
+        return ", ".join(ar_parts), ", ".join(en_parts)
+    except Exception:
+        return "", ""
+
+def _track_search_event(query, filters, results_obj, source_page=None):
+    """Logs a smart search/filter operation with query, filters and sample results."""
+    try:
+        previews = []
+        count = 0
+        try:
+            if results_obj is None:
+                count = 0
+            elif hasattr(results_obj, "head") and hasattr(results_obj, "columns"):
+                count = int(len(results_obj))
+                for _, row in results_obj.head(10).iterrows():
+                    ident = _extract_worker_identity(row)
+                    if ident.get("name") or ident.get("phone"):
+                        previews.append(ident)
+            else:
+                lst = list(results_obj)
+                count = len(lst)
+                for row in lst[:10]:
+                    if isinstance(row, dict):
+                        ident = _extract_worker_identity(row)
+                        if ident.get("name") or ident.get("phone"):
+                            previews.append(ident)
+        except Exception:
+            pass
+        q = str(query or "").strip()
+        f_ar, f_en = _describe_search_filters(filters)
+        target = q or f_ar or f_en or "تصفية"
+        if len(target) > 160:
+            target = target[:159] + "…"
+        ar_parts = []
+        en_parts = []
+        if q:
+            ar_parts.append(f"بحث عن «{q}»")
+            en_parts.append(f"Searched for \"{q}\"")
+        else:
+            ar_parts.append("تصفية بدون نص بحث")
+            en_parts.append("Filter without search text")
+        if f_ar:
+            ar_parts.append(f"الفلاتر: {f_ar}")
+        if f_en:
+            en_parts.append(f"Filters: {f_en}")
+        ar_parts.append(f"النتائج: {count}")
+        en_parts.append(f"Results: {count}")
+        details = {
+            "query": q,
+            "filters": filters if isinstance(filters, dict) else {},
+            "result_count": count,
+            "results_preview": previews,
+        }
+        _activity_track(
+            "search",
+            summary_ar=" — ".join(ar_parts),
+            summary_en=" — ".join(en_parts),
+            target=target,
+            details=details,
+            page=source_page or st.session_state.get("page", "search"),
+        )
+    except Exception:
+        pass
+
+def _copy_text_to_clipboard(text):
+    """Injects JS that copies text to the browser clipboard (with fallback)."""
+    try:
+        safe_text = json.dumps(str(text), ensure_ascii=False)
+        st.html(
+            f"""
+            <script>
+            (function() {{
+                var text = {safe_text};
+                function fallbackCopy() {{
+                    try {{
+                        var ta = document.createElement('textarea');
+                        ta.value = text;
+                        ta.style.position = 'fixed';
+                        ta.style.opacity = '0';
+                        document.body.appendChild(ta);
+                        ta.focus();
+                        ta.select();
+                        document.execCommand('copy');
+                        document.body.removeChild(ta);
+                    }} catch (e) {{}}
+                }}
+                try {{
+                    if (navigator.clipboard && navigator.clipboard.writeText) {{
+                        navigator.clipboard.writeText(text).catch(function() {{ fallbackCopy(); }});
+                    }} else {{
+                        fallbackCopy();
+                    }}
+                }} catch (e) {{ fallbackCopy(); }}
+            }})();
+            </script>
+            """,
+            unsafe_allow_javascript=True,
+        )
+    except Exception:
+        pass
+
+def _saudi_date_str(ts):
+    try:
+        dt = datetime.fromtimestamp(float(ts), SAUDI_TZ)
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
 def get_last_login_map():
     """Maps username -> latest login entry."""
     latest = {}
@@ -6257,6 +6675,9 @@ def dashboard():
             if st.button("🕓 " + t("login_history", lang), width='stretch', disabled=_wa_lock_nav, key="nav_login_history"):
                 st.session_state.page = "login_history"
                 st.rerun()
+            if st.button("📊 " + t("employee_reports", lang), width='stretch', disabled=_wa_lock_nav, key="nav_employee_reports"):
+                st.session_state.page = "employee_reports"
+                st.rerun()
             
             # Refresh Data button below Permissions for Admins
             refresh_notif = st.empty()
@@ -6278,6 +6699,10 @@ def dashboard():
             # Record logout time before ending session
             current_user = st.session_state.get("user", {})
             if isinstance(current_user, dict) and current_user.get("username"):
+                try:
+                    _finish_activity_page()
+                except Exception:
+                    pass
                 record_logout_event(
                     current_user.get("username"),
                     st.session_state.get("login_session_id"),
@@ -6389,6 +6814,7 @@ def dashboard():
         "order_processing": render_order_processing_content,
         "permissions": render_permissions_content,
         "login_history": render_login_history_content,
+        "employee_reports": render_employee_reports_content,
         "bengali_supply": render_bengali_supply_content,
         "whatsapp_marketing": render_whatsapp_page,
         "duplicate_remover": render_duplicate_remover_content,
@@ -6396,11 +6822,15 @@ def dashboard():
     }
     
     # Permission check for restricted pages
-    if page in ["permissions", "login_history"] and not is_current_user_admin():
+    if page in ["permissions", "login_history", "employee_reports"] and not is_current_user_admin():
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if lang == 'ar' else "🔒 Access Denied")
         st.session_state.page = "dashboard"
         st.rerun()
     elif page in page_handlers:
+        try:
+            _track_page_visit(page)
+        except Exception:
+            pass
         page_handlers[page]()
 
 def __apply_pinned_columns(df_or_style, cfg=None):
@@ -6917,6 +7347,10 @@ def render_dashboard_content():
             if 0 <= sel_idx < len(d_final):
                 selected_label = d_final.index[sel_idx]
                 worker_row = d.loc[selected_label]
+                try:
+                    _track_worker_view(worker_row, source=f"dashboard_{tab_id}")
+                except Exception:
+                    pass
                 render_cv_detail_panel(worker_row, sel_idx, lang, key_prefix=f"dash_{tab_id}")
 
     with t1: 
@@ -7253,6 +7687,17 @@ def render_search_content():
 
             # Show count in UI
             count_found = len(res)
+            try:
+                _search_sig = (
+                    st.session_state.get('search_entry_count', 0),
+                    str(query or ''),
+                    repr(sorted((str(k), str(v)) for k, v in filters.items())),
+                )
+                if st.session_state.get("_activity_search_sig") != _search_sig:
+                    _track_search_event(query, filters, res, source_page="search")
+                    st.session_state["_activity_search_sig"] = _search_sig
+            except Exception:
+                pass
             if count_found > 0:
                 show_toast(f"{'تم العثور على' if lang == 'ar' else 'Found'} {count_found} {'نتائج من أصل' if lang == 'ar' else 'results out of'} {total_rows}", "success", container=search_notif)
             
@@ -7383,6 +7828,10 @@ def render_search_content():
                     w_phone = str(worker_row.get(phone_col, worker_row.get("Phone", "")))
                     worker_uid = hashlib.md5(f"{w_name}{w_phone}".encode()).hexdigest()
                     
+                    try:
+                        _track_worker_view(worker_row, source="search")
+                    except Exception:
+                        pass
                     render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", worker_uid=worker_uid)
                 else:
                     st.toast("⚠️ Selection out of bounds. Please refresh search." if lang == 'en' else "⚠️ التحديد خارج النطاق. يرجى تحديث البحث.")
@@ -7622,6 +8071,23 @@ def render_translator_content():
                     st.session_state.last_trans_file = file_id
                     st.session_state.last_trans_log = []
 
+                try:
+                    _tr_res = st.session_state.get("last_trans_result") or {}
+                    _tr_ok = bool(_tr_res.get("success"))
+                    _activity_track(
+                        "translate_file",
+                        summary_ar=f"ترجمة ملف: {uploaded.name} ({src_lang_code} → {tgt_lang_code}) — {'نجحت' if _tr_ok else 'فشلت'}",
+                        summary_en=f"Translated file: {uploaded.name} ({src_lang_code} → {tgt_lang_code}) — {'success' if _tr_ok else 'failed'}",
+                        target=uploaded.name,
+                        details={
+                            "filename": uploaded.name, "src": src_lang_code, "tgt": tgt_lang_code,
+                            "file_size": file_size, "ok": _tr_ok,
+                            "error": (str(_tr_res.get("error", ""))[:160] if not _tr_ok else ""),
+                        },
+                    )
+                except Exception:
+                    pass
+
             # Display results
             result = st.session_state.get('last_trans_result')
             log_entries = st.session_state.get('last_trans_log', [])
@@ -7640,24 +8106,46 @@ def render_translator_content():
                 dl_col1, dl_col2 = st.columns(2)
                 with dl_col1:
                     if result.get("output_bytes"):
-                        st.download_button(
+                        if st.download_button(
                             t("download_trans", lang),
                             data=result["output_bytes"],
                             file_name=result.get("output_filename", "translated_file"),
                             mime=result.get("output_mime", "application/octet-stream"),
                             width='stretch',
                             key="dl_translated_file"
-                        )
+                        ):
+                            try:
+                                _dl_fn = result.get("output_filename", "translated_file")
+                                _activity_track(
+                                    "download_file",
+                                    summary_ar=f"تحميل الملف المترجم: {_dl_fn} (من {uploaded.name})",
+                                    summary_en=f"Downloaded translated file: {_dl_fn} (from {uploaded.name})",
+                                    target=_dl_fn,
+                                    details={"filename": _dl_fn, "source_file": uploaded.name, "source": "translator"},
+                                )
+                            except Exception:
+                                pass
                 with dl_col2:
                     if result.get("translated_text"):
-                        st.download_button(
+                        _txt_fn = f"translated_{uploaded.name.rsplit('.', 1)[0]}.txt"
+                        if st.download_button(
                             t("download_trans_txt", lang),
                             data=result["translated_text"],
-                            file_name=f"translated_{uploaded.name.rsplit('.', 1)[0]}.txt",
+                            file_name=_txt_fn,
                             mime="text/plain",
                             width='stretch',
                             key="dl_translated_txt"
-                        )
+                        ):
+                            try:
+                                _activity_track(
+                                    "download_file",
+                                    summary_ar=f"تحميل النص المترجم: {_txt_fn} (من {uploaded.name})",
+                                    summary_en=f"Downloaded translated text: {_txt_fn} (from {uploaded.name})",
+                                    target=_txt_fn,
+                                    details={"filename": _txt_fn, "source_file": uploaded.name, "source": "translator"},
+                                )
+                            except Exception:
+                                pass
 
                 # Side-by-side text comparison
                 st.markdown("<div style='margin: 15px 0;'></div>", unsafe_allow_html=True)
@@ -7780,6 +8268,15 @@ def render_login_history_content():
             st.warning(t("confirm_clear_history", lang))
             if st.button("✅ " + ("نعم، امسح السجل" if is_ar else "Yes, clear history"), type="primary", width="stretch", key="confirm_clear_login_hist"):
                 if clear_login_history():
+                    try:
+                        _activity_track(
+                            "clear_login_history",
+                            summary_ar="مسح سجل تاريخ الدخول",
+                            summary_en="Cleared login history",
+                            target="سجل تاريخ الدخول",
+                        )
+                    except Exception:
+                        pass
                     show_toast(t("history_cleared", lang), "success")
                     time.sleep(1)
                     st.rerun()
@@ -7789,6 +8286,595 @@ def render_login_history_content():
                 st.rerun()
     with c2:
         st.caption("💡 " + (t("keep_history_btn", lang) + " — " + ("تبقى البيانات في السجل كما هي" if is_ar else "data stays in the log as is")))
+
+def _report_time_from_ts(ts):
+    """Formats a unix timestamp as Saudi time string (e.g. 07:30 م)."""
+    try:
+        return datetime.fromtimestamp(float(ts), SAUDI_TZ).strftime("%I:%M %p").replace("AM", "ص").replace("PM", "م")
+    except Exception:
+        return ""
+
+
+def _report_session_seconds(row, now_ts=None):
+    """Returns session duration in seconds from a login_history row."""
+    try:
+        start = float(row.get("ts"))
+    except Exception:
+        return 0
+    logout_ts = row.get("logout_ts")
+    end_f = None
+    if logout_ts is not None:
+        try:
+            end_f = float(logout_ts)
+        except Exception:
+            end_f = None
+    if end_f is None:
+        try:
+            end_f = float(row.get("last_seen_ts") or row.get("ts"))
+        except Exception:
+            end_f = start
+        if now_ts is not None:
+            end_f = min(end_f, float(now_ts))
+    return max(0, int(round(end_f - start)))
+
+
+def _report_compact_details(details, is_ar=True):
+    """Compact human-readable extra info for report rows (searches, phones, files...)."""
+    if not isinstance(details, dict) or not details:
+        return ""
+    parts = []
+    try:
+        fname = details.get("filename") or details.get("file_name")
+        if fname:
+            parts.append(("الملف: " if is_ar else "File: ") + str(fname))
+        if details.get("query"):
+            parts.append(("نص البحث: " if is_ar else "Query: ") + str(details.get("query")))
+        if details.get("result_count") is not None:
+            parts.append(("عدد النتائج: " if is_ar else "Results: ") + str(details.get("result_count")))
+        preview = details.get("results_preview")
+        if isinstance(preview, list) and preview:
+            samples = []
+            for item in preview[:4]:
+                if isinstance(item, dict):
+                    nm = str(item.get("name", "") or "").strip()
+                    ph = str(item.get("phone", "") or "").strip()
+                    if nm and ph:
+                        samples.append(f"{nm} — {ph}")
+                    elif nm or ph:
+                        samples.append(nm or ph)
+            if samples:
+                parts.append(("أمثلة: " if is_ar else "Samples: ") + " | ".join(samples))
+        flt = details.get("filters")
+        if isinstance(flt, dict) and flt:
+            active = [f"{k}={v}" for k, v in flt.items() if v not in (None, False, "", [], {})]
+            if active:
+                parts.append(("الفلاتر: " if is_ar else "Filters: ") + ", ".join(active[:8]))
+        if details.get("phone") and not details.get("results_preview"):
+            parts.append(("الهاتف: " if is_ar else "Phone: ") + str(details.get("phone")))
+        if details.get("error"):
+            parts.append(("الخطأ: " if is_ar else "Error: ") + str(details.get("error"))[:160])
+        if details.get("ok") is not None:
+            if details.get("ok"):
+                parts.append("النتيجة: ناجح" if is_ar else "Result: Success")
+            else:
+                parts.append("النتيجة: فشل" if is_ar else "Result: Failed")
+        if details.get("count") is not None:
+            parts.append(("العدد: " if is_ar else "Count: ") + str(details.get("count")))
+        if details.get("target_user"):
+            parts.append(("المستخدم المستهدف: " if is_ar else "Target user: ") + str(details.get("target_user")))
+    except Exception:
+        pass
+    if not parts:
+        try:
+            raw = json.dumps(details, ensure_ascii=False)
+            if len(raw) > 240:
+                raw = raw[:239] + "…"
+            parts.append(raw)
+        except Exception:
+            return ""
+    return " · ".join(parts)
+
+
+def render_employee_reports_content():
+    """Admin-only employee activity report: logins/logouts, pages, searches and actions."""
+    lang = st.session_state.lang
+    is_ar = lang == 'ar'
+    user = st.session_state.get("user", {})
+    if not isinstance(user, dict) or user.get("role") != "admin":
+        st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if is_ar else "🔒 Access Denied")
+        return
+    st.title("📊 " + t("employee_reports_title", lang))
+    st.caption(
+        "يعرض هذا التقرير دخول وخروج كل موظف، والصفحات التي فتحها، والبحث والتصفية، والعمال الذين تم عرضهم، والأرقام التي تم نسخها، وجميع الإجراءات داخل البرنامج."
+        if is_ar else
+        "This report shows each employee's logins and logouts, pages opened, searches and filters, workers viewed, copied phone numbers, and every in-app action."
+    )
+
+    # Close stale sessions (browser closed without logout) so times are accurate
+    try:
+        reconcile_open_login_sessions(force=True)
+    except Exception:
+        pass
+
+    try:
+        login_rows = [e for e in load_login_history() if isinstance(e, dict)]
+    except Exception:
+        login_rows = []
+    try:
+        act_rows = load_activity_events()
+    except Exception:
+        act_rows = []
+    now_ts = time.time()
+
+    users_map = {}
+    roles_map = {}
+    try:
+        for uname, uobj in (st.session_state.auth.users or {}).items():
+            if isinstance(uobj, dict):
+                un_key = str(uname).lower().strip()
+                users_map[un_key] = activity_display_name(uobj, str(uname)) or str(uname)
+                roles_map[un_key] = str(uobj.get("role", "") or "")
+    except Exception:
+        pass
+
+    timeline = []
+
+    def _add_timeline_event(ts_val, uname, display_name, role, sid, page, action, target, summary_ar, summary_en, details=None):
+        try:
+            ts_f = float(ts_val) if ts_val is not None else 0.0
+        except Exception:
+            ts_f = 0.0
+        un = str(uname or "").lower().strip()
+        if not un:
+            return
+        dn = str(display_name or users_map.get(un) or un)
+        rl = str(role or roles_map.get(un) or "")
+        if dn and dn != un:
+            users_map.setdefault(un, dn)
+        if rl:
+            roles_map.setdefault(un, rl)
+        timeline.append({
+            "ts": ts_f,
+            "date": _saudi_date_str(ts_f) if ts_f else "",
+            "time": _report_time_from_ts(ts_f) if ts_f else "",
+            "username": un,
+            "display_name": dn,
+            "role": rl,
+            "session_id": str(sid or ""),
+            "page": str(page or "unknown"),
+            "action": str(action or ""),
+            "target": str(target or ""),
+            "summary_ar": str(summary_ar or ""),
+            "summary_en": str(summary_en or ""),
+            "details": details if isinstance(details, dict) else {},
+        })
+
+    # 1) Recorded in-app activity events
+    for ev in act_rows:
+        if not isinstance(ev, dict):
+            continue
+        un = str(ev.get("username", "")).lower().strip()
+        if not un:
+            continue
+        dn = str(ev.get("display_name") or users_map.get(un) or un)
+        rl = str(ev.get("role") or roles_map.get(un) or "")
+        if dn and dn != un:
+            users_map[un] = dn
+        if rl:
+            roles_map[un] = rl
+        _add_timeline_event(
+            ev.get("ts"), un, dn, rl, ev.get("session_id"), ev.get("page", "unknown"),
+            ev.get("action", ""), ev.get("target", ""),
+            ev.get("summary_ar") or activity_event_summary(ev, True),
+            ev.get("summary_en") or activity_event_summary(ev, False),
+            ev.get("details") if isinstance(ev.get("details"), dict) else {},
+        )
+
+    # 2) Sessions from login_history.json -> login/logout events + session rows
+    sessions = []
+    for row in login_rows:
+        un = str(row.get("username", "")).lower().strip()
+        if not un:
+            continue
+        try:
+            ts_f = float(row.get("ts"))
+        except Exception:
+            continue
+        logout_ts_raw = row.get("logout_ts")
+        logout_f = None
+        if logout_ts_raw is not None:
+            try:
+                logout_f = float(logout_ts_raw)
+            except Exception:
+                logout_f = None
+        dn = str(row.get("display_name") or users_map.get(un) or un)
+        rl = str(row.get("role") or roles_map.get(un) or "")
+        sid = str(row.get("session_id") or "")
+        if dn and dn != un:
+            users_map[un] = users_map.get(un) or dn
+        if rl:
+            roles_map[un] = roles_map.get(un) or rl
+        dur = _report_session_seconds(row, now_ts)
+        auto_closed = bool(row.get("auto_closed"))
+        sessions.append({
+            "ts": ts_f,
+            "logout_ts": logout_f,
+            "username": un,
+            "display_name": dn,
+            "role": rl,
+            "session_id": sid,
+            "duration": dur,
+            "auto_closed": auto_closed,
+            "date": row.get("date") or _saudi_date_str(ts_f),
+            "time": row.get("time") or _report_time_from_ts(ts_f),
+            "logout_date": row.get("logout_date") or (_saudi_date_str(logout_f) if logout_f else ""),
+            "logout_time": row.get("logout_time") or (_report_time_from_ts(logout_f) if logout_f else ""),
+        })
+        # Login event
+        _add_timeline_event(
+            ts_f, un, dn, rl, sid, "account", "login", dn if dn and dn != un else un,
+            f"تسجيل دخول: {un}" + (f" — {dn}" if dn and dn != un else ""),
+            f"Login: {un}" + (f" — {dn}" if dn and dn != un else ""),
+            {"session_id": sid, "role": rl},
+        )
+        # Logout event (when recorded / auto-closed)
+        if logout_f is not None:
+            auto_ar = " (تلقائي عند إغلاق المتصفح)" if auto_closed else ""
+            auto_en = " (auto on browser close)" if auto_closed else ""
+            dur_ar = activity_format_duration(dur, True)
+            dur_en = activity_format_duration(dur, False)
+            _add_timeline_event(
+                logout_f, un, dn, rl, sid, "account", "logout", dn if dn and dn != un else un,
+                f"تسجيل خروج{auto_ar} — مدة الجلسة: {dur_ar}",
+                f"Logout{auto_en} — session duration: {dur_en}",
+                {"session_id": sid, "duration_seconds": dur, "auto_closed": auto_closed},
+            )
+
+    today_date = get_saudi_time().date()
+    all_dates = [e["date"] for e in timeline if e.get("date")]
+    try:
+        min_date = datetime.strptime(min(all_dates), "%Y-%m-%d").date() if all_dates else today_date
+    except Exception:
+        min_date = today_date
+    try:
+        max_date = datetime.strptime(max(all_dates), "%Y-%m-%d").date() if all_dates else today_date
+    except Exception:
+        max_date = today_date
+    if max_date < today_date:
+        max_date = today_date
+
+    if "report_start_date" not in st.session_state:
+        st.session_state["report_start_date"] = min_date
+    if "report_end_date" not in st.session_state:
+        st.session_state["report_end_date"] = today_date
+
+    # ── Filters ──
+    with st.container(border=True):
+        row1 = st.columns([2.2, 1.4, 1.4])
+        with row1[0]:
+            def _fmt_report_user(u):
+                if u == "__all__":
+                    return "كل المستخدمين" if is_ar else "All users"
+                nm = users_map.get(u, "")
+                rl = roles_map.get(u, "")
+                label = f"{nm} — {u}" if nm and nm != u else u
+                return label + (f" ({rl})" if rl else "")
+
+            sel_user = st.selectbox(
+                "👤 الموظف" if is_ar else "👤 Employee",
+                options=["__all__"] + sorted(users_map.keys()),
+                format_func=_fmt_report_user,
+                key="report_filter_user",
+            )
+        with row1[1]:
+            start_d = st.date_input("📅 من تاريخ" if is_ar else "📅 From date", key="report_start_date")
+        with row1[2]:
+            end_d = st.date_input("📅 إلى تاريخ" if is_ar else "📅 To date", key="report_end_date")
+        if start_d and end_d and start_d > end_d:
+            start_d, end_d = end_d, start_d
+
+        all_pages = sorted(
+            set(e["page"] for e in timeline if e.get("page")),
+            key=lambda p: activity_page_label(p)[0 if is_ar else 1],
+        )
+        all_actions = sorted(
+            set(e["action"] for e in timeline if e.get("action")),
+            key=lambda a: activity_action_label(a)[0 if is_ar else 1],
+        )
+        row2 = st.columns([2, 2, 3])
+        with row2[0]:
+            sel_pages = st.multiselect(
+                "📄 الصفحات" if is_ar else "📄 Pages",
+                options=all_pages,
+                format_func=lambda p: activity_page_label(p)[0 if is_ar else 1],
+                key="report_filter_pages",
+            )
+        with row2[1]:
+            sel_actions = st.multiselect(
+                "⚡ الإجراءات" if is_ar else "⚡ Actions",
+                options=all_actions,
+                format_func=lambda a: activity_action_label(a)[0 if is_ar else 1],
+                key="report_filter_actions",
+            )
+        with row2[2]:
+            search_txt = st.text_input(
+                "🔎 بحث في التفاصيل (اسم، رقم هاتف، نص بحث، ملف...)" if is_ar else "🔎 Search details (name, phone, query, file...)",
+                key="report_filter_text",
+            )
+
+    start_s = start_d.isoformat() if start_d else ""
+    end_s = end_d.isoformat() if end_d else ""
+    q = str(search_txt or "").strip().lower()
+
+    def _event_matches(e):
+        if sel_user != "__all__" and e.get("username") != sel_user:
+            return False
+        if start_s and (e.get("date") or "") < start_s:
+            return False
+        if end_s and (e.get("date") or "") > end_s:
+            return False
+        if sel_pages and e.get("page") not in sel_pages:
+            return False
+        if sel_actions and e.get("action") not in sel_actions:
+            return False
+        if q:
+            p_lbl = activity_page_label(e.get("page"))
+            a_lbl = activity_action_label(e.get("action"))
+            try:
+                det_txt = json.dumps(e.get("details") or {}, ensure_ascii=False)
+            except Exception:
+                det_txt = ""
+            hay = " ".join([
+                str(e.get("username", "")), str(e.get("display_name", "")), str(e.get("role", "")),
+                str(e.get("page", "")), p_lbl[0], p_lbl[1],
+                str(e.get("action", "")), a_lbl[0], a_lbl[1],
+                str(e.get("target", "")), str(e.get("summary_ar", "")), str(e.get("summary_en", "")),
+                str(e.get("session_id", "")), det_txt,
+            ]).lower()
+            if q not in hay:
+                return False
+        return True
+
+    filtered = sorted([e for e in timeline if _event_matches(e)], key=lambda e: e.get("ts", 0), reverse=True)
+
+    def _session_matches(s):
+        if sel_user != "__all__" and s.get("username") != sel_user:
+            return False
+        if start_s and (s.get("date") or "") < start_s:
+            return False
+        if end_s and (s.get("date") or "") > end_s:
+            return False
+        return True
+
+    filtered_sessions = sorted([s for s in sessions if _session_matches(s)], key=lambda s: s.get("ts", 0), reverse=True)
+
+    # ── KPIs ──
+    active_users = set(e["username"] for e in filtered if e.get("username"))
+    login_count = len(filtered_sessions)
+    search_count = sum(1 for e in filtered if e.get("action") == "search")
+    copy_count = sum(1 for e in filtered if e.get("action") == "copy_phone")
+    worker_view_count = sum(1 for e in filtered if e.get("action") == "worker_view")
+    total_duration = sum(int(s.get("duration") or 0) for s in filtered_sessions)
+    total_duration_txt = activity_format_duration(total_duration, is_ar)
+    m = st.columns(6)
+    m[0].metric("📌 " + ("إجمالي الأحداث" if is_ar else "Total events"), len(filtered))
+    m[1].metric("👥 " + ("الموظفون النشطون" if is_ar else "Active employees"), len(active_users))
+    m[2].metric("🔑 " + ("مرات الدخول" if is_ar else "Logins"), login_count)
+    m[3].metric("⏱️ " + ("إجمالي مدة الجلسات" if is_ar else "Total session time"), total_duration_txt)
+    m[4].metric("🔍 " + ("عمليات البحث" if is_ar else "Searches"), search_count)
+    m[5].metric("📋 " + ("عرض عمال / نسخ أرقام" if is_ar else "Worker views / Phone copies"), f"{worker_view_count} / {copy_count}")
+
+    # ── Build display dataframes ──
+    timeline_records = []
+    for e in filtered:
+        summary = e.get("summary_ar" if is_ar else "summary_en") or e.get("target") or activity_action_label(e.get("action"))[0 if is_ar else 1]
+        timeline_records.append({
+            ("التاريخ" if is_ar else "Date"): e.get("date", ""),
+            ("الوقت" if is_ar else "Time"): e.get("time", ""),
+            ("المستخدم" if is_ar else "Username"): e.get("username", ""),
+            ("الاسم" if is_ar else "Name"): e.get("display_name", ""),
+            ("الدور" if is_ar else "Role"): e.get("role", ""),
+            ("الصفحة" if is_ar else "Page"): activity_page_label(e.get("page"))[0 if is_ar else 1],
+            ("الإجراء" if is_ar else "Action"): activity_action_label(e.get("action"))[0 if is_ar else 1],
+            ("التفاصيل / ما قام به" if is_ar else "Details / What happened"): summary,
+            ("الهدف / الرقم" if is_ar else "Target / Number"): e.get("target", ""),
+            ("معلومات إضافية" if is_ar else "Extra info"): _report_compact_details(e.get("details"), is_ar),
+            ("الجلسة" if is_ar else "Session"): str(e.get("session_id") or "")[:8],
+        })
+    timeline_df = pd.DataFrame(timeline_records)
+
+    def _new_stat():
+        return {
+            "display_name": "", "role": "", "events": 0, "last_ts": 0.0,
+            "page_views": 0, "searches": 0, "worker_views": 0, "copy_phone": 0,
+            "logins": 0, "duration": 0,
+        }
+
+    stats = {}
+    for e in filtered:
+        un = e.get("username", "")
+        if not un:
+            continue
+        srec = stats.setdefault(un, _new_stat())
+        if e.get("display_name") and not srec["display_name"]:
+            srec["display_name"] = e.get("display_name")
+        if e.get("role") and not srec["role"]:
+            srec["role"] = e.get("role")
+        srec["events"] += 1
+        srec["last_ts"] = max(srec["last_ts"], float(e.get("ts") or 0))
+        act = e.get("action")
+        if act == "page_view":
+            srec["page_views"] += 1
+        elif act == "search":
+            srec["searches"] += 1
+        elif act == "worker_view":
+            srec["worker_views"] += 1
+        elif act == "copy_phone":
+            srec["copy_phone"] += 1
+    for s in filtered_sessions:
+        un = s.get("username", "")
+        if not un:
+            continue
+        srec = stats.setdefault(un, _new_stat())
+        if s.get("display_name") and not srec["display_name"]:
+            srec["display_name"] = s.get("display_name")
+        if s.get("role") and not srec["role"]:
+            srec["role"] = s.get("role")
+        srec["logins"] += 1
+        srec["duration"] += int(s.get("duration") or 0)
+        srec["last_ts"] = max(srec["last_ts"], float(s.get("logout_ts") or s.get("ts") or 0))
+
+    summary_records = []
+    for un, srec in sorted(stats.items(), key=lambda kv: kv[1].get("last_ts", 0), reverse=True):
+        last_txt = ""
+        if srec.get("last_ts"):
+            last_txt = f"{_saudi_date_str(srec['last_ts'])} {_report_time_from_ts(srec['last_ts'])}".strip()
+        summary_records.append({
+            ("المستخدم" if is_ar else "Username"): un,
+            ("الاسم" if is_ar else "Name"): srec.get("display_name", "") or users_map.get(un, ""),
+            ("الدور" if is_ar else "Role"): srec.get("role", "") or roles_map.get(un, ""),
+            ("مرات الدخول" if is_ar else "Logins"): srec.get("logins", 0),
+            ("إجمالي مدة الجلسات" if is_ar else "Total session time"): activity_format_duration(srec.get("duration", 0), is_ar),
+            ("فتح صفحات" if is_ar else "Pages opened"): srec.get("page_views", 0),
+            ("عمليات البحث" if is_ar else "Searches"): srec.get("searches", 0),
+            ("عرض عمال" if is_ar else "Worker views"): srec.get("worker_views", 0),
+            ("نسخ أرقام" if is_ar else "Phone copies"): srec.get("copy_phone", 0),
+            ("إجمالي الأحداث" if is_ar else "Total events"): srec.get("events", 0),
+            ("آخر نشاط" if is_ar else "Last activity"): last_txt or "—",
+        })
+    summary_df = pd.DataFrame(summary_records)
+
+    session_records = []
+    for s in filtered_sessions:
+        if s.get("logout_ts") is None:
+            status_txt = "نشطة الآن" if is_ar else "Active now"
+        elif s.get("auto_closed"):
+            status_txt = "خروج تلقائي (إغلاق المتصفح)" if is_ar else "Auto (browser closed)"
+        else:
+            status_txt = "مكتملة" if is_ar else "Completed"
+        session_records.append({
+            ("المستخدم" if is_ar else "Username"): s.get("username", ""),
+            ("الاسم" if is_ar else "Name"): s.get("display_name", ""),
+            ("الدور" if is_ar else "Role"): s.get("role", ""),
+            ("تاريخ الدخول" if is_ar else "Login Date"): s.get("date", ""),
+            ("وقت الدخول" if is_ar else "Login Time"): s.get("time", ""),
+            ("تاريخ الخروج" if is_ar else "Logout Date"): s.get("logout_date") or "—",
+            ("وقت الخروج" if is_ar else "Logout Time"): s.get("logout_time") or ("لم يسجل خروج" if is_ar else "Not logged out"),
+            ("الحالة" if is_ar else "Status"): status_txt,
+            ("مدة الجلسة" if is_ar else "Session Duration"): activity_format_duration(s.get("duration", 0), is_ar),
+            ("معرف الجلسة" if is_ar else "Session ID"): str(s.get("session_id") or "")[:8],
+        })
+    sessions_df = pd.DataFrame(session_records)
+
+    def _build_report_excel():
+        try:
+            out = io.BytesIO()
+            empty_col = ("لا توجد بيانات" if is_ar else "No data")
+            with pd.ExcelWriter(out, engine="openpyxl") as writer:
+                (timeline_df if not timeline_df.empty else pd.DataFrame({empty_col: []})).to_excel(
+                    writer, index=False, sheet_name=("الخط_الزمني" if is_ar else "Timeline")
+                )
+                (summary_df if not summary_df.empty else pd.DataFrame({empty_col: []})).to_excel(
+                    writer, index=False, sheet_name=("ملخص_الموظفين" if is_ar else "Summary")
+                )
+                (sessions_df if not sessions_df.empty else pd.DataFrame({empty_col: []})).to_excel(
+                    writer, index=False, sheet_name=("الجلسات" if is_ar else "Sessions")
+                )
+            return out.getvalue()
+        except Exception:
+            return b""
+
+    exp_c1, exp_c2, exp_info = st.columns([1.5, 1.5, 3])
+    with exp_c1:
+        excel_bytes = _build_report_excel()
+        if excel_bytes:
+            if st.download_button(
+                "⬇️ " + ("تصدير التقرير (Excel)" if is_ar else "Export Report (Excel)"),
+                data=excel_bytes,
+                file_name=f"Employee_Activity_Report_{get_saudi_time().strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="report_export_excel",
+                width='stretch',
+            ):
+                try:
+                    _activity_track(
+                        "export_employee_report",
+                        summary_ar=f"تصدير تقرير الموظفين ({len(filtered)} حدث)",
+                        summary_en=f"Exported employee report ({len(filtered)} events)",
+                        target="تقرير الموظفين",
+                        details={"events": len(filtered), "users": len(active_users)},
+                    )
+                except Exception:
+                    pass
+    with exp_c2:
+        with st.popover("🧹 " + ("مسح سجل النشاط" if is_ar else "Clear Activity Log")):
+            st.warning(
+                "سيتم مسح جميع أحداث النشاط (الصفحات، البحث، الإجراءات) وليس سجل الدخول."
+                if is_ar else
+                "This clears all activity events (pages, searches, actions) but not login history."
+            )
+            if st.button(
+                "✅ " + ("نعم، امسح سجل النشاط" if is_ar else "Yes, Clear Activity Log"),
+                type="primary", width='stretch', key="report_clear_activity_confirm",
+            ):
+                if clear_activity_events():
+                    try:
+                        _activity_track(
+                            "clear_activity_log",
+                            summary_ar="مسح سجل نشاط الموظفين",
+                            summary_en="Cleared employee activity log",
+                            target="سجل النشاط",
+                        )
+                    except Exception:
+                        pass
+                    show_toast("تم مسح سجل النشاط بنجاح" if is_ar else "Activity log cleared successfully", "success")
+                    time.sleep(1)
+                    st.rerun()
+                else:
+                    show_toast(t("error", lang), "error")
+    with exp_info:
+        st.caption(
+            "💡 يتم تسجيل كل صفحة يفتحها الموظف، وكل بحث/تصفية، والعمال الذين يشاهدهم، والأرقام التي ينسخها، والإجراءات الأخرى تلقائياً."
+            if is_ar else
+            "💡 Every page an employee opens, each search/filter, viewed workers, copied phone numbers and other actions are recorded automatically."
+        )
+
+    tab_timeline, tab_summary, tab_sessions = st.tabs([
+        "🧭 الخط الزمني والنشاط" if is_ar else "🧭 Activity Timeline",
+        "👥 ملخص الموظفين" if is_ar else "👥 Employees Summary",
+        "🔐 سجل الجلسات" if is_ar else "🔐 Sessions Log",
+    ])
+
+    with tab_timeline:
+        st.caption(f"عدد الأحداث المعروضة: {len(timeline_df)}" if is_ar else f"Showing {len(timeline_df)} events")
+        if timeline_df.empty:
+            st.info("لا توجد أحداث مطابقة للفلاتر الحالية." if is_ar else "No events match the current filters.")
+        else:
+            st.dataframe(
+                timeline_df, width="stretch", hide_index=True, height=560,
+                column_config=__apply_pinned_columns(timeline_df),
+            )
+
+    with tab_summary:
+        st.caption(f"عدد الموظفين المعروضين: {len(summary_df)}" if is_ar else f"Showing {len(summary_df)} employees")
+        if summary_df.empty:
+            st.info("لا يوجد موظفون مطابقون للفلاتر الحالية." if is_ar else "No employees match the current filters.")
+        else:
+            st.dataframe(
+                summary_df, width="stretch", hide_index=True, height=460,
+                column_config=__apply_pinned_columns(summary_df),
+            )
+
+    with tab_sessions:
+        st.caption(f"عدد الجلسات المعروضة: {len(sessions_df)}" if is_ar else f"Showing {len(sessions_df)} sessions")
+        if sessions_df.empty:
+            st.info("لا توجد جلسات مطابقة للفلاتر الحالية." if is_ar else "No sessions match the current filters.")
+        else:
+            st.dataframe(
+                sessions_df, width="stretch", hide_index=True, height=460,
+                column_config=__apply_pinned_columns(sessions_df),
+            )
+
 
 def render_permissions_content():
     lang = st.session_state.lang
@@ -7823,6 +8909,16 @@ def render_permissions_content():
             if st.form_submit_button(t("add_btn", lang)):
                 s, m = st.session_state.auth.add_user(u, p, r, fn_ar, ftn_ar, fn_en, ftn_en)
                 if s: 
+                    try:
+                        _activity_track(
+                            "permissions_add_user",
+                            summary_ar=f"إضافة مستخدم جديد: {str(u).strip().lower()} (الدور: {r})",
+                            summary_en=f"Added new user: {str(u).strip().lower()} (role: {r})",
+                            target=str(u).strip().lower(),
+                            details={"target_user": str(u).strip().lower(), "role": r, "name_ar": f"{fn_ar} {ftn_ar}".strip(), "name_en": f"{fn_en} {ftn_en}".strip()},
+                        )
+                    except Exception:
+                        pass
                     st.session_state.permissions_success = t("user_added", lang)
                     st.rerun()
                 else: show_toast(m, "error")
@@ -7882,6 +8978,20 @@ def render_permissions_content():
                 if new_pass:
                     st.session_state.auth.update_password(selected_user, new_pass)
                 
+                try:
+                    _activity_track(
+                        "permissions_update_user",
+                        summary_ar=f"تعديل بيانات المستخدم: {selected_user} — الدور: {new_role} — الصلاحيات: {', '.join(new_perms) or 'بدون'}" + (" — تغيير كلمة المرور" if new_pass else ""),
+                        summary_en=f"Updated user: {selected_user} — role: {new_role} — permissions: {', '.join(new_perms) or 'none'}" + (" — password changed" if new_pass else ""),
+                        target=str(selected_user),
+                        details={
+                            "target_user": str(selected_user), "role": new_role, "permissions": new_perms,
+                            "name_ar": f"{new_f_ar} {new_fa_ar}".strip(), "name_en": f"{new_f_en} {new_fa_en}".strip(),
+                            "password_changed": bool(new_pass),
+                        },
+                    )
+                except Exception:
+                    pass
                 st.session_state.permissions_success = t("update_success", lang)
                 st.rerun()
 
@@ -7940,6 +9050,16 @@ def render_permissions_content():
                         full_uri = f"data:image/jpeg;base64,{avatar_b64}"
                         
                         saved_ok = st.session_state.auth.update_avatar(selected_user, full_uri)
+                        try:
+                            _activity_track(
+                                "permissions_update_avatar",
+                                summary_ar=f"{'تحديث صورة المستخدم' if saved_ok else 'فشل تحديث صورة المستخدم'}: {selected_user}",
+                                summary_en=f"{'Updated user photo' if saved_ok else 'Failed to update user photo'}: {selected_user}",
+                                target=str(selected_user),
+                                details={"target_user": str(selected_user), "ok": bool(saved_ok)},
+                            )
+                        except Exception:
+                            pass
                         if saved_ok:
                             st.session_state.permissions_success = "✅ " + ("تم حفظ الصورة بنجاح" if lang == 'ar' else "Photo saved successfully!")
                         else:
@@ -7987,6 +9107,16 @@ def render_permissions_content():
                             success, message = res, ("تم الحذف" if res else "فشل الحذف")
                             
                         if success:
+                            try:
+                                _activity_track(
+                                    "permissions_delete_user",
+                                    summary_ar=f"حذف المستخدم: {selected_user}",
+                                    summary_en=f"Deleted user: {selected_user}",
+                                    target=str(selected_user),
+                                    details={"target_user": str(selected_user)},
+                                )
+                            except Exception:
+                                pass
                             st.session_state.permissions_success = "تم الحذف بنجاح"
                             st.rerun()
                         else:
@@ -8161,6 +9291,10 @@ def render_order_processing_content():
             total_orig_workers = len(workers_df)
             engine = SmartSearchEngine(workers_df)
             workers_df = engine.search("", filters=filters)
+            try:
+                _track_search_event("", filters, workers_df, source_page="order_processing")
+            except Exception:
+                pass
             st.info(f"💡 {'تم تطبيق التصفية: متاح حالياً ' if lang == 'ar' else 'Filter applied: available '} {len(workers_df)} {' عامل' if lang == 'ar' else ' workers'} ({'من أصل ' if lang == 'ar' else 'out of '} {total_orig_workers})")
 
     # --- Resume Original Logic ---
@@ -8818,6 +9952,16 @@ def render_order_processing_content():
         with pc1:
             if st.button("السابق ⬅️" if lang == 'ar' else "⬅️ Previous", disabled=(st.session_state.op_page_number == 1), key="prev_top", width='stretch'):
                 st.session_state.op_page_number -= 1
+                try:
+                    _activity_track(
+                        "order_pagination",
+                        summary_ar=f"الانتقال إلى صفحة الطلبات {st.session_state.op_page_number} من {total_pages}",
+                        summary_en=f"Moved to requests page {st.session_state.op_page_number} of {total_pages}",
+                        target=f"{st.session_state.op_page_number}/{total_pages}",
+                        details={"page": st.session_state.op_page_number, "total_pages": total_pages},
+                    )
+                except Exception:
+                    pass
                 st.rerun()
         with pc2:
             page_text = f"صفحة {st.session_state.op_page_number} من {total_pages}" if lang == 'ar' else f"Page {st.session_state.op_page_number} of {total_pages}"
@@ -8827,6 +9971,16 @@ def render_order_processing_content():
         with pc3:
             if st.button("➡️ التالي" if lang == 'ar' else "Next ➡️", disabled=(st.session_state.op_page_number == total_pages), key="next_top", width='stretch'):
                 st.session_state.op_page_number += 1
+                try:
+                    _activity_track(
+                        "order_pagination",
+                        summary_ar=f"الانتقال إلى صفحة الطلبات {st.session_state.op_page_number} من {total_pages}",
+                        summary_en=f"Moved to requests page {st.session_state.op_page_number} of {total_pages}",
+                        target=f"{st.session_state.op_page_number}/{total_pages}",
+                        details={"page": st.session_state.op_page_number, "total_pages": total_pages},
+                    )
+                except Exception:
+                    pass
                 st.rerun()
                 
     st.markdown("<hr style='border-color: rgba(255,255,255,0.1); margin: 20px 0;'>", unsafe_allow_html=True)
@@ -8932,6 +10086,16 @@ def render_order_processing_content():
                                     url = "https://docs.google.com/spreadsheets/d/1ZlLGXqbFSnKrr2J-PRnxRhxykwrNOgOE6Mb34Zei_FU/edit"
                                     success = st.session_state.db.delete_row(row_num, url=url)
                                     if success:
+                                        try:
+                                            _activity_track(
+                                                "order_delete_customer",
+                                                summary_ar=f"حذف طلب العميل: {display_name}" + (f" — جوال: {mobile_val}" if mobile_val else ""),
+                                                summary_en=f"Deleted customer request: {display_name}" + (f" — phone: {mobile_val}" if mobile_val else ""),
+                                                target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                                                details={"name": display_name, "company": company_val, "responsible": responsible_val, "phone": mobile_val, "request_index": str(idx)},
+                                            )
+                                        except Exception:
+                                            pass
                                         show_toast("✅ تم حذف الطلب بنجاح" if lang == 'ar' else "✅ Request deleted successfully", "success")
                                         time.sleep(1)
                                         st.rerun()
@@ -9012,6 +10176,16 @@ def render_order_processing_content():
                             
                             url = "https://docs.google.com/spreadsheets/d/1ZlLGXqbFSnKrr2J-PRnxRhxykwrNOgOE6Mb34Zei_FU/edit"
                             success, msg = st.session_state.db.update_row(row_num, c_notes, combined_notes, url=url)
+                            try:
+                                _activity_track(
+                                    "order_note_save",
+                                    summary_ar=f"{'حفظ ملاحظات طلب' if success else 'فشل حفظ ملاحظات طلب'}: {display_name} — {str(new_notes or combined_notes)[:200]}",
+                                    summary_en=f"{'Saved request notes' if success else 'Failed to save request notes'}: {display_name} — {str(new_notes or combined_notes)[:200]}",
+                                    target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                                    details={"ok": bool(success), "name": display_name, "phone": mobile_val, "note": str(new_notes or combined_notes)[:300]},
+                                )
+                            except Exception:
+                                pass
                             if success:
                                 st.toast("✅ تم حفظ الملاحظات" if lang == 'ar' else "✅ Notes saved successfully")
                             else:
@@ -9022,6 +10196,16 @@ def render_order_processing_content():
                 if col_clear is not None:
                     with col_clear:
                         if st.button("🗑️ مسح الملاحظات" if lang == 'ar' else "🗑️ Clear Notes", key=f"clear_notes_{idx}_{lang}"):
+                            try:
+                                _activity_track(
+                                    "order_note_clear",
+                                    summary_ar=f"مسح ملاحظات طلب: {display_name}" + (f" — جوال: {mobile_val}" if mobile_val else ""),
+                                    summary_en=f"Cleared request notes: {display_name}" + (f" — phone: {mobile_val}" if mobile_val else ""),
+                                    target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                                    details={"name": display_name, "phone": mobile_val},
+                                )
+                            except Exception:
+                                pass
                             st.session_state[follow_up_key] = ""
                             st.rerun()
 
@@ -9070,6 +10254,16 @@ def render_order_processing_content():
                         with city_btn_col:
                             if st.button(city_toggle_lbl, key=f"toggle_city_{idx}", use_container_width=True):
                                 st.session_state[city_vis_key] = not st.session_state[city_vis_key]
+                                try:
+                                    _activity_track(
+                                        "order_toggle_workers",
+                                        summary_ar=f"{'إظهار' if st.session_state[city_vis_key] else 'إخفاء'} جدول العمال (نفس المدينة): {display_name} — {len(city_df)} عامل",
+                                        summary_en=f"{'Showed' if st.session_state[city_vis_key] else 'Hid'} workers table (same city): {display_name} — {len(city_df)} workers",
+                                        target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                                        details={"section": "city", "visible": bool(st.session_state[city_vis_key]), "workers_count": len(city_df), "name": display_name, "phone": mobile_val},
+                                    )
+                                except Exception:
+                                    pass
                                 st.rerun()
 
                         if st.session_state[city_vis_key]:
@@ -9110,6 +10304,10 @@ def render_order_processing_content():
                                     actual_df_idx = city_df.index[sel_idx]
                                     worker_row = city_list[city_idx_map[actual_df_idx]]
                                     worker_uid = city_df.iloc[sel_idx]["__uid"]
+                                    try:
+                                        _track_worker_view(worker_row, source="order_processing", extra={"customer": display_name, "customer_phone": mobile_val, "section": "city"})
+                                    except Exception:
+                                        pass
                                     render_cv_detail_panel(worker_row, sel_idx, lang, key_prefix=f"op_city_{idx}", worker_uid=worker_uid)
 
                 if region_list:
@@ -9136,6 +10334,16 @@ def render_order_processing_content():
                         with reg_btn_col:
                             if st.button(reg_toggle_lbl, key=f"toggle_reg_{idx}", use_container_width=True):
                                 st.session_state[reg_vis_key] = not st.session_state[reg_vis_key]
+                                try:
+                                    _activity_track(
+                                        "order_toggle_workers",
+                                        summary_ar=f"{'إظهار' if st.session_state[reg_vis_key] else 'إخفاء'} جدول العمال (نفس المنطقة): {display_name} — {len(reg_df)} عامل",
+                                        summary_en=f"{'Showed' if st.session_state[reg_vis_key] else 'Hid'} workers table (same region): {display_name} — {len(reg_df)} workers",
+                                        target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                                        details={"section": "region", "visible": bool(st.session_state[reg_vis_key]), "workers_count": len(reg_df), "name": display_name, "phone": mobile_val},
+                                    )
+                                except Exception:
+                                    pass
                                 st.rerun()
 
                         if st.session_state[reg_vis_key]:
@@ -9174,6 +10382,10 @@ def render_order_processing_content():
                                      actual_df_idx = reg_df.index[sel_idx]
                                      w_row = region_list[reg_idx_map[actual_df_idx]]
                                      w_uid = reg_df.iloc[sel_idx]["__uid"]
+                                     try:
+                                         _track_worker_view(w_row, source="order_processing", extra={"customer": display_name, "customer_phone": mobile_val, "section": "region"})
+                                     except Exception:
+                                         pass
                                      render_cv_detail_panel(w_row, sel_idx, lang, key_prefix=f"op_reg_{idx}", worker_uid=w_uid)
 
 
@@ -9193,6 +10405,16 @@ def render_order_processing_content():
                         with other_btn_col:
                             if st.button(other_toggle_lbl, key=f"toggle_other_{idx}", use_container_width=True):
                                 st.session_state[other_vis_key] = not st.session_state[other_vis_key]
+                                try:
+                                    _activity_track(
+                                        "order_toggle_workers",
+                                        summary_ar=f"{'إظهار' if st.session_state[other_vis_key] else 'إخفاء'} جدول العمال (مدن أخرى): {display_name} — {len(other_df)} عامل",
+                                        summary_en=f"{'Showed' if st.session_state[other_vis_key] else 'Hid'} workers table (other cities): {display_name} — {len(other_df)} workers",
+                                        target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                                        details={"section": "other", "visible": bool(st.session_state[other_vis_key]), "workers_count": len(other_df), "name": display_name, "phone": mobile_val},
+                                    )
+                                except Exception:
+                                    pass
                                 st.rerun()
 
                         if st.session_state[other_vis_key]:
@@ -9228,11 +10450,25 @@ def render_order_processing_content():
                                      actual_df_idx = other_df.index[sel_idx]
                                      w_row = other_list[other_idx_map[actual_df_idx]]
                                      w_uid = other_df.iloc[sel_idx]["__uid"]
+                                     try:
+                                         _track_worker_view(w_row, source="order_processing", extra={"customer": display_name, "customer_phone": mobile_val, "section": "other"})
+                                     except Exception:
+                                         pass
                                      render_cv_detail_panel(w_row, sel_idx, lang, key_prefix=f"op_other_{idx}", worker_uid=w_uid)
 
             # --- Hide Request Button (Admin Only) ---
             if st.session_state.user.get("role") == "admin":
                 if st.button("🚫 " + ("إخفاء هذا الطلب" if lang == 'ar' else "Hide this request"), key=f"hide_req_{idx}"):
+                    try:
+                        _activity_track(
+                            "order_hide_customer",
+                            summary_ar=f"إخفاء طلب العميل من قائمة المعالجة: {display_name}" + (f" — جوال: {mobile_val}" if mobile_val else ""),
+                            summary_en=f"Hid customer request from processing list: {display_name}" + (f" — phone: {mobile_val}" if mobile_val else ""),
+                            target=f"{display_name} — {mobile_val}" if mobile_val else display_name,
+                            details={"name": display_name, "company": company_val, "responsible": responsible_val, "phone": mobile_val, "client_key": client_key},
+                        )
+                    except Exception:
+                        pass
                     st.session_state.op_hidden_clients.add(client_key)
                     st.rerun()
             st.divider()
@@ -9386,6 +10622,21 @@ def render_duplicate_remover_content():
                     status.update(label=("تم الانتهاء من المعالجة" if is_ar else "Processing complete"), state="complete")
                 
                 removed_count = original_count - len(clean_df)
+                try:
+                    _activity_track(
+                        "duplicate_process",
+                        summary_ar=f"معالجة لحذف المكرر: {len(uploaded_files)} ملف — الإجمالي {original_count} — المحذوف {removed_count} — النظيف {len(clean_df)}",
+                        summary_en=f"Duplicate removal: {len(uploaded_files)} file(s) — total {original_count} — removed {removed_count} — clean {len(clean_df)}",
+                        target=f"{len(uploaded_files)} ملف / {removed_count} مكرر",
+                        details={
+                            "files": [getattr(f, "name", "") for f in uploaded_files][:20],
+                            "original_count": original_count, "removed_count": removed_count,
+                            "clean_count": len(clean_df), "base_column": str(col_to_check),
+                            "pro_clean": bool(do_pro_clean), "smart_normalize": bool(smart_normalize),
+                        },
+                    )
+                except Exception:
+                    pass
                 
                 # Show Results
                 if removed_count > 0:
@@ -9430,6 +10681,16 @@ def render_bengali_supply_content():
                     if st.form_submit_button(t("add_supplier_btn", lang), width='stretch'):
                         if s_name:
                             bm.add_supplier({"name": s_name, "phone": s_phone, "notes": s_notes})
+                            try:
+                                _activity_track(
+                                    "bengali_add_supplier",
+                                    summary_ar=f"إضافة مورد بنغالي: {s_name} — هاتف: {s_phone}",
+                                    summary_en=f"Added Bengali supplier: {s_name} — phone: {s_phone}",
+                                    target=f"{s_name} — {s_phone}" if s_phone else s_name,
+                                    details={"name": s_name, "phone": s_phone, "notes": str(s_notes or "")[:200]},
+                                )
+                            except Exception:
+                                pass
                             st.success("✅ " + ("تم إضافة المورد بنجاح" if lang == 'ar' else "Supplier added"))
                             time.sleep(1)
                             st.rerun()
@@ -9445,6 +10706,16 @@ def render_bengali_supply_content():
                     if st.form_submit_button(t("add_supplier_btn", lang), width='stretch'):
                         if e_name:
                             bm.add_employer({"name": e_name, "cafe": e_cafe, "mobile": e_mobile, "city": e_city, "notes": e_notes})
+                            try:
+                                _activity_track(
+                                    "bengali_add_employer",
+                                    summary_ar=f"إضافة صاحب عمل: {e_name} — هاتف: {e_mobile} — المدينة: {e_city}",
+                                    summary_en=f"Added employer: {e_name} — phone: {e_mobile} — city: {e_city}",
+                                    target=f"{e_name} — {e_mobile}" if e_mobile else e_name,
+                                    details={"name": e_name, "phone": e_mobile, "cafe": e_cafe, "city": e_city, "notes": str(e_notes or "")[:200]},
+                                )
+                            except Exception:
+                                pass
                             st.success("✅ " + ("تم إضافة صاحب العمل بنجاح" if lang == 'ar' else "Employer added"))
                             time.sleep(1)
                             st.rerun()
@@ -9495,6 +10766,16 @@ def render_bengali_supply_content():
                         "general_notes": notes, "is_headcount": is_batch, "headcount": w_count,
                         "timestamp": get_saudi_time().strftime("%Y-%m-%d %H:%M:%S")
                     })
+                    try:
+                        _activity_track(
+                            "bengali_add_worker",
+                            summary_ar=(f"إضافة دفعة عمال (عدد {w_count})" if is_batch else f"إضافة عامل: {w_name}") + (f" — رقم: {w_id}" if w_id else "") + (f" — المورد: {sel_s}" if sel_s else "") + (f" — صاحب العمل: {sel_e}" if sel_e else ""),
+                            summary_en=(f"Added worker batch (count {w_count})" if is_batch else f"Added worker: {w_name}") + (f" — ID: {w_id}" if w_id else "") + (f" — supplier: {sel_s}" if sel_s else "") + (f" — employer: {sel_e}" if sel_e else ""),
+                            target=(f"{w_name} — {w_id}" if w_name and w_id else (w_name or w_id or (f"دفعة {w_count}" if is_batch else "عامل"))),
+                            details={"name": w_name, "id": w_id, "supplier": sel_s, "employer": sel_e, "is_headcount": bool(is_batch), "headcount": int(w_count) if isinstance(w_count, (int, float)) else w_count},
+                        )
+                    except Exception:
+                        pass
                     st.success("✅ " + ("تم إضافة بيانات العامل/العدد بنجاح!" if lang == 'ar' else "Saved successfully!"))
                     time.sleep(1)
                     st.rerun()
@@ -9560,8 +10841,26 @@ def render_bengali_supply_content():
                     
             ar_msg = f"📊 نتائج البحث المترابطة: {len(filtered_w)} عمال، {len(filtered_s)} موارد، {len(filtered_e)} أصحاب عمل."
             en_msg = f"📊 Cross-Referenced Results: {len(filtered_w)} Workers, {len(filtered_s)} Suppliers, {len(filtered_e)} Employers."
+            try:
+                _bn_search_sig = str(g_search).strip()
+                if st.session_state.get("_activity_bengali_search_sig") != _bn_search_sig:
+                    st.session_state["_activity_bengali_search_sig"] = _bn_search_sig
+                    _activity_track(
+                        "bengali_search",
+                        summary_ar=f"بحث في توريد بنقال عن «{g_search}» — النتائج: {len(filtered_w)} عامل، {len(filtered_s)} مورد، {len(filtered_e)} صاحب عمل",
+                        summary_en=f"Searched Bengali supply for \"{g_search}\" — results: {len(filtered_w)} workers, {len(filtered_s)} suppliers, {len(filtered_e)} employers",
+                        target=str(g_search)[:180],
+                        details={"query": str(g_search), "workers": len(filtered_w), "suppliers": len(filtered_s), "employers": len(filtered_e)},
+                        page="bengali_supply",
+                    )
+            except Exception:
+                pass
             st.info(ar_msg if lang == 'ar' else en_msg)
         else:
+            try:
+                st.session_state.pop("_activity_bengali_search_sig", None)
+            except Exception:
+                pass
             filtered_w, filtered_s, filtered_e = all_workers, all_suppliers, all_employers
 
         # 3. Tabs for Categories with Counts
@@ -9655,6 +10954,16 @@ def render_bengali_supply_content():
                                         new_id = st.text_input("ID", w.get('id'))
                                         if st.form_submit_button("💾 "+ t("save_btn", lang)):
                                             w.update({"name": new_name, "id": new_id})
+                                            try:
+                                                _activity_track(
+                                                    "bengali_update_worker",
+                                                    summary_ar=f"تعديل بيانات عامل: {w.get('name', '')} — رقم: {w.get('id', '')}",
+                                                    summary_en=f"Updated worker: {w.get('name', '')} — ID: {w.get('id', '')}",
+                                                    target=f"{w.get('name', '')} — {w.get('id', '')}".strip(" —"),
+                                                    details={"name": w.get("name", ""), "id": w.get("id", ""), "worker_uuid": w_uuid},
+                                                )
+                                            except Exception:
+                                                pass
                                             bm.save_data()
                                             st.rerun()
                             with ac2:
@@ -9665,11 +10974,31 @@ def render_bengali_supply_content():
                                         st.write(f"Current Count: {w['headcount']}")
                                         ret_amt = st.number_input("Return Amount", min_value=1, max_value=int(w['headcount']), value=1, key=f"ret_amt_{w_uuid}")
                                         if st.button("Confirm Return", key=f"conf_ret_{w_uuid}", width='stretch', type="primary"):
+                                            try:
+                                                _activity_track(
+                                                    "bengali_return_worker",
+                                                    summary_ar=f"إرجاع {ret_amt} من دفعة العمال: {w.get('name', '')} — المتبقي قبل الإرجاع: {w.get('headcount', '')}",
+                                                    summary_en=f"Returned {ret_amt} from worker batch: {w.get('name', '')} — count before: {w.get('headcount', '')}",
+                                                    target=f"{w.get('name', '')} — {w.get('id', '')}".strip(" —"),
+                                                    details={"name": w.get("name", ""), "id": w.get("id", ""), "returned": int(ret_amt), "headcount_before": w.get("headcount", ""), "worker_uuid": w_uuid},
+                                                )
+                                            except Exception:
+                                                pass
                                             bm.return_worker(w_uuid, ret_amt)
                                             st.success("✅ Success")
                                             st.rerun()
                                 else:
                                     if st.button("🔄 " + t("return_btn", lang), key=f"ret_indiv_{w_uuid}", width='stretch'):
+                                        try:
+                                            _activity_track(
+                                                "bengali_return_worker",
+                                                summary_ar=f"إرجاع عامل: {w.get('name', '')}" + (f" — رقم: {w.get('id', '')}" if w.get('id') else ""),
+                                                summary_en=f"Returned worker: {w.get('name', '')}" + (f" — ID: {w.get('id', '')}" if w.get('id') else ""),
+                                                target=f"{w.get('name', '')} — {w.get('id', '')}".strip(" —"),
+                                                details={"name": w.get("name", ""), "id": w.get("id", ""), "returned": 1, "worker_uuid": w_uuid},
+                                            )
+                                        except Exception:
+                                            pass
                                         bm.return_worker(w_uuid)
                                         st.rerun()
 
@@ -9679,6 +11008,16 @@ def render_bengali_supply_content():
                                     with st.popover("🗑️ " + t("delete_btn_sm", lang), width='stretch'):
                                         st.write("هل أنت متأكد من الحذف؟" if lang == 'ar' else "Are you sure?")
                                         if st.button("تأكيد الحذف 🗑️" if lang == 'ar' else "Confirm Delete 🗑️", key=f"del_w_{w_uuid}", width='stretch', type="primary"):
+                                            try:
+                                                _activity_track(
+                                                    "bengali_delete_worker",
+                                                    summary_ar=f"حذف عامل من توريد بنقال: {w.get('name', '')}" + (f" — رقم: {w.get('id', '')}" if w.get('id') else ""),
+                                                    summary_en=f"Deleted worker from Bengali supply: {w.get('name', '')}" + (f" — ID: {w.get('id', '')}" if w.get('id') else ""),
+                                                    target=f"{w.get('name', '')} — {w.get('id', '')}".strip(" —"),
+                                                    details={"name": w.get("name", ""), "id": w.get("id", ""), "worker_uuid": w_uuid},
+                                                )
+                                            except Exception:
+                                                pass
                                             bm.delete_worker(w_uuid)
                                             st.rerun()
 
@@ -9709,12 +11048,32 @@ def render_bengali_supply_content():
                                 sp = st.text_input("Phone", s['phone'])
                                 snt = st.text_area("Notes", s.get('notes', ''))
                                 if st.form_submit_button("💾"):
+                                    try:
+                                        _activity_track(
+                                            "bengali_update_supplier",
+                                            summary_ar=f"تعديل بيانات مورد بنغالي: {sn} — هاتف: {sp}",
+                                            summary_en=f"Updated Bengali supplier: {sn} — phone: {sp}",
+                                            target=f"{sn} — {sp}" if sp else sn,
+                                            details={"name": sn, "phone": sp, "notes": str(snt or "")[:200], "supplier_id": s.get("id")},
+                                        )
+                                    except Exception:
+                                        pass
                                     bm.update_supplier(s['id'], {"name": sn, "phone": sp, "notes": snt})
                                     st.rerun()
                             if can_edit_delete:
                                 with st.popover("🗑️ " + ("حذف" if lang=='ar' else "Delete"), width='stretch'):
                                     st.write("هل أنت متأكد؟" if lang=='ar' else "Are you sure?")
                                     if st.button("تأكيد 🗑️" if lang=='ar' else "Confirm 🗑️", key=f"del_s_b_{s['id']}", width='stretch', type="primary"):
+                                        try:
+                                            _activity_track(
+                                                "bengali_delete_supplier",
+                                                summary_ar=f"حذف مورد بنغالي: {s.get('name', '')} — هاتف: {s.get('phone', '')}",
+                                                summary_en=f"Deleted Bengali supplier: {s.get('name', '')} — phone: {s.get('phone', '')}",
+                                                target=f"{s.get('name', '')} — {s.get('phone', '')}".strip(" —"),
+                                                details={"name": s.get("name", ""), "phone": s.get("phone", ""), "supplier_id": s.get("id")},
+                                            )
+                                        except Exception:
+                                            pass
                                         bm.delete_supplier(s['id'])
                                         st.rerun()
 
@@ -9764,12 +11123,32 @@ def render_bengali_supply_content():
                                     ect = st.text_input("City", e.get('city',''))
                                     ent = st.text_area("Notes", e.get('notes', ''))
                                     if st.form_submit_button("💾"):
+                                        try:
+                                            _activity_track(
+                                                "bengali_update_employer",
+                                                summary_ar=f"تعديل بيانات صاحب عمل: {en} — هاتف: {em} — المدينة: {ect}",
+                                                summary_en=f"Updated employer: {en} — phone: {em} — city: {ect}",
+                                                target=f"{en} — {em}" if em else en,
+                                                details={"name": en, "phone": em, "cafe": ec, "city": ect, "notes": str(ent or "")[:200], "employer_id": e.get("id")},
+                                            )
+                                        except Exception:
+                                            pass
                                         bm.update_employer(e['id'], {"name": en, "cafe": ec, "mobile": em, "city": ect, "notes": ent})
                                         st.rerun()
                             if can_edit_delete:
                                 with st.popover("🗑️ " + ("حذف" if lang=='ar' else "Delete"), width='stretch'):
                                     st.write("هل أنت متأكد؟" if lang=='ar' else "Are you sure?")
                                     if st.button("تأكيد 🗑️" if lang=='ar' else "Confirm 🗑️", key=f"del_e_b_{e['id']}", width='stretch', type="primary"):
+                                        try:
+                                            _activity_track(
+                                                "bengali_delete_employer",
+                                                summary_ar=f"حذف صاحب عمل: {e.get('name', '')} — هاتف: {e.get('mobile', '')}",
+                                                summary_en=f"Deleted employer: {e.get('name', '')} — phone: {e.get('mobile', '')}",
+                                                target=f"{e.get('name', '')} — {e.get('mobile', '')}".strip(" —"),
+                                                details={"name": e.get("name", ""), "phone": e.get("mobile", ""), "employer_id": e.get("id")},
+                                            )
+                                        except Exception:
+                                            pass
                                         bm.delete_employer(e['id'])
                                         st.rerun()
 
