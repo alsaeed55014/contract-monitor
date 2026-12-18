@@ -24,7 +24,9 @@ ACTIVITY_LOG_FILE = "activity_log.jsonl"
 MAX_READ_EVENTS = 20000
 MAX_COMPACT_LINES = 10000
 MAX_FILE_BYTES = 12 * 1024 * 1024
+MAX_COMPACT_BYTES = 8 * 1024 * 1024
 MAX_TEXT_LEN = 600
+MAX_WORKER_ITEMS = 5000
 
 PAGE_LABELS = {
     "dashboard": ("الرئيسية", "Dashboard"),
@@ -168,6 +170,27 @@ def _sanitize_text(value, max_len=MAX_TEXT_LEN):
     return text
 
 
+def _sanitize_worker_items(items, max_items=MAX_WORKER_ITEMS):
+    """Sanitizes a full worker list (name + phone) for search events."""
+    out = []
+    try:
+        if not isinstance(items, (list, tuple)):
+            return out
+        for item in items[:max_items]:
+            name, phone = "", ""
+            if isinstance(item, dict):
+                name = _sanitize_text(item.get("name", ""), 150)
+                phone = _sanitize_text(item.get("phone", ""), 60)
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                name = _sanitize_text(item[0], 150)
+                phone = _sanitize_text(item[1], 60)
+            if name or phone:
+                out.append({"name": name, "phone": phone})
+    except Exception:
+        pass
+    return out
+
+
 def _sanitize_value(value, depth=0):
     if depth > 4:
         return _sanitize_text(value, 120)
@@ -190,7 +213,10 @@ def _sanitize_value(value, depth=0):
             if idx >= 50:
                 break
             key = _sanitize_text(k, 100)
-            out[key] = _sanitize_value(v, depth + 1)
+            if key == "workers":
+                out[key] = _sanitize_worker_items(v)
+            else:
+                out[key] = _sanitize_value(v, depth + 1)
         return out
     if isinstance(value, (list, tuple, set)):
         items = list(value)
@@ -271,7 +297,7 @@ def log_activity(
                 f.write(line + "\n")
             try:
                 if os.path.getsize(path) > MAX_FILE_BYTES:
-                    _compact_locked(path, MAX_COMPACT_LINES)
+                    _compact_locked(path, MAX_COMPACT_LINES, MAX_COMPACT_BYTES)
             except Exception:
                 pass
         return event
@@ -279,15 +305,34 @@ def log_activity(
         return None
 
 
-def _compact_locked(path, keep_lines=MAX_COMPACT_LINES):
-    """Keeps only the newest `keep_lines` events (caller holds the lock)."""
+def _compact_locked(path, keep_lines=MAX_COMPACT_LINES, max_bytes=MAX_COMPACT_BYTES):
+    """Keeps only newest events, bounded by line count and total bytes.
+
+    Caller must hold ACTIVITY_LOG_LOCK. The newest line is always kept even
+    when it alone exceeds max_bytes so the most recent action is never lost.
+    """
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        if len(lines) > keep_lines:
+            all_lines = f.readlines()
+        if not all_lines:
+            return
+        selected = all_lines
+        if keep_lines is not None and keep_lines > 0 and len(selected) > keep_lines:
+            selected = selected[-keep_lines:]
+        if max_bytes is not None and max_bytes > 0:
+            total = 0
+            start = len(selected)
+            for idx in range(len(selected) - 1, -1, -1):
+                size = len(selected[idx].encode("utf-8", errors="ignore"))
+                if idx < len(selected) - 1 and total + size > max_bytes:
+                    break
+                total += size
+                start = idx
+            selected = selected[start:]
+        if len(selected) != len(all_lines):
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                f.writelines(lines[-keep_lines:])
+                f.writelines(selected)
             os.replace(tmp, path)
     except Exception:
         pass
