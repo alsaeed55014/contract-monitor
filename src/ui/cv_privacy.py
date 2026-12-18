@@ -13,6 +13,12 @@ try:
 except ImportError:
     from core.i18n import t
 
+try:
+    from src.core.activity_tracker import track_current_action
+except Exception:
+    def track_current_action(*args, **kwargs):
+        return None
+
 # python-docx (Word) support — optional, falls back gracefully
 try:
     from docx import Document as DocxDocument
@@ -1351,6 +1357,18 @@ def _render_merge_section(is_ar: bool):
                 st.session_state.cv_merged_pdf_bytes = merged_pdf_bytes
 
             st.success("✅ " + ("تم الدمج بنجاح!" if is_ar else "Merged successfully!"))
+            try:
+                _cv_fn = st.session_state.get("cv_file_name", "cv") or "cv"
+                track_current_action(
+                    "cv_privacy_merge",
+                    summary_ar=f"دمج السيرة الذاتية مع الخلفية: {_cv_fn}",
+                    summary_en=f"Merged CV on letterhead background: {_cv_fn}",
+                    target=str(_cv_fn),
+                    details={"filename": str(_cv_fn)},
+                    page_override="cv_privacy",
+                )
+            except Exception:
+                pass
         except Exception as e:
             st.error(("خطأ أثناء الدمج: " if is_ar else "Merge error: ") + str(e))
 
@@ -1364,23 +1382,45 @@ def _render_merge_section(is_ar: bool):
         dl1, dl2 = st.columns(2)
         base_name = os.path.splitext(st.session_state.get("cv_file_name", "cv"))[0]
         with dl1:
-            st.download_button(
+            if st.download_button(
                 label="⬇️ " + ("تحميل كصورة PNG" if is_ar else "Download as PNG"),
                 data=st.session_state.cv_merged_img_bytes,
                 file_name=f"letterhead_{base_name}.png",
                 mime="image/png",
                 width="stretch",
                 key="cv_dl_merged_png"
-            )
+            ):
+                try:
+                    track_current_action(
+                        "download_cv",
+                        summary_ar=f"تحميل السيرة المدموجة مع الخلفية (PNG): letterhead_{base_name}.png",
+                        summary_en=f"Downloaded merged CV on letterhead (PNG): letterhead_{base_name}.png",
+                        target=f"letterhead_{base_name}.png",
+                        details={"filename": f"letterhead_{base_name}.png", "kind": "merged_png"},
+                        page_override="cv_privacy",
+                    )
+                except Exception:
+                    pass
         with dl2:
-            st.download_button(
+            if st.download_button(
                 label="⬇️ " + ("تحميل كـ PDF" if is_ar else "Download as PDF"),
                 data=st.session_state.cv_merged_pdf_bytes,
                 file_name=f"letterhead_{base_name}.pdf",
                 mime="application/pdf",
                 width="stretch",
                 key="cv_dl_merged_pdf"
-            )
+            ):
+                try:
+                    track_current_action(
+                        "download_cv",
+                        summary_ar=f"تحميل السيرة المدموجة مع الخلفية (PDF): letterhead_{base_name}.pdf",
+                        summary_en=f"Downloaded merged CV on letterhead (PDF): letterhead_{base_name}.pdf",
+                        target=f"letterhead_{base_name}.pdf",
+                        details={"filename": f"letterhead_{base_name}.pdf", "kind": "merged_pdf"},
+                        page_override="cv_privacy",
+                    )
+                except Exception:
+                    pass
 
     # New button: Extract text and profile, render on background
     st.markdown("---")
@@ -1451,6 +1491,18 @@ def _render_merge_section(is_ar: bool):
                     st.info("✅ " + ("تم حجب بيانات التواصل: " if is_ar else "Removed: ") + " | ".join(stats))
 
             st.success("✅ " + ("تم الاستخراج والعرض بنجاح!" if is_ar else "Extracted and rendered successfully!"))
+            try:
+                _cv_fn = st.session_state.get("cv_file_name", "cv") or "cv"
+                track_current_action(
+                    "cv_privacy_extract",
+                    summary_ar=f"تفريغ نص السيرة الذاتية على ورقة الخلفية: {_cv_fn} — أرقام محجوبة: {total_phones} — إيميلات: {total_emails}",
+                    summary_en=f"Extracted CV text onto letterhead: {_cv_fn} — phones hidden: {total_phones} — emails: {total_emails}",
+                    target=str(_cv_fn),
+                    details={"filename": str(_cv_fn), "phones_removed": int(total_phones), "emails_removed": int(total_emails)},
+                    page_override="cv_privacy",
+                )
+            except Exception:
+                pass
         except Exception as e:
             st.error(("خطأ أثناء الاستخراج: " if is_ar else "Extraction error: ") + str(e))
 
@@ -1464,23 +1516,45 @@ def _render_merge_section(is_ar: bool):
         dl1, dl2 = st.columns(2)
         base_name = os.path.splitext(st.session_state.get("cv_file_name", "cv"))[0]
         with dl1:
-            st.download_button(
+            if st.download_button(
                 label="⬇️ " + ("تحميل كصورة PNG" if is_ar else "Download as PNG"),
                 data=st.session_state.cv_extracted_img_bytes,
                 file_name=f"extracted_{base_name}.png",
                 mime="image/png",
                 width="stretch",
                 key="cv_dl_extracted_png"
-            )
+            ):
+                try:
+                    track_current_action(
+                        "download_cv",
+                        summary_ar=f"تحميل النص المستخرج على الخلفية (PNG): extracted_{base_name}.png",
+                        summary_en=f"Downloaded extracted CV on letterhead (PNG): extracted_{base_name}.png",
+                        target=f"extracted_{base_name}.png",
+                        details={"filename": f"extracted_{base_name}.png", "kind": "extracted_png"},
+                        page_override="cv_privacy",
+                    )
+                except Exception:
+                    pass
         with dl2:
-            st.download_button(
+            if st.download_button(
                 label="⬇️ " + ("تحميل كـ PDF" if is_ar else "Download as PDF"),
                 data=st.session_state.cv_extracted_pdf_bytes,
                 file_name=f"extracted_{base_name}.pdf",
                 mime="application/pdf",
                 width="stretch",
                 key="cv_dl_extracted_pdf"
-            )
+            ):
+                try:
+                    track_current_action(
+                        "download_cv",
+                        summary_ar=f"تحميل النص المستخرج على الخلفية (PDF): extracted_{base_name}.pdf",
+                        summary_en=f"Downloaded extracted CV on letterhead (PDF): extracted_{base_name}.pdf",
+                        target=f"extracted_{base_name}.pdf",
+                        details={"filename": f"extracted_{base_name}.pdf", "kind": "extracted_pdf"},
+                        page_override="cv_privacy",
+                    )
+                except Exception:
+                    pass
 
 
 def _load_image_clean(img_bytes):
@@ -2268,6 +2342,18 @@ def render_cv_privacy_cleaner_content():
 
             # Clear / Reset button
             if st.button("🗑️ " + ("مسح البيانات وبدء جديد" if is_ar else "Clear & Start Fresh"), width='stretch', key="cv_clear_btn"):
+                try:
+                    _cv_fn = st.session_state.get('cv_file_name', '') or ''
+                    track_current_action(
+                        "cv_privacy_clear",
+                        summary_ar=f"مسح بيانات منظف السيرة والبدء من جديد" + (f" (الملف السابق: {_cv_fn})" if _cv_fn else ""),
+                        summary_en=f"Cleared CV cleaner data and started fresh" + (f" (previous file: {_cv_fn})" if _cv_fn else ""),
+                        target=_cv_fn or "منظف السيرة الذاتية",
+                        details={"filename": _cv_fn},
+                        page_override="cv_privacy",
+                    )
+                except Exception:
+                    pass
                 for k in [
                     'cv_original_text', 'cv_cleaned_text', 'cv_phones_count', 'cv_emails_count',
                     'cv_labels_count', 'cv_file_ext', 'cv_file_name', 'cv_last_file_name',
@@ -2282,7 +2368,8 @@ def render_cv_privacy_cleaner_content():
                 st.rerun()
 
             # Clean File Button
-            if st.button(t("cv_clean_btn", lang), type="primary", width='stretch', key="cv_clean_btn"):
+            _cv_clean_clicked = st.button(t("cv_clean_btn", lang), type="primary", width='stretch', key="cv_clean_btn")
+            if _cv_clean_clicked:
                 if is_pdf and 'cv_pdf_bytes' in st.session_state:
                     if not FITZ_AVAILABLE:
                         st.error("مكتبة PyMuPDF (fitz) غير مثبتة في هذه البيئة، لذا التنظيف الذي يحفظ تنسيق PDF غير متاح." if is_ar else "PyMuPDF (fitz) is not installed in this environment.")
@@ -2448,6 +2535,26 @@ def render_cv_privacy_cleaner_content():
                 else:
                     st.warning("الرجاء رفع ملف أولاً" if is_ar else "Please upload a file first")
 
+            if _cv_clean_clicked:
+                try:
+                    _cv_fn = st.session_state.get('cv_file_name', '') or ''
+                    _ph_cnt = int(st.session_state.get('cv_phones_count', 0) or 0)
+                    _em_cnt = int(st.session_state.get('cv_emails_count', 0) or 0)
+                    _lb_cnt = int(st.session_state.get('cv_labels_count', 0) or 0)
+                    track_current_action(
+                        "cv_privacy_clean",
+                        summary_ar=f"تنظيف سيرة ذاتية: {_cv_fn or 'ملف'} — أرقام محذوفة: {_ph_cnt} — إيميلات: {_em_cnt} — تسميات: {_lb_cnt}",
+                        summary_en=f"Cleaned CV: {_cv_fn or 'file'} — phones removed: {_ph_cnt} — emails: {_em_cnt} — labels: {_lb_cnt}",
+                        target=_cv_fn or "CV",
+                        details={
+                            "filename": _cv_fn, "file_ext": file_ext,
+                            "phones_removed": _ph_cnt, "emails_removed": _em_cnt, "labels_removed": _lb_cnt,
+                        },
+                        page_override="cv_privacy",
+                    )
+                except Exception:
+                    pass
+
             # --- Display Results & Download Options ---
             if 'cv_cleaned_image_bytes' in st.session_state:
                 st.image(st.session_state.cv_cleaned_image_bytes, caption="معاينة الصورة بعد التنظيف" if is_ar else "Cleaned Image Preview", use_container_width=True)
@@ -2466,48 +2573,93 @@ def render_cv_privacy_cleaner_content():
                 with d_col1:
                     clean_img_fn = "cleaned_" + st.session_state.get('cv_file_name', 'cv.jpg')
                     mime_typ = f"image/{file_ext if file_ext in ['png', 'webp', 'bmp'] else 'jpeg'}"
-                    st.download_button(
+                    if st.download_button(
                         label="⬇️ " + ("تحميل الصورة بعد التنظيف" if is_ar else "Download Cleaned Image"),
                         data=st.session_state.cv_cleaned_image_bytes,
                         file_name=clean_img_fn,
                         mime=mime_typ,
                         width='stretch',
                         key="cv_dl_clean_img"
-                    )
+                    ):
+                        try:
+                            track_current_action(
+                                "download_cv",
+                                summary_ar=f"تحميل صورة السيرة الذاتية بعد التنظيف: {clean_img_fn}",
+                                summary_en=f"Downloaded cleaned CV image: {clean_img_fn}",
+                                target=clean_img_fn,
+                                details={"filename": clean_img_fn, "kind": "cleaned_image"},
+                                page_override="cv_privacy",
+                            )
+                        except Exception:
+                            pass
                 with d_col2:
                     base_raw = os.path.splitext(st.session_state.get('cv_file_name', 'cv'))[0]
                     clean_pdf_fn = f"cleaned_{base_raw}.pdf"
-                    st.download_button(
+                    if st.download_button(
                         label="⬇️ " + ("تحميل كملف PDF" if is_ar else "Download as PDF"),
                         data=st.session_state.cv_cleaned_pdf_bytes,
                         file_name=clean_pdf_fn,
                         mime="application/pdf",
                         width='stretch',
                         key="cv_dl_clean_img_pdf"
-                    )
+                    ):
+                        try:
+                            track_current_action(
+                                "download_cv",
+                                summary_ar=f"تحميل السيرة الذاتية بعد التنظيف (PDF): {clean_pdf_fn}",
+                                summary_en=f"Downloaded cleaned CV (PDF): {clean_pdf_fn}",
+                                target=clean_pdf_fn,
+                                details={"filename": clean_pdf_fn, "kind": "cleaned_pdf"},
+                                page_override="cv_privacy",
+                            )
+                        except Exception:
+                            pass
 
                 if st.session_state.get('cv_cleaned_text'):
                     with st.expander("📄 " + ("النص بعد التنظيف" if is_ar else "Cleaned Text Preview")):
                         st.text_area("Cleaned Text", st.session_state.cv_cleaned_text, height=200, key="cv_clean_txt_prev", disabled=True)
-                        st.download_button(
+                        _clean_txt_fn = f"cleaned_{base_raw}.txt"
+                        if st.download_button(
                             label="⬇️ " + ("تحميل النص المنظف (.txt)" if is_ar else "Download Text (.txt)"),
                             data=st.session_state.cv_cleaned_text.encode('utf-8'),
-                            file_name=f"cleaned_{base_raw}.txt",
+                            file_name=_clean_txt_fn,
                             mime="text/plain",
                             width='stretch',
                             key="cv_dl_clean_txt_from_img"
-                        )
+                        ):
+                            try:
+                                track_current_action(
+                                    "download_cv",
+                                    summary_ar=f"تحميل النص المنظف للسيرة الذاتية: {_clean_txt_fn}",
+                                    summary_en=f"Downloaded cleaned CV text: {_clean_txt_fn}",
+                                    target=_clean_txt_fn,
+                                    details={"filename": _clean_txt_fn, "kind": "cleaned_txt"},
+                                    page_override="cv_privacy",
+                                )
+                            except Exception:
+                                pass
 
             elif 'cv_cleaned_pdf_bytes' in st.session_state and is_pdf:
                 clean_filename = "cleaned_" + st.session_state.get('cv_file_name', 'cv.pdf')
-                st.download_button(
+                if st.download_button(
                     label="⬇️ " + t("cv_download_btn", lang),
                     data=st.session_state.cv_cleaned_pdf_bytes,
                     file_name=clean_filename,
                     mime="application/pdf",
                     width='stretch',
                     key="cv_download_cleaned_pdf"
-                )
+                ):
+                    try:
+                        track_current_action(
+                            "download_cv",
+                            summary_ar=f"تحميل السيرة الذاتية بعد التنظيف (PDF): {clean_filename}",
+                            summary_en=f"Downloaded cleaned CV (PDF): {clean_filename}",
+                            target=clean_filename,
+                            details={"filename": clean_filename, "kind": "cleaned_pdf"},
+                            page_override="cv_privacy",
+                        )
+                    except Exception:
+                        pass
                 st.info("ℹ️ " + ("تم حفظ PDF مع الحفاظ على الصور والتنسيق الأصلي. الإيميلات وأرقام الهواتف محذوفة." if is_ar else "PDF saved preserving images and original format. Emails and phone numbers removed."))
 
                 # Visual preview of cleaned PDF first page

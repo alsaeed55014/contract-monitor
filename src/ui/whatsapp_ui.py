@@ -13,6 +13,12 @@ from src.core.i18n import t
 from src.config import WA_HISTORY_FILE, WA_TEMPLATES_FILE
 import random
 
+try:
+    from src.core.activity_tracker import track_current_action
+except Exception:
+    def track_current_action(*args, **kwargs):
+        return None
+
 # --- Smart Message Templates (Updated 2026-03-20) ---
 SMART_PART_KEYS = ("header", "intro", "body_start", "body_end", "closing", "final_call", "signature")
 SMART_TEMPLATES = {
@@ -881,6 +887,17 @@ def render_whatsapp_page():
                         try: st.session_state.wa_service.close()
                         except Exception: pass
                     ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=False)
+                    try:
+                        track_current_action(
+                            "whatsapp_start_engine",
+                            summary_ar=f"{'تشغيل محرك الواتساب' if ok else 'فشل تشغيل محرك الواتساب'}: {msg}",
+                            summary_en=f"{'Started WhatsApp engine' if ok else 'Failed to start WhatsApp engine'}: {msg}",
+                            target="محرك الواتساب",
+                            details={"ok": bool(ok), "message": str(msg)[:200], "mode": "customers"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     if ok:
                         st.toast(f"✅ {msg}")
                         st.rerun()
@@ -896,6 +913,17 @@ def render_whatsapp_page():
                         try: st.session_state.wa_service.close()
                         except Exception: pass
                     ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=True)
+                    try:
+                        track_current_action(
+                            "whatsapp_reset_engine",
+                            summary_ar=f"إعادة تهيئة محرك الواتساب (مسح بيانات الدخول): {msg}",
+                            summary_en=f"Reset WhatsApp engine (cleared login data): {msg}",
+                            target="محرك الواتساب",
+                            details={"ok": bool(ok), "message": str(msg)[:200], "mode": "customers"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     if ok:
                         st.toast(f"✅ {msg}")
                         st.rerun()
@@ -927,11 +955,33 @@ def render_whatsapp_page():
             qb1, qb2 = st.columns(2)
             with qb1:
                 if st.button(lbl['refresh_qr'], width='stretch', key="emp_refresh_qr"):
+                    try:
+                        track_current_action(
+                            "whatsapp_refresh_qr",
+                            summary_ar="تحديث رمز QR للواتساب (العملاء)",
+                            summary_en="Refreshed WhatsApp QR code (customers)",
+                            target="رمز QR",
+                            details={"mode": "customers"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     st.rerun()
             with qb2:
                 if st.button(lbl['verify'], width='stretch', type="primary", key="emp_verify"):
                     with st.spinner(lbl['verifying']):
                         connected = st.session_state.wa_service.wait_for_connection(timeout=30)
+                    try:
+                        track_current_action(
+                            "whatsapp_verify",
+                            summary_ar=f"التحقق من اتصال الواتساب: {'متصل ✅' if connected else 'غير متصل ❌'}",
+                            summary_en=f"Verified WhatsApp connection: {'connected' if connected else 'not connected'}",
+                            target="اتصال الواتساب",
+                            details={"connected": bool(connected), "mode": "customers"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     if connected:
                         st.toast(lbl['connected_ok'])
                         st.balloons()
@@ -968,6 +1018,17 @@ def render_whatsapp_page():
             if st.button("🔄 " + ("تصفير العداد / فك القفل" if is_ar else "Reset Counter"), key="emp_unblock_btn", help="تصفير عداد الأخطاء وفك أي قفل أمان مؤقت"):
                 if st.session_state.wa_service:
                     st.session_state.wa_service.reset_daily_stats()
+                    try:
+                        track_current_action(
+                            "whatsapp_reset_counter",
+                            summary_ar="تصفير عداد الأخطاء وفك قفل الحماية (العملاء)",
+                            summary_en="Reset anti-ban counter and unlocked safety (customers)",
+                            target="عداد الحماية",
+                            details={"mode": "customers"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     st.toast("✅ " + ("تم فك قفل الأمان وتصفير العداد بنجاح" if is_ar else "Anti-ban counters reset successfully!"))
                     st.rerun()
 
@@ -1014,6 +1075,17 @@ def render_whatsapp_page():
                                 seen_phones.add(c_phone)
                                 extracted.append({'name': c_name if c_name != 'nan' else 'عميل', 'phone': c_phone, 'is_sent': False})
                         st.session_state.wa_emp_targets = extracted
+                        try:
+                            track_current_action(
+                                "whatsapp_load_targets",
+                                summary_ar=f"تحميل قائمة عملاء من Excel ({uploaded_file.name}): {len(extracted)} عميل من {len(df)} صف",
+                                summary_en=f"Loaded customer list from Excel ({uploaded_file.name}): {len(extracted)} clients from {len(df)} rows",
+                                target=f"{uploaded_file.name} — {len(extracted)} عميل",
+                                details={"source": "excel", "filename": uploaded_file.name, "rows": len(df), "loaded": len(extracted), "sample": [f"{e.get('name', '')} — {e.get('phone', '')}" for e in extracted[:5]]},
+                                page_override="whatsapp_marketing",
+                            )
+                        except Exception:
+                            pass
                         st.toast(f"✅ تم استخراج {len(extracted)} عميل بنجاح")
                         st.rerun()
                 except Exception as ex:
@@ -1279,6 +1351,17 @@ def render_whatsapp_page():
                                 except Exception:
                                     pass
                             st.session_state.wa_emp_targets = extracted
+                            try:
+                                track_current_action(
+                                    "whatsapp_load_targets",
+                                    summary_ar=f"اعتماد عملاء محددين من قاعدة بيانات العملاء: {len(extracted)} عميل",
+                                    summary_en=f"Loaded selected customers from customer database: {len(extracted)} clients",
+                                    target=f"{len(extracted)} عميل (قاعدة العملاء)",
+                                    details={"source": "customer_db_selected", "loaded": len(extracted), "sample": [f"{e.get('name', '')} — {e.get('phone', '')}" for e in extracted[:5]]},
+                                    page_override="whatsapp_marketing",
+                                )
+                            except Exception:
+                                pass
                             st.toast(f"✅ تم اعتماد {len(extracted)} عميل")
                             st.rerun()
                     with btn_col2:
@@ -1294,6 +1377,17 @@ def render_whatsapp_page():
                                     seen_phones.add(r['phone'])
                                     extracted.append({'name': r['name'], 'phone': r['phone'], 'is_sent': False})
                             st.session_state.wa_emp_targets = extracted
+                            try:
+                                track_current_action(
+                                    "whatsapp_load_targets",
+                                    summary_ar=f"اعتماد كافة نتائج البحث من قاعدة بيانات العملاء: {len(extracted)} عميل",
+                                    summary_en=f"Loaded all filtered customer DB results: {len(extracted)} clients",
+                                    target=f"{len(extracted)} عميل (نتائج البحث)",
+                                    details={"source": "customer_db_all", "loaded": len(extracted), "sample": [f"{e.get('name', '')} — {e.get('phone', '')}" for e in extracted[:5]]},
+                                    page_override="whatsapp_marketing",
+                                )
+                            except Exception:
+                                pass
                             st.toast(f"✅ تم اعتماد كافة {len(extracted)} نتيجة بحث")
                             st.rerun()
 
@@ -1303,6 +1397,17 @@ def render_whatsapp_page():
                 m_list, _, _ = validate_numbers(raw_txt)
                 extracted = [{'name': 'عميل', 'phone': p, 'is_sent': False} for p in m_list]
                 st.session_state.wa_emp_targets = extracted
+                try:
+                    track_current_action(
+                        "whatsapp_load_targets",
+                        summary_ar=f"إدخال أرقام يدوياً: {len(extracted)} رقم — {', '.join(m_list[:10])}",
+                        summary_en=f"Entered numbers manually: {len(extracted)} numbers — {', '.join(m_list[:10])}",
+                        target=f"{len(extracted)} رقم يدوي",
+                        details={"source": "manual", "loaded": len(extracted), "numbers": m_list[:30]},
+                        page_override="whatsapp_marketing",
+                    )
+                except Exception:
+                    pass
                 st.toast(f"✅ تم تحميل {len(extracted)} رقم")
                 st.rerun()
 
@@ -1319,6 +1424,17 @@ def render_whatsapp_page():
                 st.markdown(f"#### 📋 {'قائمة العملاء المستهدفين' if is_ar else 'Target Customers'} ({len(targets)} إجمالي | {pending_count} بانتظار الإرسال | {sent_count} تم الإرسال)")
             with t_hdr_col2:
                 if st.button("🗑️ " + ("مسح القائمة بالكامل" if is_ar else "Clear List"), key="emp_clear_targets_btn"):
+                    try:
+                        track_current_action(
+                            "whatsapp_clear_targets",
+                            summary_ar=f"مسح قائمة العملاء المستهدفين ({len(st.session_state.get('wa_emp_targets', []))} عميل)",
+                            summary_en=f"Cleared target customers list ({len(st.session_state.get('wa_emp_targets', []))} clients)",
+                            target="قائمة العملاء",
+                            details={"count": len(st.session_state.get('wa_emp_targets', []))},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     st.session_state.wa_emp_targets = []
                     st.session_state.wa_emp_running = False
                     st.session_state.wa_emp_idx = 0
@@ -1571,6 +1687,17 @@ def render_whatsapp_page():
                 if is_sending:
                     if st.button("🛑 " + ("إيقاف الإرسال" if is_ar else "Stop Sending"), type="primary", width='stretch', key="btn_stop_emp_send"):
                         st.session_state.wa_emp_running = False
+                        try:
+                            track_current_action(
+                                "whatsapp_stop",
+                                summary_ar=f"إيقاف إرسال واتساب للعملاء عند الرسالة {st.session_state.get('wa_emp_idx', 0) + 1}",
+                                summary_en=f"Stopped WhatsApp customer sending at message {st.session_state.get('wa_emp_idx', 0) + 1}",
+                                target="حملة العملاء",
+                                details={"mode": "customers", "index": st.session_state.get('wa_emp_idx', 0) + 1, "total": len(st.session_state.get('wa_emp_targets', []))},
+                                page_override="whatsapp_marketing",
+                            )
+                        except Exception:
+                            pass
                         st.toast("🛑 " + ("تم إيقاف الإرسال" if is_ar else "Sending stopped"))
                         st.rerun()
                 else:
@@ -1585,6 +1712,19 @@ def render_whatsapp_page():
                         else:
                             st.session_state.wa_emp_running = True
                             st.session_state.wa_emp_idx = 0
+                            try:
+                                _att_n = len(st.session_state.get('wa_emp_saved_attachments', []) or [])
+                                _phones_prev = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in st.session_state.get('wa_emp_targets', []) if not t.get('is_sent', False)][:5]
+                                track_current_action(
+                                    "whatsapp_send",
+                                    summary_ar=f"بدء إرسال واتساب للعملاء: {pending_count} عميل" + (f" — مع {_att_n} مرفق" if _att_n else "") + (f" — الرسالة: {str(emp_message or '')[:150]}" if str(emp_message or '').strip() else ""),
+                                    summary_en=f"Started WhatsApp customer campaign: {pending_count} clients" + (f" — with {_att_n} attachment(s)" if _att_n else "") + (f" — message: {str(emp_message or '')[:150]}" if str(emp_message or '').strip() else ""),
+                                    target=f"{pending_count} عميل",
+                                    details={"mode": "customers", "pending": pending_count, "total": len(st.session_state.get('wa_emp_targets', [])), "attachments": _att_n, "message_preview": str(emp_message or '')[:200], "sample": _phones_prev},
+                                    page_override="whatsapp_marketing",
+                                )
+                            except Exception:
+                                pass
                             st.rerun()
 
             # ══════════════════════════════════════════════════════════
@@ -1683,6 +1823,26 @@ def render_whatsapp_page():
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     }
                     st.session_state.wa_logs.append(log_entry)
+                    try:
+                        _wa_emp_log_sig = f"emp:{st.session_state.wa_emp_idx}:{c_phone}"
+                        if st.session_state.get("_activity_wa_last_send_sig") != _wa_emp_log_sig:
+                            st.session_state["_activity_wa_last_send_sig"] = _wa_emp_log_sig
+                            track_current_action(
+                                "whatsapp_send_message",
+                                summary_ar=("إرسال رسالة واتساب" if ok_send else "فشل إرسال رسالة واتساب") + f" إلى {c_name} — {c_phone}" + att_summary + ("" if ok_send else f" — {str(log_detail)[:140]}"),
+                                summary_en=("Sent WhatsApp message" if ok_send else "Failed to send WhatsApp message") + f" to {c_name} — {c_phone}" + (f" (with {len(saved_attachments)} attachment(s))" if (saved_attachments and ok_send) else "") + ("" if ok_send else f" — {str(log_detail)[:140]}"),
+                                target=f"{c_name} — {c_phone}",
+                                details={
+                                    "mode": "customers", "name": c_name, "phone": c_phone, "ok": bool(ok_send),
+                                    "index": curr_idx + 1, "total": total_t,
+                                    "attachments": len(saved_attachments) if saved_attachments else 0,
+                                    "message_preview": str(personalized_msg)[:200],
+                                    "error": "" if ok_send else str(log_detail)[:160],
+                                },
+                                page_override="whatsapp_marketing",
+                            )
+                    except Exception:
+                        pass
 
                     if ok_send:
                         st.session_state.wa_emp_targets[curr_idx]['is_sent'] = True
@@ -1746,6 +1906,17 @@ def render_whatsapp_page():
                 lg_col1, lg_col2 = st.columns([3, 1])
                 with lg_col2:
                     if st.button(lbl['delete_log'], width='stretch', key="emp_clear_log_btn"):
+                        try:
+                            track_current_action(
+                                "whatsapp_clear_log",
+                                summary_ar=f"مسح سجل إرسال الواتساب للعملاء ({len(st.session_state.get('wa_logs', []))} سجل)",
+                                summary_en=f"Cleared WhatsApp customer send log ({len(st.session_state.get('wa_logs', []))} entries)",
+                                target="سجل الإرسال",
+                                details={"mode": "customers", "entries": len(st.session_state.get('wa_logs', []))},
+                                page_override="whatsapp_marketing",
+                            )
+                        except Exception:
+                            pass
                         st.session_state.wa_logs = []
                         st.rerun()
                 
@@ -1802,6 +1973,17 @@ def render_whatsapp_page():
                     try: st.session_state.wa_service.close()
                     except Exception: pass
                 ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=False)
+                try:
+                    track_current_action(
+                        "whatsapp_start_engine",
+                        summary_ar=f"{'تشغيل محرك الواتساب' if ok else 'فشل تشغيل محرك الواتساب'}: {msg}",
+                        summary_en=f"{'Started WhatsApp engine' if ok else 'Failed to start WhatsApp engine'}: {msg}",
+                        target="محرك الواتساب",
+                        details={"ok": bool(ok), "message": str(msg)[:200], "mode": "marketing"},
+                        page_override="whatsapp_marketing",
+                    )
+                except Exception:
+                    pass
                 if ok:
                     st.toast(f"✅ {msg}")
                     st.rerun()
@@ -1817,6 +1999,17 @@ def render_whatsapp_page():
                     try: st.session_state.wa_service.close()
                     except Exception: pass
                 ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=True)
+                try:
+                    track_current_action(
+                        "whatsapp_reset_engine",
+                        summary_ar=f"إعادة تهيئة محرك الواتساب (مسح بيانات الدخول): {msg}",
+                        summary_en=f"Reset WhatsApp engine (cleared login data): {msg}",
+                        target="محرك الواتساب",
+                        details={"ok": bool(ok), "message": str(msg)[:200], "mode": "marketing"},
+                        page_override="whatsapp_marketing",
+                    )
+                except Exception:
+                    pass
                 if ok:
                     st.toast(f"✅ {msg}")
                     st.rerun()
@@ -1842,11 +2035,33 @@ def render_whatsapp_page():
         b1, b2 = st.columns(2)
         with b1:
             if st.button(lbl['refresh_qr'], width='stretch', key="refresh_qr_main"):
+                try:
+                    track_current_action(
+                        "whatsapp_refresh_qr",
+                        summary_ar="تحديث رمز QR للواتساب (ماركتنج)",
+                        summary_en="Refreshed WhatsApp QR code (marketing)",
+                        target="رمز QR",
+                        details={"mode": "marketing"},
+                        page_override="whatsapp_marketing",
+                    )
+                except Exception:
+                    pass
                 st.rerun()
         with b2:
             if st.button(lbl['verify'], width='stretch', type="primary", key="verify_qr_main"):
                 with st.spinner(lbl['verifying']):
                     connected = st.session_state.wa_service.wait_for_connection(timeout=30)
+                try:
+                    track_current_action(
+                        "whatsapp_verify",
+                        summary_ar=f"التحقق من اتصال الواتساب: {'متصل ✅' if connected else 'غير متصل ❌'}",
+                        summary_en=f"Verified WhatsApp connection: {'connected' if connected else 'not connected'}",
+                        target="اتصال الواتساب",
+                        details={"connected": bool(connected), "mode": "marketing"},
+                        page_override="whatsapp_marketing",
+                    )
+                except Exception:
+                    pass
                 if connected:
                     st.toast(lbl['connected_ok'])
                     st.balloons()
@@ -1877,6 +2092,17 @@ def render_whatsapp_page():
             if st.button("🔄 " + ("فك قفل الأمان" if is_ar else "Reset Counter"), key="mkt_unblock_btn", help="تصفير عداد الأخطاء وفك أي قفل أمان مؤقت"):
                 if st.session_state.wa_service:
                     st.session_state.wa_service.reset_daily_stats()
+                    try:
+                        track_current_action(
+                            "whatsapp_reset_counter",
+                            summary_ar="تصفير عداد الأخطاء وفك قفل الحماية (ماركتنج)",
+                            summary_en="Reset anti-ban counter and unlocked safety (marketing)",
+                            target="عداد الحماية",
+                            details={"mode": "marketing"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     st.toast("✅ " + ("تم فك قفل الأمان وتصفير العداد بنجاح" if is_ar else "Anti-ban counters reset successfully!"))
                     st.rerun()
 
@@ -2202,6 +2428,24 @@ def render_whatsapp_page():
                                 st.error(f"❌ {'خطأ أثناء البحث' if is_ar else 'Search error'}: {se}")
                                 res = pd.DataFrame()
 
+                            try:
+                                _wa_q_clean = str(wa_worker_q or "").strip()
+                                _wa_search_sig = (_wa_q_clean, str(sorted((wa_filters or {}).items())))
+                                if st.session_state.get("_activity_wa_search_sig") != _wa_search_sig:
+                                    st.session_state["_activity_wa_search_sig"] = _wa_search_sig
+                                    _wa_res_n = len(res) if res is not None else 0
+                                    _wa_flt_txt_ar = " — " + "، ".join(f"{k}={v}" for k, v in (wa_filters or {}).items() if v not in (None, "", [])) if wa_filters else ""
+                                    track_current_action(
+                                        "search",
+                                        summary_ar=f"بحث في قاعدة العمال من واتساب عن «{_wa_q_clean}» — النتائج: {_wa_res_n} من {total_workers}{_wa_flt_txt_ar}",
+                                        summary_en=f"Worker DB search from WhatsApp for \"{_wa_q_clean}\" — results: {_wa_res_n} of {total_workers}" + (" — filters: " + ", ".join(f"{k}={v}" for k, v in (wa_filters or {}).items() if v not in (None, "", [])) if wa_filters else ""),
+                                        target=_wa_q_clean[:180] or "كل العمال",
+                                        details={"query": _wa_q_clean, "filters": wa_filters or {}, "result_count": _wa_res_n, "total_workers": total_workers, "source": "whatsapp_worker_db"},
+                                        page_override="whatsapp_marketing",
+                                    )
+                            except Exception:
+                                pass
+
                             if res is None or getattr(res, "empty", True):
                                 st.warning(t("no_results", lang))
                                 st.session_state.wa_worker_search_res = pd.DataFrame()
@@ -2374,6 +2618,17 @@ def render_whatsapp_page():
                                         extracted = _worker_df_to_wa_targets(picked, st.session_state.wa_history)
                                         _adopt_wa_worker_targets(extracted)
                                         st.session_state.wa_from_worker_db = True
+                                        try:
+                                            track_current_action(
+                                                "whatsapp_load_targets",
+                                                summary_ar=f"اعتماد عمال محددين من قاعدة العمال لإرسال واتساب: {len(extracted)} عامل" + (f" — بحث: {str(wa_worker_q or '').strip()}" if str(wa_worker_q or '').strip() else ""),
+                                                summary_en=f"Loaded selected workers from worker DB for WhatsApp: {len(extracted)} workers" + (f" — query: {str(wa_worker_q or '').strip()}" if str(wa_worker_q or '').strip() else ""),
+                                                target=f"{len(extracted)} عامل (قاعدة العمال)",
+                                                details={"source": "worker_db_selected", "loaded": len(extracted), "query": str(wa_worker_q or '').strip(), "filters": wa_filters or {}, "sample": [f"{e.get('name', '')} — {e.get('phone', '')}" for e in extracted[:5]]},
+                                                page_override="whatsapp_marketing",
+                                            )
+                                        except Exception:
+                                            pass
                                         st.toast(f"✅ {'تم اعتماد' if is_ar else 'Loaded'} {len(extracted)} {'عامل' if is_ar else 'workers'}")
                                         st.rerun()
                                 with b2:
@@ -2385,6 +2640,17 @@ def render_whatsapp_page():
                                         extracted = _worker_df_to_wa_targets(res, st.session_state.wa_history)
                                         _adopt_wa_worker_targets(extracted)
                                         st.session_state.wa_from_worker_db = True
+                                        try:
+                                            track_current_action(
+                                                "whatsapp_load_targets",
+                                                summary_ar=f"اعتماد كافة نتائج البحث من قاعدة العمال لإرسال واتساب: {len(extracted)} عامل" + (f" — بحث: {str(wa_worker_q or '').strip()}" if str(wa_worker_q or '').strip() else ""),
+                                                summary_en=f"Loaded all worker DB search results for WhatsApp: {len(extracted)} workers" + (f" — query: {str(wa_worker_q or '').strip()}" if str(wa_worker_q or '').strip() else ""),
+                                                target=f"{len(extracted)} عامل (نتائج بحث العمال)",
+                                                details={"source": "worker_db_all", "loaded": len(extracted), "query": str(wa_worker_q or '').strip(), "filters": wa_filters or {}, "sample": [f"{e.get('name', '')} — {e.get('phone', '')}" for e in extracted[:5]]},
+                                                page_override="whatsapp_marketing",
+                                            )
+                                        except Exception:
+                                            pass
                                         st.toast(f"✅ {'تم اعتماد كافة' if is_ar else 'Loaded all'} {len(extracted)} {'نتيجة' if is_ar else 'results'}")
                                         st.rerun()
 
@@ -3070,6 +3336,17 @@ HR Manager"""
             if st.session_state.get('wa_running', False):
                 if st.button(lbl['stop'], type="primary", width='stretch', key="wa_stop_btn"):
                     st.session_state.wa_running = False
+                    try:
+                        track_current_action(
+                            "whatsapp_stop",
+                            summary_ar=f"إيقاف إرسال واتساب (ماركتنج) عند الرسالة {st.session_state.get('wa_idx', 0) + 1}",
+                            summary_en=f"Stopped WhatsApp marketing sending at message {st.session_state.get('wa_idx', 0) + 1}",
+                            target="حملة ماركتنج",
+                            details={"mode": "marketing", "index": st.session_state.get('wa_idx', 0) + 1, "total": len(final_targets)},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
                     # تنظيف المسارات المؤقتة غير المحفوظة في قاعدة العمال
                     _wdb_saved = set(st.session_state.get('wa_worker_db_attachments', []) or [])
                     for _p in [st.session_state.get('wa_temp_path')] + list(st.session_state.get('wa_temp_paths', []) or []):
@@ -3151,6 +3428,19 @@ HR Manager"""
                             st.session_state.wa_idx = 0
                             st.session_state.wa_done = False
                             st.session_state.wa_sent_fingerprint = current_fp
+                            try:
+                                _mk_att_n = len(temp_paths)
+                                _mk_sample = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in final_targets[:5]]
+                                track_current_action(
+                                    "whatsapp_send",
+                                    summary_ar=f"بدء إرسال حملة واتساب (ماركتنج): {len(final_targets)} عميل" + (f" — مع {_mk_att_n} مرفق" if _mk_att_n else ""),
+                                    summary_en=f"Started WhatsApp marketing campaign: {len(final_targets)} clients" + (f" — with {_mk_att_n} attachment(s)" if _mk_att_n else ""),
+                                    target=f"{len(final_targets)} عميل",
+                                    details={"mode": "marketing", "total": len(final_targets), "attachments": _mk_att_n, "smart_mode": bool(st.session_state.get('wa_smart_mode', False)), "sample": _mk_sample},
+                                    page_override="whatsapp_marketing",
+                                )
+                            except Exception:
+                                pass
                             st.rerun()
 
 
@@ -3268,6 +3558,26 @@ HR Manager"""
                     "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
                 st.session_state.wa_logs.append(entry)
+                try:
+                    _wa_mk_log_sig = f"mkt:{st.session_state.get('wa_idx', 0)}:{p}"
+                    if st.session_state.get("_activity_wa_last_send_sig") != _wa_mk_log_sig:
+                        st.session_state["_activity_wa_last_send_sig"] = _wa_mk_log_sig
+                        track_current_action(
+                            "whatsapp_send_message",
+                            summary_ar=("إرسال رسالة واتساب" if ok else "فشل إرسال رسالة واتساب") + f" إلى {n} — {p}" + (att_log_tag if ok else f" — {str(log_msg)[:140]}"),
+                            summary_en=("Sent WhatsApp message" if ok else "Failed to send WhatsApp message") + f" to {n} — {p}" + (f" (with {len(temp_paths)} attachment(s))" if (temp_paths and ok) else "") + ("" if ok else f" — {str(log_msg)[:140]}"),
+                            target=f"{n} — {p}",
+                            details={
+                                "mode": "marketing", "name": n, "phone": p, "ok": bool(ok),
+                                "index": curr_i + 1, "total": total_targets,
+                                "attachments": len(temp_paths) if temp_paths else 0,
+                                "message_preview": str(final_msg)[:200],
+                                "error": "" if ok else str(log_msg)[:160],
+                            },
+                            page_override="whatsapp_marketing",
+                        )
+                except Exception:
+                    pass
                 if ok:
                     st.session_state.wa_history.add(p)
                     save_wa_history(st.session_state.wa_history)
@@ -3365,6 +3675,17 @@ HR Manager"""
                 log_h, log_del = st.columns([3, 1])
                 with log_del:
                     if st.button(lbl['delete_log'], width='stretch', key="clear_log_btn"):
+                        try:
+                            track_current_action(
+                                "whatsapp_clear_log",
+                                summary_ar=f"مسح سجل إرسال الواتساب (ماركتنج) ({len(st.session_state.get('wa_logs', []))} سجل)",
+                                summary_en=f"Cleared WhatsApp marketing send log ({len(st.session_state.get('wa_logs', []))} entries)",
+                                target="سجل الإرسال",
+                                details={"mode": "marketing", "entries": len(st.session_state.get('wa_logs', []))},
+                                page_override="whatsapp_marketing",
+                            )
+                        except Exception:
+                            pass
                         st.session_state.wa_logs = []
                         st.session_state.wa_done = False
                         st.rerun()

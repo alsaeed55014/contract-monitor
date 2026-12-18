@@ -123,10 +123,29 @@ def render_pasha_export_button(df, label, filename, base_save_name, key=None):
     This prevents duplicate downloads in the 'Downloads' folder on PC.
     """
     st.markdown('<div class="whatsapp-export-btn">', unsafe_allow_html=True)
+
+    def _log_export(saved_path=""):
+        try:
+            from src.core.activity_tracker import track_current_action
+            _rows = len(df) if df is not None else 0
+            track_current_action(
+                "export_file",
+                summary_ar=f"تصدير / تحميل ملف: {filename} ({_rows} صف)",
+                summary_en=f"Exported / downloaded file: {filename} ({_rows} rows)",
+                target=str(filename),
+                details={
+                    "filename": str(filename), "rows": _rows, "label": str(label),
+                    "saved_path": str(saved_path or ""), "ok": True, "key": str(key or ""),
+                },
+            )
+        except Exception:
+            pass
+
     if is_local_windows_pc():
         def do_save():
             path = save_to_local_desktop(df, base_save_name)
             if path:
+                _log_export(saved_path=path)
                 st.toast(f"تم الحفظ في مجلد المرشحين", icon='📁')
         
         if st.button(label, key=key, width='stretch', on_click=do_save):
@@ -137,14 +156,15 @@ def render_pasha_export_button(df, label, filename, base_save_name, key=None):
         towrite = io.BytesIO()
         df.to_excel(towrite, index=False, engine='openpyxl')
         towrite.seek(0)
-        st.download_button(
+        if st.download_button(
             label=label,
             data=towrite.getvalue(),
             file_name=filename,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key=key,
             width='stretch'
-        )
+        ):
+            _log_export()
     st.markdown('</div>', unsafe_allow_html=True)
 
 def create_pasha_whatsapp_excel(df, lang='ar'):
