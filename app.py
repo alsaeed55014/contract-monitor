@@ -48,6 +48,7 @@ try:
         clear_activity_events, track_current_action, page_label as activity_page_label,
         action_label as activity_action_label, format_duration as activity_format_duration,
         event_summary as activity_event_summary, get_display_name as activity_display_name,
+        MAX_WORKER_ITEMS as ACTIVITY_MAX_WORKERS,
     )
     from src.data.bengali_manager import BengaliDataManager
     from src.utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
@@ -66,6 +67,7 @@ except ImportError:
         clear_activity_events, track_current_action, page_label as activity_page_label,
         action_label as activity_action_label, format_duration as activity_format_duration,
         event_summary as activity_event_summary, get_display_name as activity_display_name,
+        MAX_WORKER_ITEMS as ACTIVITY_MAX_WORKERS,
     )
     from data.bengali_manager import BengaliDataManager
     from utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
@@ -2720,6 +2722,14 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
         if nk in worker_row.index:
             worker_name = worker_row[nk]
             break
+    try:
+        _rp_ident = _extract_worker_identity(worker_row)
+        _rp_worker_name = str(_rp_ident.get("name") or worker_name or "Worker").strip()
+        _rp_worker_phone = str(_rp_ident.get("phone") or "").strip()
+    except Exception:
+        _rp_ident = {}
+        _rp_worker_name = str(worker_name or "Worker").strip()
+        _rp_worker_phone = ""
             
     # NEW: Calculate a unique ID for this worker to isolate translation state
     worker_id = worker_uid
@@ -4265,31 +4275,58 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                 st.image(_png_data, caption=('معاينة الصورة — جاهزة للرفع على الواتساب ✅' if is_ar else 'Preview — ready for WhatsApp ✅'))
                 dl_png, dl_pdf = st.columns(2)
                 with dl_png:
-                    st.download_button(
+                    if st.download_button(
                         '⬇️ ' + ('تحميل الصورة PNG' if is_ar else 'Download PNG image'),
                         data=_png_data,
                         file_name=f'{_safe_name}.png',
                         mime='image/png',
                         key=f'dlpng_{key_prefix}_{worker_id}',
                         width='stretch'
-                    )
+                    ):
+                        try:
+                            _track_worker_action(
+                                "download_cv", worker_row,
+                                summary_ar=f"تحميل صورة PNG لبيانات العامل: {_rp_worker_name}" + (f" — الهاتف: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                                summary_en=f"Downloaded worker PNG profile: {_rp_worker_name}" + (f" — phone: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                                extra={"kind": "worker_png", "filename": f"{_safe_name}.png"},
+                            )
+                        except Exception:
+                            pass
                 with dl_pdf:
-                    st.download_button(
+                    if st.download_button(
                         '⬇️ ' + ('تحميل PDF (عربي صحيح ✅)' if is_ar else 'Download PDF (Arabic correct ✅)'),
                         data=_standalone_html.encode('utf-8'),
                         file_name=f"{_safe_name}.html",
                         mime="text/html",
                         key=f"dl_pdf_{key_prefix}_{worker_id}",
                         width='stretch'
-                    )
-            st.download_button(
+                    ):
+                        try:
+                            _track_worker_action(
+                                "download_cv", worker_row,
+                                summary_ar=f"تحميل ملف PDF لبيانات العامل: {_rp_worker_name}" + (f" — الهاتف: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                                summary_en=f"Downloaded worker PDF profile: {_rp_worker_name}" + (f" — phone: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                                extra={"kind": "worker_pdf", "filename": f"{_safe_name}.html"},
+                            )
+                        except Exception:
+                            pass
+            if st.download_button(
                 "⬇️ " + ("تحميل نسخة الطباعة (HTML)" if is_ar else "Download printable (HTML)"),
                 data=_standalone_html.encode('utf-8'),
                 file_name=f"{_safe_name}_print.html",
                 mime="text/html",
                 key=f"dl_print_{key_prefix}_{worker_id}",
                 width='stretch'
-            )
+            ):
+                try:
+                    _track_worker_action(
+                        "download_cv", worker_row,
+                        summary_ar=f"تحميل نسخة الطباعة (HTML) لبيانات العامل: {_rp_worker_name}" + (f" — الهاتف: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                        summary_en=f"Downloaded printable HTML profile: {_rp_worker_name}" + (f" — phone: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                        extra={"kind": "worker_print_html", "filename": f"{_safe_name}_print.html"},
+                    )
+                except Exception:
+                    pass
 
         # ── Footer: programming signature (handwritten shiny gold) ──
         st.html(
@@ -4315,6 +4352,10 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
     col_full, col_sum = st.columns([1, 1])
     with col_full:
         if st.button("📋 " + t('full_worker_info_btn', lang), width='stretch', key=f"btn_full_info_{key_prefix}_{worker_id}"):
+            try:
+                _track_worker_action("worker_full_info", worker_row, extra={"dialog": "full_info"})
+            except Exception:
+                pass
             # Fresh open → temporary deletions reset, so previously hidden Q&A reappear.
             # Single-slot state: only ONE dialog can exist per run (Streamlit limit),
             # so opening this replaces any other open dialog instead of stacking.
@@ -4328,6 +4369,10 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                 pass
     with col_sum:
         if st.button("✨ " + ("إنشاء ملخص العامل" if lang == 'ar' else "Create Worker Summary"), width='stretch', key=f"btn_summary_mk_{key_prefix}_{worker_id}"):
+            try:
+                _track_worker_action("worker_summary", worker_row, extra={"dialog": "summary"})
+            except Exception:
+                pass
             try:
                 st.session_state["active_dlg"] = ("summary", str(key_prefix), str(worker_id))
             except Exception:
@@ -4362,6 +4407,15 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
     for idx, config in enumerate(translate_configs):
         with col_a if idx == 0 else col_b:
             if st.button(config["label"], width='stretch', type="primary" if idx == 0 else "secondary", key=f"btn_trans_{key_prefix}_{worker_id}_{config['key_suffix']}"):
+                try:
+                    _track_worker_action(
+                        "translate_cv", worker_row,
+                        summary_ar=f"ترجمة السيرة الذاتية للعامل: {_rp_worker_name}" + (f" — الهاتف: {_rp_worker_phone}" if _rp_worker_phone else "") + f" → {config['target']}",
+                        summary_en=f"Translated worker CV: {_rp_worker_name}" + (f" — phone: {_rp_worker_phone}" if _rp_worker_phone else "") + f" → {config['target']}",
+                        extra={"target_lang": config["target"]},
+                    )
+                except Exception:
+                    pass
                 if cv_url and str(cv_url).startswith("http"):
                     from src.core.file_translator import FileTranslator
                     
@@ -4492,14 +4546,24 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                     st.text_area(f"Trans_{d_lang}", t_data["trans"], height=300, key=f"trans_area_{key_prefix}_{worker_id}_{d_lang}")
                 
                 if t_data.get("output"):
-                    st.download_button(
+                    if st.download_button(
                         f"⬇️ {t('download_trans', lang)} ({target_label})",
                         data=t_data["output"],
                         file_name=t_data.get("out_filename", f"translated_{d_lang}"),
                         mime="application/octet-stream",
                         width='stretch',
                         key=f"dl_trans_file_{key_prefix}_{worker_id}_{d_lang}"
-                    )
+                    ):
+                        try:
+                            _tr_out_fn = str(t_data.get("out_filename", f"translated_{d_lang}"))
+                            _track_worker_action(
+                                "download_cv", worker_row,
+                                summary_ar=f"تحميل السيرة الذاتية المترجمة ({target_label}) للعامل: {_rp_worker_name}" + (f" — الهاتف: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                                summary_en=f"Downloaded translated CV ({target_label}): {_rp_worker_name}" + (f" — phone: {_rp_worker_phone}" if _rp_worker_phone else ""),
+                                extra={"kind": f"translated_cv_{d_lang}", "filename": _tr_out_fn, "target_lang": d_lang},
+                            )
+                        except Exception:
+                            pass
     
     st.markdown(f"#### 🔎 {t('preview_cv', lang)}")
 
@@ -6050,28 +6114,66 @@ def _describe_search_filters(filters):
     except Exception:
         return "", ""
 
-def _track_search_event(query, filters, results_obj, source_page=None):
-    """Logs a smart search/filter operation with query, filters and sample results."""
+def _track_worker_action(action, worker_row, source="search", summary_ar="", summary_en="", extra=None):
+    """Logs a worker-level action with worker name + phone for audit reports."""
     try:
+        ident = _extract_worker_identity(worker_row)
+        name = ident.get("name") or "عامل بدون اسم"
+        phone = ident.get("phone") or ""
+        if not summary_ar:
+            act_ar, act_en = activity_action_label(action)
+            summary_ar = f"{act_ar}: {name}" + (f" — الهاتف: {phone}" if phone else "")
+            summary_en = f"{act_en}: {name}" + (f" — phone: {phone}" if phone else "")
+        target = f"{name} — {phone}" if phone else name
+        details = dict(ident)
+        details["source"] = source
+        details["source_page"] = st.session_state.get("page", "search")
+        if isinstance(extra, dict):
+            details.update(extra)
+        return _activity_track(action, summary_ar=summary_ar, summary_en=summary_en, target=target, details=details)
+    except Exception:
+        return None
+
+
+def _track_search_event(query, filters, results_obj, source_page=None):
+    """Logs a smart search/filter operation with query, filters and ALL matched worker names + phones."""
+    try:
+        workers = []
         previews = []
         count = 0
+        truncated = False
         try:
+            def _collect_worker(row):
+                ident = _extract_worker_identity(row)
+                nm = str(ident.get("name", "") or "").strip()
+                ph = str(ident.get("phone", "") or "").strip()
+                if nm or ph:
+                    return ident, {"name": nm, "phone": ph}
+                return None, None
+
+            def _add_row(row):
+                nonlocal truncated
+                ident, item = _collect_worker(row)
+                if item:
+                    if len(workers) < ACTIVITY_MAX_WORKERS:
+                        workers.append(item)
+                    else:
+                        truncated = True
+                    if len(previews) < 10:
+                        previews.append(ident)
+
             if results_obj is None:
                 count = 0
             elif hasattr(results_obj, "head") and hasattr(results_obj, "columns"):
                 count = int(len(results_obj))
-                for _, row in results_obj.head(10).iterrows():
-                    ident = _extract_worker_identity(row)
-                    if ident.get("name") or ident.get("phone"):
-                        previews.append(ident)
+                for _, row in results_obj.iterrows():
+                    _add_row(row)
             else:
                 lst = list(results_obj)
                 count = len(lst)
-                for row in lst[:10]:
+                for row in lst:
                     if isinstance(row, dict):
-                        ident = _extract_worker_identity(row)
-                        if ident.get("name") or ident.get("phone"):
-                            previews.append(ident)
+                        _add_row(row)
         except Exception:
             pass
         q = str(query or "").strip()
@@ -6098,7 +6200,11 @@ def _track_search_event(query, filters, results_obj, source_page=None):
             "filters": filters if isinstance(filters, dict) else {},
             "result_count": count,
             "results_preview": previews,
+            "workers": workers,
+            "workers_count": len(workers),
         }
+        if truncated:
+            details["workers_truncated"] = True
         _activity_track(
             "search",
             summary_ar=" — ".join(ar_parts),
@@ -8332,7 +8438,25 @@ def _report_compact_details(details, is_ar=True):
         if details.get("result_count") is not None:
             parts.append(("عدد النتائج: " if is_ar else "Results: ") + str(details.get("result_count")))
         preview = details.get("results_preview")
-        if isinstance(preview, list) and preview:
+        workers_all = details.get("workers")
+        if isinstance(workers_all, list) and workers_all:
+            w_samples = []
+            for item in workers_all[:5]:
+                if isinstance(item, dict):
+                    nm = str(item.get("name", "") or "").strip()
+                    ph = str(item.get("phone", "") or "").strip()
+                    if nm and ph:
+                        w_samples.append(f"{nm} — {ph}")
+                    elif nm or ph:
+                        w_samples.append(nm or ph)
+            w_txt = ("عمال البحث (" if is_ar else "Search workers (") + f"{len(workers_all)}" + ("): " if is_ar else "): ") + " | ".join(w_samples)
+            if len(workers_all) > 5:
+                w_txt += (" … — كل العمال في تبويب «عمال البحث الذكي»" if is_ar else " … — all workers in the 'Smart Search Workers' tab")
+            if details.get("workers_truncated"):
+                w_txt += (" [القائمة مقتطعة]" if is_ar else " [list truncated]")
+            if w_samples:
+                parts.append(w_txt)
+        elif isinstance(preview, list) and preview:
             samples = []
             for item in preview[:4]:
                 if isinstance(item, dict):
@@ -8349,7 +8473,9 @@ def _report_compact_details(details, is_ar=True):
             active = [f"{k}={v}" for k, v in flt.items() if v not in (None, False, "", [], {})]
             if active:
                 parts.append(("الفلاتر: " if is_ar else "Filters: ") + ", ".join(active[:8]))
-        if details.get("phone") and not details.get("results_preview"):
+        if details.get("name") and not details.get("query") and not details.get("workers"):
+            parts.append(("الاسم: " if is_ar else "Name: ") + str(details.get("name")))
+        if details.get("phone") and not details.get("results_preview") and not details.get("workers"):
             parts.append(("الهاتف: " if is_ar else "Phone: ") + str(details.get("phone")))
         if details.get("error"):
             parts.append(("الخطأ: " if is_ar else "Error: ") + str(details.get("error"))[:160])
@@ -8385,9 +8511,9 @@ def render_employee_reports_content():
         return
     st.title("📊 " + t("employee_reports_title", lang))
     st.caption(
-        "يعرض هذا التقرير دخول وخروج كل موظف، والصفحات التي فتحها، والبحث والتصفية، والعمال الذين تم عرضهم، والأرقام التي تم نسخها، وجميع الإجراءات داخل البرنامج."
+        "يعرض هذا التقرير دخول وخروج كل موظف، والصفحات التي فتحها، والبحث والتصفية، وجميع أسماء وأرقام هواتف العمال الذين ظهروا في البحث الذكي أو تم عرضهم/نسخ أرقامهم/إنشاء ملخصاتهم/ترجمتها/تحميلها، وجميع الإجراءات داخل البرنامج."
         if is_ar else
-        "This report shows each employee's logins and logouts, pages opened, searches and filters, workers viewed, copied phone numbers, and every in-app action."
+        "This report shows each employee's logins and logouts, pages opened, searches and filters, every worker name and phone number returned by Smart Search or viewed/copied/summarized/translated/downloaded, and every in-app action."
     )
 
     # Close stale sessions (browser closed without logout) so times are accurate
@@ -8766,6 +8892,125 @@ def render_employee_reports_content():
         })
     sessions_df = pd.DataFrame(session_records)
 
+    # ── Worker-level audit rows: every worker name + phone in searches and worker actions ──
+    _w_col_date = "التاريخ" if is_ar else "Date"
+    _w_col_time = "الوقت" if is_ar else "Time"
+    _w_col_user = "المستخدم" if is_ar else "Username"
+    _w_col_dn = "الاسم" if is_ar else "Name"
+    _w_col_role = "الدور" if is_ar else "Role"
+    _w_col_page = "الصفحة" if is_ar else "Page"
+    _w_col_action = "الإجراء" if is_ar else "Action"
+    _w_col_query = "نص البحث" if is_ar else "Search query"
+    _w_col_filters = "الفلاتر" if is_ar else "Filters"
+    _w_col_wname = "اسم العامل" if is_ar else "Worker name"
+    _w_col_wphone = "رقم الهاتف" if is_ar else "Worker phone"
+    _w_col_rcount = "عدد نتائج البحث" if is_ar else "Search results"
+    _w_col_ctx = "تفاصيل / سياق" if is_ar else "Details / context"
+    _w_col_sid = "الجلسة" if is_ar else "Session"
+
+    _worker_actions = {
+        "worker_view", "copy_phone", "worker_summary", "worker_full_info",
+        "translate_cv", "download_cv", "download_file",
+    }
+
+    def _worker_row_matches_q(row):
+        if not q:
+            return True
+        try:
+            hay = " ".join(str(v) for v in row.values()).lower()
+        except Exception:
+            hay = ""
+        return q in hay
+
+    worker_activity_records = []
+    for e in filtered:
+        act = str(e.get("action", "") or "")
+        det = e.get("details") if isinstance(e.get("details"), dict) else {}
+        base_row = {
+            _w_col_date: e.get("date", ""),
+            _w_col_time: e.get("time", ""),
+            _w_col_user: e.get("username", ""),
+            _w_col_dn: e.get("display_name", ""),
+            _w_col_role: e.get("role", ""),
+            _w_col_page: activity_page_label(e.get("page"))[0 if is_ar else 1],
+            _w_col_action: activity_action_label(act)[0 if is_ar else 1],
+            _w_col_query: str(det.get("query", "") or ""),
+            _w_col_filters: "",
+            _w_col_wname: "",
+            _w_col_wphone: "",
+            _w_col_rcount: "",
+            _w_col_ctx: "",
+            _w_col_sid: str(e.get("session_id") or "")[:8],
+        }
+        try:
+            f_ar_txt, f_en_txt = _describe_search_filters(det.get("filters"))
+            base_row[_w_col_filters] = f_ar_txt if is_ar else f_en_txt
+        except Exception:
+            pass
+        if act == "search":
+            stored_workers = det.get("workers")
+            used_legacy_preview = False
+            if not isinstance(stored_workers, list) or not stored_workers:
+                stored_workers = det.get("results_preview") if isinstance(det.get("results_preview"), list) else []
+                used_legacy_preview = bool(stored_workers)
+            total_res = det.get("result_count")
+            total_res_txt = str(total_res) if total_res is not None else str(det.get("workers_count", len(stored_workers)))
+            for w in stored_workers:
+                if isinstance(w, dict):
+                    wn = str(w.get("name", "") or "").strip()
+                    wp = str(w.get("phone", "") or "").strip()
+                elif isinstance(w, (list, tuple)) and len(w) >= 2:
+                    wn = str(w[0] or "").strip()
+                    wp = str(w[1] or "").strip()
+                else:
+                    continue
+                if not (wn or wp):
+                    continue
+                row = dict(base_row)
+                row[_w_col_wname] = wn
+                row[_w_col_wphone] = wp
+                row[_w_col_rcount] = total_res_txt
+                ctx_parts = []
+                if det.get("workers_truncated"):
+                    ctx_parts.append(("القائمة مقتطعة عند " if is_ar else "List truncated at ") + str(len(stored_workers)))
+                if used_legacy_preview and isinstance(total_res, int) and total_res > len(stored_workers):
+                    ctx_parts.append("عينة من سجل قديم" if is_ar else "legacy sample")
+                if not ctx_parts:
+                    ctx_parts.append("نتيجة بحث" if is_ar else "Search result")
+                row[_w_col_ctx] = " · ".join(ctx_parts)
+                if _worker_row_matches_q(row):
+                    worker_activity_records.append(row)
+        elif act in _worker_actions:
+            wn = str(det.get("name", "") or "").strip()
+            wp = str(det.get("phone", "") or "").strip()
+            if act == "download_file" and not (wn and wp):
+                continue
+            if not (wn or wp):
+                continue
+            row = dict(base_row)
+            row[_w_col_wname] = wn
+            row[_w_col_wphone] = wp
+            ctx_parts = []
+            if det.get("customer"):
+                _cust_txt = str(det.get("customer"))
+                if det.get("customer_phone"):
+                    _cust_txt += f" — {det.get('customer_phone')}"
+                ctx_parts.append(("طلب العميل: " if is_ar else "Customer: ") + _cust_txt)
+            if det.get("kind"):
+                ctx_parts.append(("النوع: " if is_ar else "Kind: ") + str(det.get("kind")))
+            if det.get("filename"):
+                ctx_parts.append(("الملف: " if is_ar else "File: ") + str(det.get("filename")))
+            if det.get("target_lang"):
+                ctx_parts.append(("اللغة: " if is_ar else "Language: ") + str(det.get("target_lang")))
+            if det.get("error"):
+                ctx_parts.append(("خطأ: " if is_ar else "Error: ") + str(det.get("error"))[:120])
+            if not ctx_parts:
+                ctx_parts.append(str(e.get("summary_ar" if is_ar else "summary_en") or ""))
+            row[_w_col_ctx] = " · ".join(c for c in ctx_parts if c)
+            if _worker_row_matches_q(row):
+                worker_activity_records.append(row)
+    worker_activity_df = pd.DataFrame(worker_activity_records)
+
     def _build_report_excel():
         try:
             out = io.BytesIO()
@@ -8773,6 +9018,9 @@ def render_employee_reports_content():
             with pd.ExcelWriter(out, engine="openpyxl") as writer:
                 (timeline_df if not timeline_df.empty else pd.DataFrame({empty_col: []})).to_excel(
                     writer, index=False, sheet_name=("الخط_الزمني" if is_ar else "Timeline")
+                )
+                (worker_activity_df if not worker_activity_df.empty else pd.DataFrame({empty_col: []})).to_excel(
+                    writer, index=False, sheet_name=("عمال_البحث_الذكي" if is_ar else "Smart_Search_Workers")
                 )
                 (summary_df if not summary_df.empty else pd.DataFrame({empty_col: []})).to_excel(
                     writer, index=False, sheet_name=("ملخص_الموظفين" if is_ar else "Summary")
@@ -8834,13 +9082,14 @@ def render_employee_reports_content():
                     show_toast(t("error", lang), "error")
     with exp_info:
         st.caption(
-            "💡 يتم تسجيل كل صفحة يفتحها الموظف، وكل بحث/تصفية، والعمال الذين يشاهدهم، والأرقام التي ينسخها، والإجراءات الأخرى تلقائياً."
+            "💡 يتم تسجيل كل صفحة يفتحها الموظف، وكل بحث/تصفية مع جميع أسماء وأرقام هواتف العمال الناتجة، وكل عامل يشاهده أو ينسخ رقمه أو ينشئ ملخصه/يترجمه/يحمّله، والإجراءات الأخرى تلقائياً."
             if is_ar else
-            "💡 Every page an employee opens, each search/filter, viewed workers, copied phone numbers and other actions are recorded automatically."
+            "💡 Every page an employee opens, each search/filter with every resulting worker name and phone, every worker viewed/copied/summarized/translated/downloaded, and other actions are recorded automatically."
         )
 
-    tab_timeline, tab_summary, tab_sessions = st.tabs([
+    tab_timeline, tab_workers, tab_summary, tab_sessions = st.tabs([
         "🧭 الخط الزمني والنشاط" if is_ar else "🧭 Activity Timeline",
+        "👷 عمال البحث الذكي" if is_ar else "👷 Search Workers",
         "👥 ملخص الموظفين" if is_ar else "👥 Employees Summary",
         "🔐 سجل الجلسات" if is_ar else "🔐 Sessions Log",
     ])
@@ -8853,6 +9102,30 @@ def render_employee_reports_content():
             st.dataframe(
                 timeline_df, width="stretch", hide_index=True, height=560,
                 column_config=__apply_pinned_columns(timeline_df),
+            )
+
+    with tab_workers:
+        try:
+            _unique_workers = set()
+            for _r in worker_activity_records:
+                _nm = str(_r.get(_w_col_wname, "") or "").strip().lower()
+                _ph = re.sub(r"\D", "", str(_r.get(_w_col_wphone, "") or ""))
+                if _nm or _ph:
+                    _unique_workers.add((_nm, _ph))
+            _unique_workers_count = len(_unique_workers)
+        except Exception:
+            _unique_workers_count = 0
+        st.caption(
+            f"عدد صفوف العمال المعروضة: {len(worker_activity_df)} — عمال مميزون: {_unique_workers_count} (كل اسم ورقم هاتف ظهر في البحث الذكي أو في الإجراءات المطابقة). استخدم البحث في التفاصيل بالأعلى للتصفية باسم عامل أو رقم هاتف."
+            if is_ar else
+            f"Showing {len(worker_activity_df)} worker rows — {_unique_workers_count} unique workers (every worker name and phone returned by Smart Search or involved in matching actions). Use the details search above to filter by worker name or phone."
+        )
+        if worker_activity_df.empty:
+            st.info("لا توجد أسماء أو أرقام عمال ضمن الأحداث المطابقة للفلاتر الحالية." if is_ar else "No worker names or phones match the current filters.")
+        else:
+            st.dataframe(
+                worker_activity_df, width="stretch", hide_index=True, height=600,
+                column_config=__apply_pinned_columns(worker_activity_df),
             )
 
     with tab_summary:
@@ -9292,7 +9565,13 @@ def render_order_processing_content():
             engine = SmartSearchEngine(workers_df)
             workers_df = engine.search("", filters=filters)
             try:
-                _track_search_event("", filters, workers_df, source_page="order_processing")
+                _op_search_sig = (
+                    str((st.session_state.get("user") or {}).get("username", "")).lower(),
+                    repr(sorted((str(k), str(v)) for k, v in filters.items())),
+                )
+                if st.session_state.get("_activity_op_search_sig") != _op_search_sig:
+                    _track_search_event("", filters, workers_df, source_page="order_processing")
+                    st.session_state["_activity_op_search_sig"] = _op_search_sig
             except Exception:
                 pass
             st.info(f"💡 {'تم تطبيق التصفية: متاح حالياً ' if lang == 'ar' else 'Filter applied: available '} {len(workers_df)} {' عامل' if lang == 'ar' else ' workers'} ({'من أصل ' if lang == 'ar' else 'out of '} {total_orig_workers})")
