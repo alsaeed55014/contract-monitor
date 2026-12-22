@@ -44,6 +44,13 @@ legacy_attendance_php/
 attendance_system/
 archive_legacy/
 
+# Dev experiments (not runtime)
+/test_*.py
+/test_*.png
+/test_*.pdf
+/check_fonts_both.py
+/patch_png.py
+
 # Light distribution build (make_light.py)
 light_program.zip
 
