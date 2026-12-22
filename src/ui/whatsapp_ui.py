@@ -728,7 +728,7 @@ def _adopt_wa_worker_targets(targets):
     st.session_state.wa_running = False
 
 def render_whatsapp_page():
-    from src.services.whatsapp_service import WhatsAppService, wa_session_id_for
+    from src.services.whatsapp_service import WhatsAppService, wa_session_id_for, parse_safety_pause
     from src.services.wa_worker_manager import WAWorkerManager
     from src.core.translation import TranslationManager
     lang = st.session_state.get('lang', 'ar')
@@ -747,6 +747,57 @@ def render_whatsapp_page():
     if 'wa_worker_mgr' not in st.session_state:
         st.session_state.wa_worker_mgr = WAWorkerManager()
     mgr: WAWorkerManager = st.session_state.wa_worker_mgr
+
+    # ── ⏸️ استراحة أمان مؤقتة (بدل التوقف النهائي عند حدود الأمان) ──────────
+    # عند تجاوز حد اليوم/نسبة الفشل/تتابع الأرقام غير الصالحة، تُرجع الخدمة
+    # إشارة SAFETY_PAUSE بدل 🛑: لا يُحسب الرقم الحالي فشلاً ولا يتقدم مؤشر
+    # الحملة، بل عدّاد تنازلي للاستراحة ثم استئناف تلقائي من نفس الرقم.
+    # التوقف النهائي الوحيد يبقى عند انتهاء القائمة (آخر رقم) أو ضغط زر الإيقاف.
+    def _wa_parse_safety_pause(msg):
+        try:
+            return parse_safety_pause(msg)
+        except Exception:
+            return None
+
+    def _wa_safety_pause_countdown(pause_kind, pause_secs, reason, running_key):
+        """عدّاد تنازلي لاستراحة الأمان. يُرجع True عند اكتمالها، False إذا أوقف المستخدم."""
+        _labels = {
+            "daily_limit": ("الحد اليومي — استراحة حتى اليوم التالي", "Daily limit — break until next day"),
+            "failure_rate": ("نسبة أرقام غير مسجلة مرتفعة", "High unregistered-number rate"),
+            "invalid_sequential": ("أرقام غير صالحة متتالية", "Too many invalid numbers in a row"),
+        }
+        _kind_ar, _kind_en = _labels.get(pause_kind, ("استراحة أمان", "Safety break"))
+        _kind_label = _kind_ar if is_ar else _kind_en
+        _title = (f"⏸️ استراحة أمان مؤقتة ({_kind_label}) — سيستأنف الإرسال تلقائياً من نفس الرقم"
+                  if is_ar else
+                  f"⏸️ Safety break ({_kind_label}) — sending will auto-resume from the same number")
+        _note = ("🛡️ الحملة لم تتوقف — هذه استراحة حماية من الحظر فقط، والتوقف النهائي عند آخر رقم"
+                 if is_ar else
+                 "🛡️ Campaign not stopped — this is only an anti-ban break; it ends only after the last number")
+        timer_ph = st.empty()
+        for rem in range(int(pause_secs), 0, -1):
+            if not st.session_state.get(running_key, False):
+                timer_ph.empty()
+                return False
+            _h, _rem2 = divmod(rem, 3600)
+            _m, _s = divmod(_rem2, 60)
+            if _h:
+                _clock = f"{_h}:{_m:02d}:{_s:02d}"
+            elif _m:
+                _clock = f"{_m:02d}:{_s:02d}"
+            else:
+                _clock = f"{_s} ثانية" if is_ar else f"{_s} sec"
+            timer_ph.markdown(f"""
+            <div style="background: rgba(255,165,0,0.06); border: 1.5px solid rgba(255,165,0,0.45); border-radius: 16px; padding: 20px; text-align: center; margin: 15px 0; box-shadow: 0 0 25px rgba(255,165,0,0.15);">
+                <div style="color: #FFA500; font-size: 1.15rem; font-weight: 700; margin-bottom: 8px;">{_title}</div>
+                <div style="font-size: 2.6rem; font-weight: 800; color: #FFFFFF; font-family: 'Courier New', monospace; letter-spacing: 2px;">{_clock}</div>
+                <div style="color: #FFD28A; font-size: 0.92rem; margin-top: 8px;">{reason}</div>
+                <div style="color: #bbb; font-size: 0.85rem; margin-top: 10px; border-top: 1px solid rgba(255,165,0,0.25); padding-top: 8px;">{_note}</div>
+            </div>
+            """, unsafe_allow_html=True)
+            time.sleep(1)
+        timer_ph.empty()
+        return True
 
     # للوضع القديم (المتزامن) نبقيه للتوافق
     # 🛡️ خدمة مستقلة لكل مستخدم (بروفايل/باركود خاص) + تبديل تلقائي عند تغير المستخدم
@@ -1809,6 +1860,30 @@ def render_whatsapp_page():
                                 **_vkw,
                             )
 
+                    # ⏸️ استراحة أمان مؤقتة (لا فشل لهذا الرقم ولا تقدّم في المؤشر):
+                    # عدّاد تنازلي ثم استئناف تلقائي من نفس العميل — لا إيقاف نهائي إلا عند آخر رقم
+                    _pause = _wa_parse_safety_pause(log_detail) if not ok_send else None
+                    if _pause:
+                        _p_kind, _p_secs, _p_reason = _pause
+                        st.session_state.wa_logs.append({
+                            "idx": curr_idx + 1,
+                            "name": c_name,
+                            "phone": c_phone,
+                            "status": f"⏸️ استراحة أمان مؤقتة ({_p_reason}) — سيُستأنف تلقائياً لنفس الرقم",
+                            "ok": True,
+                            "attachments_count": len(saved_attachments) if saved_attachments else 0,
+                            "attachments_status": "استراحة أمان",
+                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        })
+                        _pause_done = _wa_safety_pause_countdown(_p_kind, _p_secs, _p_reason, 'wa_emp_running')
+                        if _pause_done and st.session_state.get('wa_emp_running', False):
+                            try:
+                                st.session_state.wa_service.resume_after_safety_pause(_p_kind)
+                            except Exception:
+                                pass
+                            st.toast("▶️ " + ("استئناف الإرسال تلقائياً من نفس الرقم" if is_ar else "Auto-resuming from the same number"), icon="▶️")
+                        st.rerun()
+
                     # تسجيل النتيجة في سجل الإرسال العام مع تفاصيل المرفقات
                     att_summary = f" (مع {len(saved_attachments)} مرفق)" if (saved_attachments and ok_send) else ""
                     att_status = "تم الإرسال" if ok_send else "فشل الإرسال"
@@ -1849,12 +1924,9 @@ def render_whatsapp_page():
                         st.session_state.wa_history.add(c_phone)
                         save_wa_history(st.session_state.wa_history)
 
-                    # 🛡️ إيقاف فوري إذا كان خطأ أمان لحماية الحساب من الحظر
-                    if not ok_send and str(log_detail).startswith("🛑"):
-                        st.session_state.wa_emp_running = False
-                        st.error(f"🛑 {log_detail}")
-                        st.toast("🛑 تم إيقاف الإرسال لحماية الحساب من الحظر", icon="⚠️")
-                    else:
+                    # ⏸️ أخطاء الأمان عولجت أعلاه كاستراحات مؤقتة مع استئناف تلقائي —
+                    # هنا نتقدم للرقم التالي دائماً (التوقف النهائي الوحيد عند آخر رقم)
+                    if True:
                         st.session_state.wa_emp_idx = curr_idx + 1
                         
                         # حساب التأخير العشوائي الذكي بين الرسائل (حماية الحساب ضد الحظر)
@@ -3548,6 +3620,28 @@ HR Manager"""
                         log_msg = f"خطأ في الإرسال: {str(send_err)}"
                         print(f"[{time.strftime('%H:%M:%S')}] ❌ SEND_EXCEPTION for {p}: {send_err}")
 
+                # ⏸️ استراحة أمان مؤقتة (لا فشل لهذا الرقم ولا تقدّم في المؤشر):
+                # عدّاد تنازلي ثم استئناف تلقائي من نفس الرقم — لا إيقاف نهائي إلا عند آخر رقم
+                _pause = _wa_parse_safety_pause(log_msg) if not ok else None
+                if _pause:
+                    _p_kind, _p_secs, _p_reason = _pause
+                    st.session_state.wa_logs.append({
+                        "idx": curr_i + 1,
+                        "name": n,
+                        "phone": p,
+                        "status": f"⏸️ استراحة أمان مؤقتة ({_p_reason}) — سيُستأنف تلقائياً لنفس الرقم",
+                        "ok": True,
+                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    })
+                    _pause_done = _wa_safety_pause_countdown(_p_kind, _p_secs, _p_reason, 'wa_running')
+                    if _pause_done and st.session_state.get('wa_running', False):
+                        try:
+                            st.session_state.wa_service.resume_after_safety_pause(_p_kind)
+                        except Exception:
+                            pass
+                        st.toast("▶️ " + ("استئناف الإرسال تلقائياً من نفس الرقم" if is_ar else "Auto-resuming from the same number"), icon="▶️")
+                    st.rerun()
+
                 # 4. Record Log
                 entry = {
                     "idx": curr_i + 1,
@@ -3586,12 +3680,9 @@ HR Manager"""
                             st.session_state.wa_review_targets[r_i]['is_sent'] = True
                             break
 
-                # 🛡️ إيقاف فوري للحملة إذا تم إرجاع تنبيه أمان لمنع حظر الحساب وحفظ باقي الأرقام
-                if not ok and str(log_msg).startswith("🛑"):
-                    st.session_state.wa_running = False
-                    st.error(f"🛑 تم إيقاف الحملة لحماية الحساب من الحظر: {log_msg}")
-                    st.toast("🛑 تم إيقاف الحملة لحماية الحساب", icon="⚠️")
-                else:
+                # ⏸️ أخطاء الأمان عولجت أعلاه كاستراحات مؤقتة مع استئناف تلقائي —
+                # هنا نتقدم للرقم التالي دائماً (التوقف النهائي الوحيد عند آخر رقم)
+                if True:
                     # 5. Move to next index
                     st.session_state.wa_idx += 1
 

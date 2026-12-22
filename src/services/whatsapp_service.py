@@ -8,7 +8,7 @@ import subprocess
 import re
 import json
 import logging
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 # إعداد logging للكتابة إلى ملف
 LOG_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'whatsapp_debug.log')
@@ -57,15 +57,47 @@ ANTIBAN = {
     "MIN_MESSAGES_BEFORE_BREAK": 5,    # Au moins 5 messages avant une pause
     "DAILY_HARD_LIMIT_NEW": 40,        # < 40 msg/jour pour les comptes < 7 jours
     "DAILY_HARD_LIMIT_ESTABLISHED": 180,  # < 180 msg/jour pour comptes établis
-    "FAILURE_RATE_STOP_PCT": 28,       # Arrêt si > 28% d'échecs (numéros invalides)
+    "FAILURE_RATE_STOP_PCT": 28,       # Pause (plus arrêt définitif) si > 28% d'échecs (numéros invalides)
     "FAILURE_RATE_SLOWDOWN_PCT": 15,   # Ralentir si > 15% d'échecs
-    "MAX_INVALID_IN_A_ROW": 8,         # إيقاف بعد 8 أرقام غير صالحة متتالية (كان 4)
+    "MAX_INVALID_IN_A_ROW": 8,         # Pause après 8 أرقام غير صالحة متتالية (كان 4)
+    # ⏸️ الاستراحات المؤقتة بدل التوقف النهائي: الحملة لا تتوقف نهائياً
+    # إلا بعد آخر رقم — عند تجاوز أي حد أمان يأخذ المُرسِل استراحة طويلة
+    # ثم يستأنف تلقائياً من نفس الرقم (مع بقاء التأخير بين الرسائل واستراحات الدفعات كما هي)
+    "SAFETY_PAUSE_FAILURE_RATE_SEC": 1800,    # 30 دقيقة عند ارتفاع نسبة الأرقام غير المسجلة
+    "SAFETY_PAUSE_INVALID_SEQ_SEC": 1800,     # 30 دقيقة عند تتابع الأرقام غير الصالحة
+    "SAFETY_PAUSE_JITTER_SEC": 300,           # عشوائية إضافية على مدة الاستراحة حتى لا تكون ثابتة
 }
 
 _DAILY_LOG_FILE = None  # sera initialisé par WhatsAppService
 
 def _today_str():
     return date.today().isoformat()
+
+# ============================================================
+# ⏸️ إشارة "استراحة أمان مؤقتة" بين الخدمة والمُرسِلين (UI / العامل الخلفي)
+# بدل 🛑 القديمة التي كانت توقف الحملة نهائياً عند أول حد أمان،
+# تُرجع send_message هذه الإشارة مع نوع الحد ومدة الاستراحة، فيعرض المُرسِل
+# عدّاداً تنازلياً ثم يستأنف تلقائياً من نفس الرقم. التوقف النهائي الوحيد
+# هو انتهاء قائمة الأرقام (آخر رقم) أو أمر إيقاف صريح من المستخدم.
+# ============================================================
+SAFETY_PAUSE_PREFIX = "⏸️ SAFETY_PAUSE"
+
+def format_safety_pause(kind: str, seconds: int, reason: str) -> str:
+    """بناء رسالة إشارة الاستراحة: PREFIX:kind:seconds:reason"""
+    return f"{SAFETY_PAUSE_PREFIX}:{kind}:{int(seconds)}:{reason}"
+
+def parse_safety_pause(message):
+    """تحليل رسالة إشارة الاستراحة. يُرجع (kind, seconds, reason) أو None."""
+    if not message or not str(message).startswith(SAFETY_PAUSE_PREFIX):
+        return None
+    rest = str(message)[len(SAFETY_PAUSE_PREFIX):].lstrip(":")
+    parts = rest.split(":", 2)
+    if len(parts) < 3:
+        return None
+    try:
+        return parts[0].strip(), int(parts[1]), parts[2].strip()
+    except (TypeError, ValueError):
+        return None
 
 # --- Helper obfuscation functions (Module-level) ---
 def _pid_alive(pid):
@@ -260,35 +292,80 @@ class WhatsAppService:
         self._save_json_file(self._daily_stats_file, stats)
         return stats
 
-    def check_send_allowed(self) -> tuple[bool, str]:
-        """🛡️ التحقق من إمكانية الإرسال اليوم. يُرجع (مسموح, السبب)."""
+    def check_send_allowed_detailed(self) -> tuple[bool, str, str, int]:
+        """🛡️ التحقق من إمكانية الإرسال اليوم مع نوع/مدة استراحة الأمان عند المنع.
+
+        يُرجع (مسموح, السبب, نوع_الاستراحة, مدة_الاستراحة_بالثواني) حيث الأنواع:
+        daily_limit (حتى اليوم التالي) / failure_rate / invalid_sequential.
+        ⏸️ المنع هنا مؤقت فقط: على المُرسِل أن يأخذ الاستراحة ثم يعيد محاولة
+        نفس الرقم — الحملة لا تتوقف نهائياً إلا عند انتهاء القائمة.
+        """
         stats = self.get_daily_stats()
         total = stats["sent_ok"] + stats["sent_fail"]
         ok_count = stats["sent_ok"]
         fail_count = stats["sent_fail"]
         invalid_count = stats.get("invalid_numbers", 0)
         seq_invalid = stats.get("invalid_sequential", 0)
+        jitter = lambda: random.randint(0, int(ANTIBAN.get("SAFETY_PAUSE_JITTER_SEC", 300)))
 
-        # 1) الحد اليومي الأقصى (للحسابات المستقرة)
+        # 1) الحد اليومي الأقصى (للحسابات المستقرة) — استراحة حتى اليوم التالي ثم استئناف تلقائي
         daily_limit = ANTIBAN["DAILY_HARD_LIMIT_ESTABLISHED"]
         if total >= daily_limit:
-            return False, f"تم الوصول للحد اليومي ({daily_limit} رسالة). يُرجى الإرسال غداً."
+            _now = datetime.now()
+            _midnight = datetime.combine(_now.date() + timedelta(days=1), datetime.min.time())
+            pause_secs = max(300, int((_midnight - _now).total_seconds()) + random.randint(120, 600))
+            return (False,
+                    f"تم الوصول للحد اليومي ({daily_limit} رسالة). استراحة أمان حتى اليوم التالي ثم يُستأنف الإرسال تلقائياً من نفس الرقم.",
+                    "daily_limit", pause_secs)
 
         # 2) معدل الأرقام غير المسجلة فعلياً في واتساب (وليس الأخطاء التقنية للمتصفح)
         if total >= 8 and invalid_count >= 4:
             invalid_pct = (invalid_count / total) * 100
             if invalid_pct >= ANTIBAN["FAILURE_RATE_STOP_PCT"]:
+                pause_secs = int(ANTIBAN.get("SAFETY_PAUSE_FAILURE_RATE_SEC", 1800)) + jitter()
                 return (False,
-                        f"معدل أرقام غير مسجلة حرج: {invalid_pct:.0f}٪ "
-                        f"({invalid_count}/{total} رقم غير مسجل). قائمة الأرقام تحتوي أرقاماً غير صالحة كثيرة — خطر حظر الحساب. تم الإيقاف.")
+                        f"معدل أرقام غير مسجلة مرتفع: {invalid_pct:.0f}٪ "
+                        f"({invalid_count}/{total} رقم غير مسجل). استراحة أمان {pause_secs // 60} دقيقة ثم يُستأنف الإرسال تلقائياً من نفس الرقم.",
+                        "failure_rate", pause_secs)
 
         # 3) تسلسل أرقام غير صالحة متتالية
         if seq_invalid >= ANTIBAN["MAX_INVALID_IN_A_ROW"]:
+            pause_secs = int(ANTIBAN.get("SAFETY_PAUSE_INVALID_SEQ_SEC", 1800)) + jitter()
             return (False,
-                    f"تم الإيقاف: {seq_invalid} أرقام متتالية غير مسجلة في واتساب. "
-                    "يُرجى مراجعة قائمة الأرقام وإزالة الأرقام غير الصحيحة قبل الاستمرار.")
+                    f"تتابع {seq_invalid} أرقام متتالية غير مسجلة في واتساب. "
+                    f"استراحة أمان {pause_secs // 60} دقيقة ثم يُستأنف الإرسال تلقائياً من نفس الرقم.",
+                    "invalid_sequential", pause_secs)
 
-        return True, f"مسموح ({ok_count} نجح / {fail_count} فشل / {total} إجمالي اليوم)"
+        return True, f"مسموح ({ok_count} نجح / {fail_count} فشل / {total} إجمالي اليوم)", "", 0
+
+    def check_send_allowed(self) -> tuple[bool, str]:
+        """🛡️ التحقق من إمكانية الإرسال اليوم. يُرجع (مسموح, السبب) — للتوافق الخلفي."""
+        allowed, reason, _kind, _secs = self.check_send_allowed_detailed()
+        return allowed, reason
+
+    def resume_after_safety_pause(self, pause_kind: str = "") -> bool:
+        """▶️ تجهيز الاستئناف بعد انتهاء استراحة الأمان — يُستدعى من المُرسِل قبل إعادة محاولة نفس الرقم.
+
+        - daily_limit: إحصائيات اليوم الجديد تُصفَّر تلقائياً داخل get_daily_stats().
+        - failure_rate / invalid_sequential: تصفير عدّادات الفشل والأرقام غير
+          الصالحة في "نافذة اليوم" الحالية (مع الحفاظ على sent_ok لعدّ الحد اليومي)،
+          حتى لا يعلق الإرسال في حلقة استراحات لا نهائية لنفس السبب.
+        """
+        try:
+            if pause_kind == "daily_limit":
+                self.get_daily_stats()  # يُصفّر تلقائياً عند تبدل التاريخ
+                return True
+            stats = self.get_daily_stats()
+            stats["invalid_sequential"] = 0
+            stats["invalid_numbers"] = 0
+            stats["sent_fail"] = 0
+            stats["technical_fail"] = 0
+            self._save_json_file(self._daily_stats_file, stats)
+            print(f"[{time.strftime('%H:%M:%S')}] ▶️ تم تصفير عدّادات الفشل بعد استراحة الأمان ({pause_kind}) — الاستئناف من نفس الرقم")
+            return True
+        except Exception as e:
+            print(f"[{time.strftime('%H:%M:%S')}] ⚠️ تحذير: فشل تجهيز الاستئناف بعد الاستراحة: {e}")
+            return False
 
     def reset_sequential_counter(self):
         """🔄 إعادة ضبط عداد الأرقام غير الصالحة المتتالية — يُستدعى عند بدء كل حملة إرسال جديدة.
@@ -1861,12 +1938,13 @@ class WhatsAppService:
             print(f"[{time.strftime('%H:%M:%S')}] ❌ FAILED: Engine Disconnected - {e}")
             return False, "Engine Disconnected (المتصفح مغلق)"
 
-        # 🛡️ 1. فحص حدود الأمان
-        allowed, allow_reason = self.check_send_allowed()
+        # 🛡️ 1. فحص حدود الأمان — ⏸️ عند المنع: استراحة أمان مؤقتة ثم استئناف من نفس الرقم
+        # (لا إيقاف نهائي للحملة هنا أبداً؛ العدّاد والاستراحة بيد المُرسِل الذي يملك زر الإيقاف)
+        allowed, allow_reason, pause_kind, pause_secs = self.check_send_allowed_detailed()
         if not allowed:
-            self.last_error = f"BLOCKED ANTI-BAN: {allow_reason}"
-            print(f"[{time.strftime('%H:%M:%S')}] 🚫 ANTI-BAN BLOCK: {allow_reason}")
-            return False, f"🛑 أمان: {allow_reason}"
+            self.last_error = f"SAFETY PAUSE ({pause_kind}): {allow_reason}"
+            print(f"[{time.strftime('%H:%M:%S')}] ⏸️ SAFETY PAUSE {pause_kind} for {pause_secs}s: {allow_reason}")
+            return False, format_safety_pause(pause_kind, pause_secs, allow_reason)
 
         self.simulate_human_browsing()
 

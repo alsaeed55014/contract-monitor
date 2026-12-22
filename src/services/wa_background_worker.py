@@ -22,7 +22,7 @@ sys.path.insert(0, BASE_DIR)  # ✅ Inserté TOUT EN HAUT avant les imports loca
 from src.services.whatsapp_service import ANTIBAN
 # ✅ Utilisation des MEMES FICHIERS que whatsapp_ui.py via src/config
 from src.config import WA_HISTORY_FILE as CONFIG_WA_HISTORY_FILE
-from src.services.whatsapp_service import wa_username_key, wa_session_id_for
+from src.services.whatsapp_service import wa_username_key, wa_session_id_for, parse_safety_pause
 
 def wa_history_file_for(username="shared"):
     """Per-user sent-numbers history (isolated per app username)."""
@@ -262,8 +262,6 @@ def run_worker():
                 msg_sent_count = 0
                 anti_ban = AntiBanEngine()
                 history = load_history(job_username)
-                anti_ban_triggered = False
-                anti_ban_reason = ""
 
                 # 🔄 إعادة ضبط عداد الأرقام الخاطئة المتتالية لكل حملة جديدة
                 # يمنع توقف الحملة بسبب أخطاء من حملة سابقة في نفس اليوم
@@ -283,17 +281,6 @@ def run_worker():
                         update_state("stopped", current_idx=i, total=total)
                         save_json(WA_WORKER_JOB_FILE, {"command": "idle"})
                         break
-
-                    # 🛡️ Si une protection anti-ban a déjà déclenché, on arrête TOUTE la campagne
-                    if anti_ban_triggered:
-                        update_state("error", error=f"🛑 أمان: {anti_ban_reason}")
-                        append_log({
-                            "idx": i, "name": name, "phone": "-",
-                            "status": f"STOPPÉ - {anti_ban_reason}",
-                            "ok": False,
-                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        })
-                        continue
 
                     trg = targets[i]
                     phone = trg.get("phone", "")
@@ -377,8 +364,52 @@ def run_worker():
                                     time.sleep(1)
 
                     # ── أرسل الرسالة ──
+                    # ⏸️ عند حد أمان: استراحة مؤقتة مع عدّاد تنازلي ثم إعادة محاولة
+                    # نفس الرقم — الحملة لا تتوقف نهائياً إلا بعد آخر رقم في القائمة
                     print(f"[{time.strftime('%H:%M:%S')}] 📤 Sending to {name} ({phone})")
-                    ok, log_msg = wa.send_message(phone, final_msg, attachment_path=target_attachment)
+                    stopped_during_pause = False
+                    while True:
+                        ok, log_msg = wa.send_message(phone, final_msg, attachment_path=target_attachment)
+                        _pause = parse_safety_pause(log_msg) if not ok else None
+                        if not _pause:
+                            break
+                        _p_kind, _p_secs, _p_reason = _pause
+                        print(f"[{time.strftime('%H:%M:%S')}] ⏸️ Safety pause {_p_kind} for {_p_secs}s: {_p_reason}")
+                        append_log({
+                            "idx": i, "name": name, "phone": phone,
+                            "status": f"⏸️ استراحة أمان مؤقتة ({_p_kind}) — سيُستأنف تلقائياً لنفس الرقم",
+                            "ok": True,
+                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        })
+                        # عدّاد الاستراحة مع فحص أمر الإيقاف كل ثانية وإبقاء Chrome نشطاً
+                        for remaining in range(int(_p_secs), 0, -1):
+                            chk_job = load_json(WA_WORKER_JOB_FILE, {})
+                            if chk_job.get("command") == "stop" or chk_job.get("job_id") != job_id:
+                                stopped_during_pause = True
+                                break
+                            if remaining % 10 == 0:
+                                wa.keep_alive()
+                            s = load_json(WA_WORKER_STATE_FILE, {})
+                            s.update({"status": "paused", "current_idx": i, "total": total,
+                                      "countdown": remaining, "countdown_type": f"safety_pause_{_p_kind}",
+                                      "error": _p_reason, "updated_at": datetime.now().isoformat()})
+                            save_json(WA_WORKER_STATE_FILE, s)
+                            time.sleep(1)
+                        if stopped_during_pause:
+                            print(f"[{time.strftime('%H:%M:%S')}] 🛑 Stop during safety pause at {i}/{total}")
+                            update_state("stopped", current_idx=i, total=total)
+                            save_json(WA_WORKER_JOB_FILE, {"command": "idle"})
+                            break
+                        # اكتملت الاستراحة: جهّز الاستئناف وأعد محاولة نفس الرقم
+                        try:
+                            wa.resume_after_safety_pause(_p_kind)
+                        except Exception:
+                            pass
+                        update_state("sending", current_idx=i, total=total,
+                                     current_name=name, current_phone=phone)
+                        print(f"[{time.strftime('%H:%M:%S')}] ▶️ Safety pause done — resuming same target {i}/{total}")
+                    if stopped_during_pause:
+                        break
 
                     entry = {
                         "idx": i,
@@ -389,14 +420,6 @@ def run_worker():
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     }
                     append_log(entry)
-
-                    # 🛡️ DÉTECTION D'UN BLOCAGE ANTI-BAN → arrêt de la campagne ENTIÈRE
-                    if not ok and str(log_msg).startswith("🛑"):
-                        anti_ban_triggered = True
-                        anti_ban_reason = str(log_msg)
-                        print(f"[{time.strftime('%H:%M:%S')}] 🚫 PROTECTION ANTI-BAN DÉCLENCHÉE → {anti_ban_reason}")
-                        update_state("error", error=anti_ban_reason)
-                        # On ne sort pas de la boucle, les itérations suivantes seront skipées
 
                     if ok:
                         history.add(phone)
@@ -413,12 +436,8 @@ def run_worker():
                     time.sleep(random.uniform(1.8, 4.0))
 
                 else:
-                    # انتهى الإرسال
-                    if anti_ban_triggered:
-                        # On garde le status error défini plus haut
-                        pass
-                    else:
-                        update_state("done", current_idx=total, total=total)
+                    # انتهى الإرسال — التوقف النهائي الوحيد: اكتمال كل الأرقام حتى الأخير
+                    update_state("done", current_idx=total, total=total)
                     print(f"[{time.strftime('%H:%M:%S')}] ✅ All {total} targets processed")
                     save_json(WA_WORKER_JOB_FILE, {"command": "idle"})
                     continue
