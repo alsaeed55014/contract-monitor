@@ -54,6 +54,14 @@ try:
     from src.utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from src.utils.data_utils import sort_by_reg_date_desc
     from src.core.matcher import CandidateMatcher, format_match_result, _find_city_region, _fuzzy_match, REGION_PROXIMITY, REGION_MAP
+    from src.logic.login_history_cloud import (
+        pull_login_history as _pull_login_history_cloud,
+        sync_login_history as _sync_login_history_cloud,
+        clear_login_history_cloud as _clear_login_history_cloud,
+        merge_login_logs as _merge_login_logs,
+        CLOUD_SYNC_STATE as _LOGIN_CLOUD_STATE,
+        CLOUD_SYNC_LOCK as _LOGIN_CLOUD_STATE_LOCK,
+    )
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
@@ -73,6 +81,14 @@ except ImportError:
     from utils.phone_utils import create_pasha_whatsapp_excel, format_phone_number, save_to_local_desktop, render_pasha_export_button, is_local_windows_pc
     from utils.data_utils import sort_by_reg_date_desc
     from core.matcher import CandidateMatcher, format_match_result, _find_city_region, _fuzzy_match, REGION_PROXIMITY, REGION_MAP
+    from logic.login_history_cloud import (
+        pull_login_history as _pull_login_history_cloud,
+        sync_login_history as _sync_login_history_cloud,
+        clear_login_history_cloud as _clear_login_history_cloud,
+        merge_login_logs as _merge_login_logs,
+        CLOUD_SYNC_STATE as _LOGIN_CLOUD_STATE,
+        CLOUD_SYNC_LOCK as _LOGIN_CLOUD_STATE_LOCK,
+    )
 
 try:
     configure_activity_log(BASE_DIR)
@@ -5358,6 +5374,148 @@ def _write_login_log_unlocked(log):
         json.dump({"log": log}, f, ensure_ascii=False, indent=2)
     os.replace(tmp_file, LOGIN_HISTORY_FILE)
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Cloud mirror for the login log (Google Sheets via login_history_cloud).
+# Streamlit Cloud sleeps after 12h without traffic and a wake/reboot wipes
+# the local filesystem, so login_history.json alone loses employee login
+# times. The cloud sheet is the source of truth across restarts; the local
+# file stays the fast cache. All sync runs on daemon threads (never blocks
+# login/logout), and sync state lives in the shared cloud module because
+# this script's namespace is rebuilt on every Streamlit rerun.
+# ─────────────────────────────────────────────────────────────────────────────
+_LOGIN_CLOUD_RETRY_SECONDS = 60
+
+def _merge_into_local_log(incoming_log, cleared_before_ts=0.0):
+    """Merges cloud entries into the local log file. Returns merged log/None."""
+    try:
+        with _LOGIN_CLOUD_STATE_LOCK:
+            marker = max(float(cleared_before_ts or 0.0),
+                         float(_LOGIN_CLOUD_STATE.get("cleared_before_ts") or 0.0))
+        with LOGIN_HISTORY_LOCK:
+            local_log = _read_login_log_unlocked()
+            merged = _merge_login_logs(local_log, incoming_log or [], marker)
+            _write_login_log_unlocked(merged)
+            return merged
+    except Exception:
+        return None
+
+def _login_cloud_initial_sync_loop():
+    """One-time (per process) pull: restore cloud entries into the local
+    cache after a wake/reboot, then push anything the cloud is missing
+    (e.g. rows from the repo-fresh local file on first deploy)."""
+    try:
+        cloud_log, marker = _pull_login_history_cloud()
+        if cloud_log is None:
+            return
+        merged = _merge_into_local_log(cloud_log, marker)
+        if merged is None:
+            return
+        with _LOGIN_CLOUD_STATE_LOCK:
+            _LOGIN_CLOUD_STATE["initial_done"] = True
+            _LOGIN_CLOUD_STATE["cleared_before_ts"] = max(
+                float(_LOGIN_CLOUD_STATE.get("cleared_before_ts") or 0.0),
+                float(marker or 0.0))
+        if len(merged) != len(cloud_log):
+            _schedule_login_history_cloud_push()
+    except Exception:
+        pass
+    finally:
+        with _LOGIN_CLOUD_STATE_LOCK:
+            _LOGIN_CLOUD_STATE["initial_running"] = False
+
+def _ensure_login_history_cloud_sync():
+    """Starts the one-time cloud pull in a background thread (non-blocking).
+    Retries at most every _LOGIN_CLOUD_RETRY_SECONDS after a failure."""
+    try:
+        now_ts = time.time()
+        with _LOGIN_CLOUD_STATE_LOCK:
+            if _LOGIN_CLOUD_STATE.get("initial_done") or _LOGIN_CLOUD_STATE.get("initial_running"):
+                return
+            if (now_ts - float(_LOGIN_CLOUD_STATE.get("initial_attempt_ts") or 0.0)) < _LOGIN_CLOUD_RETRY_SECONDS:
+                return
+            _LOGIN_CLOUD_STATE["initial_attempt_ts"] = now_ts
+            _LOGIN_CLOUD_STATE["initial_running"] = True
+        threading.Thread(
+            target=_login_cloud_initial_sync_loop,
+            name="login-history-cloud-sync",
+            daemon=True,
+        ).start()
+    except Exception:
+        try:
+            with _LOGIN_CLOUD_STATE_LOCK:
+                _LOGIN_CLOUD_STATE["initial_running"] = False
+        except Exception:
+            pass
+
+def _schedule_login_history_cloud_push():
+    """Snapshots the local log and pushes it to the cloud in a background
+    thread (coalesced: rapid events just replace the pending snapshot).
+    Heartbeats do not call this -- only login/logout/auto-close/clear."""
+    try:
+        with LOGIN_HISTORY_LOCK:
+            snapshot = copy.deepcopy(_read_login_log_unlocked())
+        with _LOGIN_CLOUD_STATE_LOCK:
+            _LOGIN_CLOUD_STATE["pending_snapshot"] = snapshot
+            _LOGIN_CLOUD_STATE["pending_cleared_before"] = float(
+                _LOGIN_CLOUD_STATE.get("cleared_before_ts") or 0.0)
+            if _LOGIN_CLOUD_STATE.get("push_running"):
+                return
+            _LOGIN_CLOUD_STATE["push_running"] = True
+        threading.Thread(
+            target=_login_cloud_push_loop,
+            name="login-history-cloud-push",
+            daemon=True,
+        ).start()
+    except Exception:
+        try:
+            with _LOGIN_CLOUD_STATE_LOCK:
+                _LOGIN_CLOUD_STATE["push_running"] = False
+        except Exception:
+            pass
+
+def _login_cloud_push_loop():
+    _failed_snapshot = None
+    try:
+        while True:
+            with _LOGIN_CLOUD_STATE_LOCK:
+                snapshot = _LOGIN_CLOUD_STATE.get("pending_snapshot")
+                marker = float(_LOGIN_CLOUD_STATE.get("pending_cleared_before") or 0.0)
+                _LOGIN_CLOUD_STATE["pending_snapshot"] = None
+            if snapshot is None:
+                break
+            # sync pulls the latest cloud log and merges before writing, so
+            # this snapshot can neither clobber newer cloud rows nor
+            # resurrect rows cleared in the meantime. [] is a valid snapshot.
+            merged = _sync_login_history_cloud(snapshot, marker)
+            if merged is None:
+                # Keep the snapshot for the next retry instead of losing it
+                # silently, but do NOT retry immediately (the finally block
+                # below must not restart us for this same failed snapshot,
+                # or a cloud outage would spin here hammering the API).
+                # The next login/logout/load-triggered schedule restarts us.
+                with _LOGIN_CLOUD_STATE_LOCK:
+                    if _LOGIN_CLOUD_STATE.get("pending_snapshot") is None:
+                        _LOGIN_CLOUD_STATE["pending_snapshot"] = snapshot
+                        _LOGIN_CLOUD_STATE["pending_cleared_before"] = marker
+                        _failed_snapshot = snapshot
+                break
+            _merge_into_local_log(merged, marker)
+    except Exception:
+        pass
+    finally:
+        restart = False
+        try:
+            with _LOGIN_CLOUD_STATE_LOCK:
+                _LOGIN_CLOUD_STATE["push_running"] = False
+                pending = _LOGIN_CLOUD_STATE.get("pending_snapshot")
+                # Restart only if a NEWER snapshot arrived while we ran;
+                # never for the snapshot we just failed to push.
+                restart = pending is not None and pending is not _failed_snapshot
+        except Exception:
+            pass
+        if restart:
+            _schedule_login_history_cloud_push()
+
 def _apply_logout(entry, logout_ts, auto=False):
     """Stores logout date/time on a login entry (Saudi time)."""
     entry["logout_ts"] = float(logout_ts)
@@ -5383,6 +5541,7 @@ def record_login_event(username, user_obj=None):
     try:
         if not username:
             return
+        _ensure_login_history_cloud_sync()
         u_clean = str(username).lower().strip()
         now = get_saudi_time()
         now_ts = time.time()
@@ -5429,6 +5588,8 @@ def record_login_event(username, user_obj=None):
                 _apply_logout(old, prev_ts, auto=True)
             log.append(entry)
             _write_login_log_unlocked(log)
+        # Mirror to Google Sheets so the record survives a Streamlit sleep.
+        _schedule_login_history_cloud_push()
     except Exception:
         pass
 
@@ -5462,6 +5623,8 @@ def record_logout_event(username, session_id=None, auto=False):
                 break
             if changed:
                 _write_login_log_unlocked(log)
+        if changed:
+            _schedule_login_history_cloud_push()
     except Exception:
         pass
 
@@ -5699,6 +5862,7 @@ def ensure_login_session_id(username):
     u_clean = str(username).lower().strip()
     try:
         now_ts = time.time()
+        _adopted = False
         with LOGIN_HISTORY_LOCK:
             log = _read_login_log_unlocked()
             for entry in reversed(log):
@@ -5712,7 +5876,10 @@ def ensure_login_session_id(username):
                 entry["last_seen_ts"] = now_ts
                 entry["auto_closed"] = False
                 _write_login_log_unlocked(log)
+                _adopted = True
                 break
+        if _adopted:
+            _schedule_login_history_cloud_push()
         st.session_state["login_session_id"] = sid
         _register_streamlit_session(u_clean, sid)
     except Exception:
@@ -5780,11 +5947,11 @@ def reconcile_open_login_sessions(grace_seconds=LOGIN_SESSION_GRACE_SECONDS, for
                 current_sid = st.session_state.get("login_session_id")
         except Exception:
             pass
+        changed = False
         with LOGIN_HISTORY_LOCK:
             log = _read_login_log_unlocked()
             if not log:
                 return
-            changed = False
             for entry in log:
                 if not isinstance(entry, dict) or entry.get("logout_ts") is not None:
                     continue
@@ -5798,6 +5965,8 @@ def reconcile_open_login_sessions(grace_seconds=LOGIN_SESSION_GRACE_SECONDS, for
                     changed = True
             if changed:
                 _write_login_log_unlocked(log)
+        if changed:
+            _schedule_login_history_cloud_push()
     except Exception:
         pass
 
@@ -5832,6 +6001,20 @@ def inject_browser_close_logout_script(username):
 def load_login_history():
     """Returns login log list (oldest first)."""
     try:
+        # After a wake/reboot the local file is the stale repo copy; make
+        # sure the one-time cloud pull is running so cloud entries (the
+        # source of truth) merge back in even if nobody logged in yet.
+        _ensure_login_history_cloud_sync()
+        # Retry a previously failed cloud push (e.g. Sheets was briefly
+        # unreachable at login time) so its snapshot is not stranded.
+        with _LOGIN_CLOUD_STATE_LOCK:
+            _pending_stuck = (_LOGIN_CLOUD_STATE.get("pending_snapshot") is not None
+                              and not _LOGIN_CLOUD_STATE.get("push_running"))
+        if _pending_stuck:
+            _schedule_login_history_cloud_push()
+    except Exception:
+        pass
+    try:
         with LOGIN_HISTORY_LOCK:
             return _read_login_log_unlocked()
     except Exception:
@@ -5839,10 +6022,29 @@ def load_login_history():
     return []
 
 def clear_login_history():
-    """Clears the login history file."""
+    """Clears the login history locally AND in the cloud sheet.
+
+    The clear timestamp is stored in the cloud meta sheet so entries from
+    before the clear cannot resurrect after a restart (stale local repo
+    copy / stale cloud rows are discarded by ts <= cleared_before_ts).
+    """
     try:
+        cleared_ts = time.time()
+        with _LOGIN_CLOUD_STATE_LOCK:
+            _LOGIN_CLOUD_STATE["cleared_before_ts"] = max(
+                float(_LOGIN_CLOUD_STATE.get("cleared_before_ts") or 0.0), cleared_ts)
+            if _LOGIN_CLOUD_STATE.get("pending_snapshot") is not None:
+                _LOGIN_CLOUD_STATE["pending_cleared_before"] = max(
+                    float(_LOGIN_CLOUD_STATE.get("pending_cleared_before") or 0.0), cleared_ts)
+        # Clear the cloud first (with retries inside); if it is unreachable
+        # the scheduled sync below still propagates the marker on retry.
+        try:
+            _clear_login_history_cloud(cleared_ts)
+        except Exception:
+            pass
         with LOGIN_HISTORY_LOCK:
             _write_login_log_unlocked([])
+        _schedule_login_history_cloud_push()
         return True
     except Exception:
         return False
