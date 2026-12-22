@@ -44,6 +44,9 @@ legacy_attendance_php/
 attendance_system/
 archive_legacy/
 
+# Light distribution build (make_light.py)
+light_program.zip
+
 # Temporary files & output dumps
 barista_*.txt
 section_*.txt
