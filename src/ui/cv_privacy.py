@@ -105,15 +105,119 @@ LABEL_PATTERNS = [
 
 # ── Background Template Helpers ───────────────────────────────────────────────
 
-def _pdf_page_to_image(pdf_bytes, dpi=150):
-    """Render first page of a PDF to a PIL Image at the given DPI."""
+def _pdf_page_to_image(pdf_bytes, dpi=150, page_index=0):
+    """Render one page of a PDF to a PIL Image at the given DPI (default: first page)."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    page = doc[0]
-    mat = fitz.Matrix(dpi / 72, dpi / 72)
-    pix = page.get_pixmap(matrix=mat, alpha=False)
-    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-    doc.close()
-    return img
+    try:
+        if len(doc) == 0:
+            return Image.new("RGB", (1, 1), "white")
+        idx = max(0, min(int(page_index), len(doc) - 1))
+        page = doc[idx]
+        mat = fitz.Matrix(dpi / 72, dpi / 72)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    finally:
+        doc.close()
+
+
+def _pdf_page_count(pdf_bytes):
+    """Return the number of pages in a PDF (0 when fitz is unavailable/unreadable)."""
+    if not FITZ_AVAILABLE:
+        return 0
+    doc = None
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        return len(doc)
+    except Exception:
+        return 0
+    finally:
+        if doc is not None:
+            doc.close()
+
+
+def _pdf_all_pages_to_images(pdf_bytes, dpi=150):
+    """Render ALL pages of a PDF to PIL Images (one image per page, in order)."""
+    if not FITZ_AVAILABLE:
+        return []
+    doc = None
+    images = []
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        mat = fitz.Matrix(dpi / 72, dpi / 72)
+        for page in doc:
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            images.append(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
+    except Exception as e:
+        print(f"Error rendering PDF pages: {e}")
+    finally:
+        if doc is not None:
+            doc.close()
+    return images
+
+
+def _pdf_all_pages_to_png_bytes(pdf_bytes, dpi=150):
+    """Render ALL pages of a PDF to a list of PNG byte strings (one per page)."""
+    png_list = []
+    for img in _pdf_all_pages_to_images(pdf_bytes, dpi=dpi):
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png_list.append(buf.getvalue())
+    return png_list
+
+
+def _image_frame_count(img_bytes):
+    """Return the number of frames/pages in an image (e.g. multi-page TIFF), at least 1."""
+    try:
+        img = Image.open(io.BytesIO(img_bytes))
+        return max(1, int(getattr(img, "n_frames", 1) or 1))
+    except Exception:
+        return 1
+
+
+def _image_all_frames(img_bytes):
+    """Return every frame/page of an image as PIL images (multi-page TIFF → all pages)."""
+    img = Image.open(io.BytesIO(img_bytes))
+    # Read the frame count BEFORE any transpose: ImageOps.exif_transpose()
+    # collapses a multi-frame image to a single frame.
+    n_frames = max(1, int(getattr(img, "n_frames", 1) or 1))
+    frames = []
+    for i in range(n_frames):
+        try:
+            img.seek(i)
+        except EOFError:
+            break
+        frame = img.copy()
+        try:
+            frame = ImageOps.exif_transpose(frame)
+        except Exception:
+            pass
+        if frame.mode not in ("RGB", "RGBA"):
+            frame = frame.convert("RGB")
+        frames.append(frame)
+    if not frames:
+        frames = [img.convert("RGB")]
+    return frames
+
+
+def _pil_images_to_png_list_and_pdf(page_images):
+    """
+    Convert a list of PIL page images to (png_bytes_list, pdf_bytes).
+    The PDF contains ALL pages; the PNG list has one PNG per page.
+    """
+    png_list = []
+    for img in page_images:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
+        png_list.append(buf.getvalue())
+    pdf_buf = io.BytesIO()
+    if page_images:
+        first = page_images[0].convert("RGB")
+        rest = [im.convert("RGB") for im in page_images[1:]]
+        if rest:
+            first.save(pdf_buf, format="PDF", save_all=True, append_images=rest)
+        else:
+            first.save(pdf_buf, format="PDF")
+    return png_list, pdf_buf.getvalue()
 
 
 def _detect_header_footer_height(bg_img: Image.Image):
@@ -210,34 +314,11 @@ def _calculate_content_area(bg_img: Image.Image, header_px, footer_px, line_y=No
     return content_top, content_bottom, content_width, left_margin_px
 
 
-def merge_cv_on_background(cv_bytes, bg_bytes, bg_ext,
-                            header_px, footer_px,
-                            cv_is_pdf=False,
-                            left_cm=1.0, right_cm=1.0,
-                            cv_scale=1.0, cv_align='center'):
-    """
-    Overlay a CV (image or PDF page) onto a background letterhead image,
-    respecting header_px and footer_px safe zones.
-
-    cv_scale: multiplier applied to the fitted scale (1.0 = fit to content area,
-              >1.0 = enlarge, <1.0 = shrink). Width is the primary driver.
-    cv_align: horizontal placement of the scaled CV ('left', 'center', 'right').
-
-    Returns: merged_image_bytes (PNG), merged_pdf_bytes
-    """
-    # ── Load background ──────────────────────────────────────────────────────
-    if bg_ext == 'pdf':
-        bg_img = _pdf_page_to_image(bg_bytes, dpi=150)
-    else:
-        bg_img = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
-
-    bg_w, bg_h = bg_img.size
-
-    # ── Load CV page ─────────────────────────────────────────────────────────
-    if cv_is_pdf and FITZ_AVAILABLE:
-        cv_img = _pdf_page_to_image(cv_bytes, dpi=150)
-    else:
-        cv_img = Image.open(io.BytesIO(cv_bytes)).convert("RGBA")
+def _merge_one_cv_page_on_background(cv_img, bg_template, header_px, footer_px,
+                                     left_cm=1.0, right_cm=1.0,
+                                     cv_scale=1.0, cv_align='center'):
+    """Overlay a single CV page image onto a fresh copy of the letterhead template."""
+    bg_w, bg_h = bg_template.size
 
     # ── Define safe content area on the background ───────────────────────────
     content_top = header_px
@@ -279,7 +360,7 @@ def merge_cv_on_background(cv_bytes, bg_bytes, bg_ext,
         new_h = content_h
         new_w = int(cv_w * (new_h / cv_h))
 
-    cv_scaled = cv_img.resize((new_w, new_h), Image.LANCZOS)
+    cv_scaled = cv_img.resize((max(1, new_w), max(1, new_h)), Image.LANCZOS)
 
     # Position the CV horizontally according to cv_align.
     # RIGHT: anchor at right edge of content area (leaves gap on left if smaller).
@@ -294,23 +375,75 @@ def merge_cv_on_background(cv_bytes, bg_bytes, bg_ext,
     paste_y = content_top
 
     # ── Compose ──────────────────────────────────────────────────────────────
-    merged = bg_img.copy()
+    merged = bg_template.copy()
     if cv_scaled.mode == "RGBA":
         merged.paste(cv_scaled, (paste_x, paste_y), cv_scaled)
     else:
         merged.paste(cv_scaled.convert("RGBA"), (paste_x, paste_y))
+    return merged
 
-    # Output as PNG bytes
-    img_out = io.BytesIO()
-    merged.save(img_out, format="PNG")
-    merged_img_bytes = img_out.getvalue()
 
-    # Output as PDF bytes
-    pdf_out = io.BytesIO()
-    merged.convert("RGB").save(pdf_out, format="PDF")
-    merged_pdf_bytes = pdf_out.getvalue()
+def _merge_cv_on_background_pages(cv_bytes, bg_bytes, bg_ext,
+                                  header_px, footer_px,
+                                  cv_is_pdf=False,
+                                  left_cm=1.0, right_cm=1.0,
+                                  cv_scale=1.0, cv_align='center'):
+    """
+    Overlay EVERY page of the CV onto the letterhead background (one output
+    page per CV page). The letterhead itself uses its first page as template.
 
-    return merged_img_bytes, merged_pdf_bytes
+    Returns: (page_png_bytes_list, merged_pdf_bytes_with_all_pages)
+    """
+    # ── Load background template (first page) ────────────────────────────────
+    if bg_ext == 'pdf':
+        bg_img = _pdf_page_to_image(bg_bytes, dpi=150)
+    else:
+        bg_img = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+
+    # ── Load ALL CV pages ────────────────────────────────────────────────────
+    if cv_is_pdf and FITZ_AVAILABLE:
+        cv_images = _pdf_all_pages_to_images(cv_bytes, dpi=150)
+        cv_images = [im.convert("RGBA") for im in cv_images]
+    else:
+        cv_images = [frm.convert("RGBA") for frm in _image_all_frames(cv_bytes)]
+    if not cv_images:
+        cv_images = [Image.open(io.BytesIO(cv_bytes)).convert("RGBA")]
+
+    merged_images = [
+        _merge_one_cv_page_on_background(
+            cv_img, bg_img, header_px, footer_px,
+            left_cm=left_cm, right_cm=right_cm,
+            cv_scale=cv_scale, cv_align=cv_align,
+        )
+        for cv_img in cv_images
+    ]
+
+    png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(merged_images)
+    return png_list, pdf_bytes
+
+
+def merge_cv_on_background(cv_bytes, bg_bytes, bg_ext,
+                            header_px, footer_px,
+                            cv_is_pdf=False,
+                            left_cm=1.0, right_cm=1.0,
+                            cv_scale=1.0, cv_align='center'):
+    """
+    Overlay a CV (image or PDF) onto a background letterhead image,
+    respecting header_px and footer_px safe zones.
+
+    cv_scale: multiplier applied to the fitted scale (1.0 = fit to content area,
+              >1.0 = enlarge, <1.0 = shrink). Width is the primary driver.
+    cv_align: horizontal placement of the scaled CV ('left', 'center', 'right').
+
+    ALL pages of a multi-page CV are merged (one output page per CV page).
+    Returns: merged_image_bytes (PNG of the FIRST page, for compatibility),
+             merged_pdf_bytes (PDF containing ALL pages)
+    """
+    png_list, pdf_bytes = _merge_cv_on_background_pages(
+        cv_bytes, bg_bytes, bg_ext, header_px, footer_px, cv_is_pdf=cv_is_pdf,
+        left_cm=left_cm, right_cm=right_cm, cv_scale=cv_scale, cv_align=cv_align,
+    )
+    return (png_list[0] if png_list else b""), pdf_bytes
 
 
 def _render_background_uploader(is_ar: bool):
@@ -338,7 +471,7 @@ def _render_background_uploader(is_ar: bool):
         if bg_file is not None:
             new_name = bg_file.name
             if st.session_state.get("cv_bg_name") != new_name:
-                for k in BG_KEYS + ['cv_bg_header_px', 'cv_bg_footer_px', 'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes']:
+                for k in BG_KEYS + ['cv_bg_header_px', 'cv_bg_footer_px', 'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images', 'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images']:
                     st.session_state.pop(k, None)
             if "cv_bg_bytes" not in st.session_state:
                 raw = bg_file.getvalue()
@@ -447,7 +580,7 @@ def _render_background_uploader(is_ar: bool):
                 "🗑️ " + ("حذف الخلفية" if is_ar else "Remove background"),
                 key="cv_bg_remove_btn"
             ):
-                for k in BG_KEYS + ['cv_bg_header_px', 'cv_bg_footer_px', 'cv_bg_left_cm', 'cv_bg_right_cm', 'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes']:
+                for k in BG_KEYS + ['cv_bg_header_px', 'cv_bg_footer_px', 'cv_bg_left_cm', 'cv_bg_right_cm', 'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images', 'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images']:
                     st.session_state.pop(k, None)
                 st.rerun()
 
@@ -619,8 +752,9 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
     Extract profile picture from CV (PDF or Image).
     Returns PNG bytes of cropped/extracted profile photo or None.
     """
-    # 1. If PDF, inspect embedded image objects first
+    # 1. If PDF, inspect embedded image objects first (profile photo is on page 1)
     if is_pdf and FITZ_AVAILABLE:
+        doc = None
         try:
             doc = fitz.open(stream=cv_bytes, filetype="pdf")
             for page_idx in range(min(len(doc), 2)):
@@ -641,11 +775,15 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
                                 if float(arr.std()) > 20:
                                     out = io.BytesIO()
                                     cand.save(out, format="PNG")
+                                    doc.close()
                                     return out.getvalue()
                     except Exception:
                         pass
         except Exception as e:
             print(f"Error in PDF profile extraction: {e}")
+        finally:
+            if doc is not None and not doc.is_closed:
+                doc.close()
 
     # 2. Render PDF to image or load image directly
     try:
@@ -1128,51 +1266,93 @@ def parse_and_structure_cv(raw_lines):
 
 
 def extract_cv_text_lines(cv_bytes, is_pdf=False):
-    """Extract raw text lines from CV (PDF or Image) cleanly."""
+    """
+    Extract raw text lines from a CV (PDF or Image) — ALL pages/frames.
+
+    PDF: every page is processed in order. Pages with a text layer use it;
+    scanned/image pages (no text) are rendered to an image and OCR'd
+    page-by-page, so a multi-page scanned CV yields text from every page
+    (previously only the first page was OCR'd / returned).
+    Image: every frame (e.g. multi-page TIFF) is OCR'd.
+    """
     lines = []
+
+    def _extend_from_text(text):
+        if text:
+            for raw in str(text).splitlines():
+                s = raw.strip()
+                if s:
+                    lines.append(s)
+
+    def _ocr_image_bytes(img_bytes, filename="cv.jpg"):
+        try:
+            res = extract_text_and_boxes_from_image(img_bytes, filename)
+            _extend_from_text(res.get("text", ""))
+        except Exception as e:
+            print(f"Error OCR-ing CV page: {e}")
+
     if is_pdf and FITZ_AVAILABLE:
+        doc = None
         try:
             doc = fitz.open(stream=cv_bytes, filetype="pdf")
-            for page in doc:
-                t = page.get_text()
-                if t:
-                    for raw in t.splitlines():
-                        s = raw.strip()
-                        if s:
-                            lines.append(s)
+            mat = fitz.Matrix(150 / 72, 150 / 72)
+            for page_idx, page in enumerate(doc):
+                page_text = page.get_text() or ""
+                page_lines = [s.strip() for s in page_text.splitlines() if s.strip()]
+                if len(page_lines) >= 3 or page_text.strip():
+                    # Real text layer on this page (even if short) — use it as-is.
+                    lines.extend(page_lines)
+                else:
+                    # Scanned/image page with no text layer → OCR THIS page.
+                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                    pimg = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    buf = io.BytesIO()
+                    pimg.save(buf, format="PNG")
+                    before = len(lines)
+                    _ocr_image_bytes(buf.getvalue(), f"cv_page_{page_idx + 1}.png")
+                    if len(lines) == before:
+                        lines.extend(page_lines)
         except Exception as e:
             print(f"Error extracting PDF text: {e}")
+        finally:
+            if doc is not None:
+                doc.close()
+        return lines
 
-    if len(lines) < 3:
-        img_bytes = None
-        if is_pdf and FITZ_AVAILABLE:
-            try:
-                pimg = _pdf_page_to_image(cv_bytes, dpi=150)
-                buf = io.BytesIO()
-                pimg.save(buf, format="PNG")
-                img_bytes = buf.getvalue()
-            except Exception:
-                pass
-        else:
-            img_bytes = cv_bytes
+    if is_pdf:
+        # fitz unavailable — fall back to pdfplumber over ALL pages.
+        try:
+            with pdfplumber.open(io.BytesIO(cv_bytes)) as pdf:
+                for page in pdf.pages:
+                    _extend_from_text(page.extract_text() or "")
+        except Exception as e:
+            print(f"Error extracting PDF text (pdfplumber): {e}")
+        return lines
 
-        if img_bytes:
-            res = extract_text_and_boxes_from_image(img_bytes, "cv.jpg")
-            text = res.get("text", "")
-            if text:
-                for l in text.splitlines():
-                    s = l.strip()
-                    if s:
-                        lines.append(s)
+    # ── Image file: OCR every frame/page ─────────────────────────────────────
+    try:
+        frames = _image_all_frames(cv_bytes)
+    except Exception:
+        frames = []
+    if len(frames) > 1:
+        for idx, frame in enumerate(frames):
+            buf = io.BytesIO()
+            frame.convert("RGB").save(buf, format="PNG")
+            _ocr_image_bytes(buf.getvalue(), f"cv_frame_{idx + 1}.png")
+    else:
+        _ocr_image_bytes(cv_bytes, "cv.jpg")
 
     return lines
 
 
-def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img_bytes=None, left_cm=1.0, right_cm=1.0):
+def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img_bytes=None, left_cm=1.0, right_cm=1.0):
     """
-    Render formatted Arabic text lines on background with candidate photo on the LEFT.
-    Ensures clear font sizes, no overlapping with photo, and strict margin containment.
-    Returns merged image bytes (PNG) and PDF bytes.
+    Render formatted Arabic text lines on the letterhead background with the
+    candidate photo on the LEFT — paginated over as many background pages as
+    the text needs, so content from every CV page is shown (previously the
+    text was silently cut off at the bottom of the first page).
+
+    Returns: (page_png_bytes_list, pdf_bytes_with_all_pages)
     """
     # Warn if BiDi libraries are missing on the deployed server — Arabic will
     # still display right-to-left via fallback, but letter shaping may be lost.
@@ -1184,34 +1364,61 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
             pass
 
     if bg_ext == 'pdf':
-        bg_img = _pdf_page_to_image(bg_bytes, dpi=150)
+        bg_template = _pdf_page_to_image(bg_bytes, dpi=150)
     else:
-        bg_img = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+        bg_template = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
 
-    bg_w, bg_h = bg_img.size
+    bg_w, bg_h = bg_template.size
 
     # Detect horizontal line position
-    line_y = _detect_horizontal_line_position(bg_img)
+    line_y = _detect_horizontal_line_position(bg_template)
 
     # Calculate optimal content area (safe zone)
     content_top, content_bottom, content_width, left_margin_px = _calculate_content_area(
-        bg_img, header_px, footer_px, line_y, left_cm, right_cm
+        bg_template, header_px, footer_px, line_y, left_cm, right_cm
     )
 
-    draw = ImageDraw.Draw(bg_img)
     title_font, header_font, body_font, small_font = _get_arabic_fonts()
 
     cm_to_px = 59
     content_left = max(int(left_cm * cm_to_px), 45)
     content_right = bg_w - max(int(right_cm * cm_to_px), 45)
     right_x = content_right - 10
+    full_w = right_x - (content_left + 15)
 
-    # 1. Candidate Profile Photo on the LEFT
+    # Parse and structure semantic sections (all CV pages' text together)
+    cand_name, cand_title, badge_str, doc_sections = parse_and_structure_cv(text_lines)
+
+    # ── Pre-wrap every item so pagination is measured before drawing ─────────
+    # A throwaway draw on a copy is only used for text-width measurement.
+    measure_draw = ImageDraw.Draw(bg_template.copy())
+    wrapped_sections = []  # [(sec_title, [[wrapped line, ...] per item, ...]), ...]
+    for sec_title, items in doc_sections:
+        wrapped_items = []
+        for it in items:
+            s_item = _clean_render_text(it).strip()
+            if not s_item:
+                continue
+            bullet_s = '• ' + s_item if not s_item.startswith(('•', '-', '*', '–', '—')) else s_item
+            wrapped_items.append(wrap_arabic_text(bullet_s, body_font, full_w, measure_draw))
+        wrapped_sections.append((sec_title, wrapped_items))
+
+    line_height_body = 26
+    line_height_header = 36
+    continuation_top = content_top + 15
+
+    # 1. Candidate Profile Photo on the LEFT (first page only)
     photo_w = 145
     photo_h = 165
     photo_x = content_left + 15
     photo_y = content_top + 15
     photo_bottom = photo_y + photo_h
+
+    # ── Pagination state ─────────────────────────────────────────────────────
+    pages = []
+    page_img = bg_template.copy()
+    draw = ImageDraw.Draw(page_img)
+    has_profile_photo = False
 
     if profile_img_bytes:
         try:
@@ -1220,19 +1427,17 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
             mask = Image.new("L", (photo_w, photo_h), 0)
             mask_draw = ImageDraw.Draw(mask)
             mask_draw.rounded_rectangle([(0, 0), (photo_w, photo_h)], radius=12, fill=255)
-            bg_img.paste(pimg, (photo_x, photo_y), mask)
+            page_img.paste(pimg, (photo_x, photo_y), mask)
             draw.rounded_rectangle(
                 [(photo_x - 2, photo_y - 2), (photo_x + photo_w + 2, photo_y + photo_h + 2)],
                 radius=14, outline=(24, 52, 94), width=3
             )
+            has_profile_photo = True
         except Exception as e:
             print(f"Error drawing profile photo: {e}")
-            profile_img_bytes = None
+            has_profile_photo = False
 
-    # Parse and structure semantic sections
-    cand_name, cand_title, badge_str, doc_sections = parse_and_structure_cv(text_lines)
-
-    # 2. Candidate Header beside photo on the RIGHT (RTL zone)
+    # 2. Candidate Header beside photo on the RIGHT (RTL zone, first page only)
     top_left_limit = photo_x + photo_w + 35
     top_available_w = right_x - top_left_limit
     cur_y = photo_y + 10
@@ -1259,21 +1464,26 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
     cur_y += 30
 
     # 3. Main Body Sections start STRICTLY BELOW the photo
-    if profile_img_bytes:
+    if has_profile_photo:
         cur_y = max(cur_y + 15, photo_bottom + 30)
     else:
         cur_y += 25
 
-    full_w = right_x - (content_left + 15)
+    def _start_new_page():
+        """Finish the current page and open a fresh letterhead page below its header."""
+        nonlocal page_img, draw, cur_y
+        pages.append(page_img)
+        page_img = bg_template.copy()
+        draw = ImageDraw.Draw(page_img)
+        cur_y = continuation_top
 
-    line_height_body = 26
-    line_height_header = 36
-
-    for sec_title, items in doc_sections:
-        if cur_y + line_height_header > content_bottom:
-            break
-
-        # Draw Section Header (NO MISSING GLYPH EMOJI BOXES!)
+    def _draw_section_header(sec_title):
+        nonlocal cur_y
+        # Never strand a header at the very bottom with no body line under it:
+        # move header + at least one line to the next page (unless we're at a
+        # fresh page top, where drawing anyway avoids an infinite loop).
+        if cur_y > continuation_top and cur_y + line_height_header + line_height_body > content_bottom:
+            _start_new_page()
         prep_hdr = prepare_arabic_text(sec_title)
         bbox = draw.textbbox((0, 0), prep_hdr, font=header_font)
         hw = bbox[2] - bbox[0]
@@ -1281,18 +1491,14 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
         draw.line([(content_left + 15, cur_y + 26), (right_x, cur_y + 26)], fill=(195, 215, 235), width=2)
         cur_y += line_height_header
 
-        # Draw items
-        for it in items:
-            s_item = _clean_render_text(it).strip()
-            if not s_item:
-                continue
+    for sec_title, wrapped_items in wrapped_sections:
+        _draw_section_header(sec_title)
 
-            # Format bullet points
-            bullet_s = '• ' + s_item if not s_item.startswith(('•', '-', '*', '–', '—')) else s_item
-            wrapped = wrap_arabic_text(bullet_s, body_font, full_w, draw)
+        # Draw items, flowing onto new letterhead pages when a page fills up
+        for wrapped in wrapped_items:
             for wline in wrapped:
-                if cur_y + line_height_body > content_bottom:
-                    break
+                if cur_y > continuation_top and cur_y + line_height_body > content_bottom:
+                    _start_new_page()
                 prep_line = prepare_arabic_text(wline)
                 bbox = draw.textbbox((0, 0), prep_line, font=body_font)
                 lw = bbox[2] - bbox[0]
@@ -1301,17 +1507,26 @@ def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_p
             cur_y += 3
         cur_y += 8
 
-    # Output as PNG bytes
-    img_out = io.BytesIO()
-    bg_img.save(img_out, format="PNG")
-    merged_img_bytes = img_out.getvalue()
+    pages.append(page_img)
 
-    # Output as PDF bytes
-    pdf_out = io.BytesIO()
-    bg_img.convert("RGB").save(pdf_out, format="PDF")
-    merged_pdf_bytes = pdf_out.getvalue()
+    png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(pages)
+    return png_list, pdf_bytes
 
-    return merged_img_bytes, merged_pdf_bytes
+
+def _render_text_on_background(text_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img_bytes=None, left_cm=1.0, right_cm=1.0):
+    """
+    Render formatted Arabic text lines on background with candidate photo on the LEFT.
+    Ensures clear font sizes, no overlapping with photo, and strict margin containment.
+
+    All pages are rendered (see _render_text_on_background_pages).
+    Returns: merged image bytes (PNG of the FIRST page, for compatibility),
+             merged PDF bytes (PDF containing ALL pages)
+    """
+    png_list, pdf_bytes = _render_text_on_background_pages(
+        text_lines, bg_bytes, bg_ext, header_px, footer_px,
+        profile_img_bytes=profile_img_bytes, left_cm=left_cm, right_cm=right_cm,
+    )
+    return (png_list[0] if png_list else b""), pdf_bytes
 
 
 def _render_merge_section(is_ar: bool):
@@ -1336,8 +1551,15 @@ def _render_merge_section(is_ar: bool):
             cv_scale = st.session_state.get("cv_bg_cv_scale", 1.0)
             cv_align = st.session_state.get("cv_bg_cv_align", "center")
 
-            # Determine CV source bytes and type
-            if "cv_cleaned_image_bytes" in st.session_state:
+            # Determine CV source bytes and type.
+            # A multi-page cleaned PDF takes precedence so ALL pages are merged
+            # (the cleaned-image bytes only ever hold the first page).
+            _cleaned_pdf_bytes = st.session_state.get("cv_cleaned_pdf_bytes")
+            _cleaned_pdf_pages = _pdf_page_count(_cleaned_pdf_bytes) if (_cleaned_pdf_bytes and FITZ_AVAILABLE) else 0
+            if _cleaned_pdf_pages > 1:
+                cv_bytes = _cleaned_pdf_bytes
+                cv_is_pdf = True
+            elif "cv_cleaned_image_bytes" in st.session_state:
                 cv_bytes = st.session_state.cv_cleaned_image_bytes
                 cv_is_pdf = False
             elif "cv_cleaned_pdf_bytes" in st.session_state:
@@ -1348,13 +1570,15 @@ def _render_merge_section(is_ar: bool):
                 return
 
             with st.spinner("⏳ " + ("جارٍ الدمج..." if is_ar else "Merging...")):
-                merged_img_bytes, merged_pdf_bytes = merge_cv_on_background(
+                # Merge EVERY CV page onto the letterhead (one output page per CV page)
+                merged_page_pngs, merged_pdf_bytes = _merge_cv_on_background_pages(
                     cv_bytes, bg_bytes, bg_ext, header_px, footer_px, cv_is_pdf=cv_is_pdf,
                     left_cm=left_cm, right_cm=right_cm,
                     cv_scale=cv_scale, cv_align=cv_align
                 )
-                st.session_state.cv_merged_img_bytes = merged_img_bytes
+                st.session_state.cv_merged_img_bytes = merged_page_pngs[0] if merged_page_pngs else b""
                 st.session_state.cv_merged_pdf_bytes = merged_pdf_bytes
+                st.session_state.cv_merged_page_images = merged_page_pngs
 
             st.success("✅ " + ("تم الدمج بنجاح!" if is_ar else "Merged successfully!"))
             try:
@@ -1374,11 +1598,16 @@ def _render_merge_section(is_ar: bool):
 
     # Only show download buttons if merged result exists
     if "cv_merged_img_bytes" in st.session_state:
-        st.image(
-            st.session_state.cv_merged_img_bytes,
-            caption="🖼️ " + ("السيرة الذاتية على الخلفية المؤسسية" if is_ar else "CV on Company Letterhead"),
-            use_container_width=True
-        )
+        _merged_pages = st.session_state.get("cv_merged_page_images") or [st.session_state.cv_merged_img_bytes]
+        if len(_merged_pages) > 1:
+            st.caption("📄 " + (f"عدد الصفحات المدموجة: {len(_merged_pages)} — ملف PDF يحتوي على جميع الصفحات" if is_ar else f"Merged pages: {len(_merged_pages)} — the PDF contains all pages"))
+        for _mp_idx, _mp_png in enumerate(_merged_pages):
+            _mp_caption = ("🖼️ " + (f"السيرة على الخلفية — صفحة {_mp_idx + 1} من {len(_merged_pages)}" if is_ar else f"CV on Letterhead — Page {_mp_idx + 1} of {len(_merged_pages)}")) if len(_merged_pages) > 1 else ("🖼️ " + ("السيرة الذاتية على الخلفية المؤسسية" if is_ar else "CV on Company Letterhead"))
+            st.image(
+                _mp_png,
+                caption=_mp_caption,
+                use_container_width=True
+            )
         dl1, dl2 = st.columns(2)
         base_name = os.path.splitext(st.session_state.get("cv_file_name", "cv"))[0]
         with dl1:
@@ -1475,12 +1704,14 @@ def _render_merge_section(is_ar: bool):
                 profile_img = _extract_profile_image(cv_bytes, is_pdf=cv_is_pdf)
 
                 # 4. Render onto letterhead background (photo on LEFT, formatted Arabic on RIGHT)
-                merged_img_bytes, merged_pdf_bytes = _render_text_on_background(
+                #    Paginated: text from ALL CV pages flows over as many letterhead pages as needed.
+                extracted_page_pngs, merged_pdf_bytes = _render_text_on_background_pages(
                     cleaned_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img,
                     left_cm=left_cm, right_cm=right_cm
                 )
-                st.session_state.cv_extracted_img_bytes = merged_img_bytes
+                st.session_state.cv_extracted_img_bytes = extracted_page_pngs[0] if extracted_page_pngs else b""
                 st.session_state.cv_extracted_pdf_bytes = merged_pdf_bytes
+                st.session_state.cv_extracted_page_images = extracted_page_pngs
 
                 if total_phones > 0 or total_emails > 0:
                     stats = []
@@ -1508,11 +1739,16 @@ def _render_merge_section(is_ar: bool):
 
     # Only show download buttons if extracted result exists
     if "cv_extracted_img_bytes" in st.session_state:
-        st.image(
-            st.session_state.cv_extracted_img_bytes,
-            caption="📝 " + ("النص المستخرج على الخلفية" if is_ar else "Extracted Text on Background"),
-            use_container_width=True
-        )
+        _extracted_pages = st.session_state.get("cv_extracted_page_images") or [st.session_state.cv_extracted_img_bytes]
+        if len(_extracted_pages) > 1:
+            st.caption("📄 " + (f"عدد صفحات النص المستخرج: {len(_extracted_pages)} — ملف PDF يحتوي على جميع الصفحات" if is_ar else f"Extracted text pages: {len(_extracted_pages)} — the PDF contains all pages"))
+        for _ep_idx, _ep_png in enumerate(_extracted_pages):
+            _ep_caption = ("📝 " + (f"النص المستخرج على الخلفية — صفحة {_ep_idx + 1} من {len(_extracted_pages)}" if is_ar else f"Extracted Text on Background — Page {_ep_idx + 1} of {len(_extracted_pages)}")) if len(_extracted_pages) > 1 else ("📝 " + ("النص المستخرج على الخلفية" if is_ar else "Extracted Text on Background"))
+            st.image(
+                _ep_png,
+                caption=_ep_caption,
+                use_container_width=True
+            )
         dl1, dl2 = st.columns(2)
         base_name = os.path.splitext(st.session_state.get("cv_file_name", "cv"))[0]
         with dl1:
@@ -1800,8 +2036,47 @@ def clean_pdf_preserve_format(pdf_bytes):
             page = doc[page_num]
             page.apply_redactions()
 
+    # ── Pass 1b: Scanned pages inside a mixed PDF ────────────────────────────
+    # Pages without a text layer (e.g. a scanned page 2 while page 1 is native
+    # text) found nothing above. OCR + redact each such page and replace it
+    # in-place with its cleaned image, leaving the text pages untouched.
+    textless_handled = False
+    try:
+        textless_pages = [pn for pn in range(len(doc)) if not doc[pn].get_text().strip()]
+    except Exception:
+        textless_pages = []
+    if textless_pages:
+        textless_handled = True
+        # Descending order so delete/insert at an index never shifts pending pages.
+        for page_num in sorted(textless_pages, reverse=True):
+            try:
+                page = doc[page_num]
+                page_rect = fitz_module.Rect(page.rect)
+                mat = fitz_module.Matrix(150 / 72, 150 / 72)
+                pix = page.get_pixmap(matrix=mat, alpha=False)
+                img_bytes = pix.tobytes("png")
+
+                ocr_res = extract_text_and_boxes_from_image(img_bytes, f"page_{page_num + 1}.png")
+                boxes = ocr_res.get('words', [])
+                sensitive_boxes, phones_found, emails_found = _detect_sensitive_boxes_from_ocr_words(boxes)
+
+                if not sensitive_boxes and not phones_found and not emails_found:
+                    continue
+
+                cleaned_img_bytes, _cleaned_pdf = redact_image_sensitive_data(
+                    img_bytes, sensitive_boxes, file_ext="png"
+                )
+                doc.delete_page(page_num)
+                new_page = doc.new_page(pno=page_num, width=page_rect.width, height=page_rect.height)
+                new_page.insert_image(new_page.rect, stream=cleaned_img_bytes)
+                total_phones += len(set(phones_found))
+                total_emails += len(set(emails_found))
+            except Exception as e:
+                print(f"OCR cleaning of scanned PDF page {page_num + 1} failed: {e}")
+
     # ── Pass 2: Image-based PDF fallback (scanned PDF with no text layer) ──
-    if total_emails == 0 and total_phones == 0:
+    # Skipped when Pass 1b already handled the textless pages above.
+    if total_emails == 0 and total_phones == 0 and not textless_handled:
         # Check whether any page has extractable text
         has_any_text = False
         for page_num in range(len(doc)):
@@ -2171,6 +2446,56 @@ def redact_image_sensitive_data(img_bytes, sensitive_boxes, file_ext="jpg"):
 
     return cleaned_img_bytes, cleaned_pdf_bytes
 
+
+def _clean_image_frames_all(img_bytes, boxes_per_frame, manual_kw=""):
+    """
+    Clean EVERY frame/page of a multi-page image (e.g. multi-page TIFF):
+    redact sensitive boxes on each frame with that frame's own OCR boxes.
+
+    Returns: (first_page_png_bytes, pdf_bytes_with_all_pages,
+              phones_found_set, emails_found_set, labels_found_set)
+    """
+    frames = _image_all_frames(img_bytes)
+    cleaned_frames = []
+    phones_found = set()
+    emails_found = set()
+    labels_found = set()
+
+    manual_keywords = [k.strip() for k in re.split(r'[,\s]+', (manual_kw or "").strip()) if k.strip()]
+
+    for frame_idx, frame in enumerate(frames):
+        boxes = boxes_per_frame[frame_idx] if frame_idx < len(boxes_per_frame) else []
+
+        frame_buf = io.BytesIO()
+        frame.convert("RGB").save(frame_buf, format="PNG")
+        frame_png = frame_buf.getvalue()
+
+        sensitive_boxes, phones_found_p, emails_found_p = _detect_sensitive_boxes_from_ocr_words(boxes)
+        phones_found.update(phones_found_p)
+        emails_found.update(emails_found_p)
+        for w in boxes:
+            txt = w.get('text', '')
+            if any(re.search(lab, txt, re.IGNORECASE) for lab in LABEL_PATTERNS):
+                labels_found.add(txt.strip())
+
+        # Manual keywords (same behaviour as the single-image cleaning path)
+        for kw in manual_keywords:
+            for w in boxes:
+                if kw.lower() in w.get('text', '').lower() or kw.lower() in w.get('line', '').lower():
+                    if w not in sensitive_boxes:
+                        sensitive_boxes.append(w)
+                    if any(ch.isdigit() for ch in kw):
+                        phones_found.add(kw)
+                    elif '@' in kw:
+                        emails_found.add(kw)
+
+        cleaned_png_bytes, _cleaned_pdf = redact_image_sensitive_data(frame_png, sensitive_boxes, file_ext="png")
+        cleaned_frames.append(Image.open(io.BytesIO(cleaned_png_bytes)).convert("RGB"))
+
+    png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(cleaned_frames)
+    return (png_list[0] if png_list else b""), pdf_bytes, phones_found, emails_found, labels_found
+
+
 # --- Main UI Function ---
 
 def render_cv_privacy_cleaner_content():
@@ -2212,10 +2537,10 @@ def render_cv_privacy_cleaner_content():
                 'cv_original_text', 'cv_cleaned_text', 'cv_phones_count', 'cv_emails_count',
                 'cv_labels_count', 'cv_file_ext', 'cv_file_name', 'cv_last_file_name',
                 'cv_pdf_bytes', 'cv_cleaned_pdf_bytes', 'cv_image_bytes',
-                'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_detected_phones',
+                'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_image_boxes_per_frame', 'cv_detected_phones',
                 'cv_detected_emails', 'cv_ocr_done',
-                'cv_merged_img_bytes', 'cv_merged_pdf_bytes',
-                'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes',
+                'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
+                'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
             ]:
                 st.session_state.pop(k, None)
 
@@ -2272,30 +2597,67 @@ def render_cv_privacy_cleaner_content():
                     pdf_source = st.session_state.get('cv_pdf_bytes', raw_bytes)
                     if 'cv_original_text' not in st.session_state:
                         pdf_text = extract_text_from_pdf(io.BytesIO(pdf_source))
+                        if not (pdf_text or "").strip():
+                            # Scanned/image PDF with no text layer: OCR ALL pages.
+                            with st.spinner("جارٍ استخراج النص من جميع صفحات السيرة (OCR)..." if is_ar else "Extracting text from all CV pages (OCR)..."):
+                                ocr_lines = extract_cv_text_lines(pdf_source, is_pdf=True)
+                            pdf_text = "\n".join(ocr_lines)
                         st.session_state.cv_original_text = pdf_text
                     st.text_area("PDF Content", st.session_state.get('cv_original_text', ''), height=400, key="cv_original_pdf")
 
-                    # Visual preview of first page (works for PDF uploads and docx→PDF conversions)
+                    # Visual preview of ALL pages (works for PDF uploads and docx→PDF conversions)
                     if FITZ_AVAILABLE and 'cv_pdf_bytes' in st.session_state:
-                        preview_img = _pdf_page_to_image(st.session_state.cv_pdf_bytes, dpi=100)
-                        preview_buf = io.BytesIO()
-                        preview_img.save(preview_buf, format="PNG")
-                        st.image(
-                            preview_buf.getvalue(),
-                            caption=("معاينة الصفحة الأولى من السيرة الذاتية" if is_ar else "First page preview of the CV"),
-                            use_container_width=True,
-                        )
+                        preview_pngs = _pdf_all_pages_to_png_bytes(st.session_state.cv_pdf_bytes, dpi=100)
+                        total_pages = len(preview_pngs)
+                        if total_pages > 1:
+                            st.caption("📄 " + (f"عدد صفحات السيرة: {total_pages} — يتم عرض جميع الصفحات" if is_ar else f"CV pages: {total_pages} — showing all pages"))
+                        for _page_idx, _page_png in enumerate(preview_pngs):
+                            if total_pages > 1:
+                                _caption = (f"صفحة {_page_idx + 1} من {total_pages}" if is_ar else f"Page {_page_idx + 1} of {total_pages}")
+                            else:
+                                _caption = ("معاينة السيرة الذاتية" if is_ar else "CV preview")
+                            st.image(
+                                _page_png,
+                                caption=_caption,
+                                use_container_width=True,
+                            )
                 except Exception as e:
                     st.error(t("cv_error", lang) + ": " + str(e))
             elif is_image:
-                st.image(raw_bytes, caption=uploaded_file.name, use_container_width=True)
+                # Show every frame/page (multi-page TIFF → all pages, not just the first)
+                _img_frame_count = _image_frame_count(raw_bytes)
+                if _img_frame_count > 1:
+                    st.caption("📄 " + (f"عدد صفحات الصورة: {_img_frame_count} — يتم عرض جميع الصفحات" if is_ar else f"Image pages: {_img_frame_count} — showing all pages"))
+                    for _frame_idx, _frame_img in enumerate(_image_all_frames(raw_bytes)):
+                        _frame_buf = io.BytesIO()
+                        _frame_img.convert("RGB").save(_frame_buf, format="PNG")
+                        st.image(
+                            _frame_buf.getvalue(),
+                            caption=(f"صفحة {_frame_idx + 1} من {_img_frame_count}" if is_ar else f"Page {_frame_idx + 1} of {_img_frame_count}"),
+                            use_container_width=True,
+                        )
+                else:
+                    st.image(raw_bytes, caption=uploaded_file.name, use_container_width=True)
 
-                # Run OCR extraction once per image
+                # Run OCR extraction once per image (every frame/page for multi-page images)
                 if 'cv_ocr_done' not in st.session_state:
                     with st.spinner("جارٍ تحليل الصورة واستخراج النص... " if is_ar else "Analyzing image and extracting text..."):
-                        ocr_data = extract_text_and_boxes_from_image(raw_bytes, uploaded_file.name)
-                        st.session_state.cv_original_text = ocr_data.get('text', '')
-                        st.session_state.cv_image_boxes = ocr_data.get('words', [])
+                        if _img_frame_count > 1:
+                            _all_frame_texts = []
+                            _boxes_per_frame = []
+                            for _fi, _fimg in enumerate(_image_all_frames(raw_bytes)):
+                                _fbuf = io.BytesIO()
+                                _fimg.convert("RGB").save(_fbuf, format="PNG")
+                                _odata = extract_text_and_boxes_from_image(_fbuf.getvalue(), f"{uploaded_file.name}__page{_fi + 1}.png")
+                                _all_frame_texts.append(_odata.get('text', ''))
+                                _boxes_per_frame.append(_odata.get('words', []))
+                            st.session_state.cv_original_text = "\n".join(_all_frame_texts)
+                            st.session_state.cv_image_boxes = _boxes_per_frame[0] if _boxes_per_frame else []
+                            st.session_state.cv_image_boxes_per_frame = _boxes_per_frame
+                        else:
+                            ocr_data = extract_text_and_boxes_from_image(raw_bytes, uploaded_file.name)
+                            st.session_state.cv_original_text = ocr_data.get('text', '')
+                            st.session_state.cv_image_boxes = ocr_data.get('words', [])
                         st.session_state.cv_ocr_done = True
 
                     # Show warning if Arabic OCR failed across all tiers
@@ -2358,10 +2720,10 @@ def render_cv_privacy_cleaner_content():
                     'cv_original_text', 'cv_cleaned_text', 'cv_phones_count', 'cv_emails_count',
                     'cv_labels_count', 'cv_file_ext', 'cv_file_name', 'cv_last_file_name',
                     'cv_pdf_bytes', 'cv_cleaned_pdf_bytes', 'cv_image_bytes',
-                    'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_detected_phones',
+                    'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_image_boxes_per_frame', 'cv_detected_phones',
                     'cv_detected_emails', 'cv_ocr_done',
-                    'cv_merged_img_bytes', 'cv_merged_pdf_bytes',
-                    'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes',
+                    'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
+                    'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
                     'cv_bg_header_px', 'cv_bg_footer_px', 'cv_bg_left_cm', 'cv_bg_right_cm',
                 ] + BG_KEYS:
                     st.session_state.pop(k, None)
@@ -2391,134 +2753,153 @@ def render_cv_privacy_cleaner_content():
 
                 elif is_image and 'cv_image_bytes' in st.session_state:
                     try:
-                        img_bytes = st.session_state.cv_image_bytes
-                        boxes = st.session_state.get('cv_image_boxes', [])
-                        orig_text = st.session_state.get('cv_original_text', '')
-                        known_phones = st.session_state.get('cv_detected_phones', [])
-                        known_emails = st.session_state.get('cv_detected_emails', [])
+                        _boxes_per_frame = st.session_state.get('cv_image_boxes_per_frame') or []
+                        if len(_boxes_per_frame) > 1:
+                            # Multi-page image (e.g. TIFF): clean EVERY frame/page with its own OCR boxes.
+                            _m_first_png, _m_pdf, _m_phones, _m_emails, _m_labels = _clean_image_frames_all(
+                                st.session_state.cv_image_bytes, _boxes_per_frame,
+                                manual_kw=st.session_state.get('cv_manual_custom_input', ''),
+                            )
+                            st.session_state.cv_cleaned_image_bytes = _m_first_png
+                            st.session_state.cv_cleaned_pdf_bytes = _m_pdf
+                            _c_txt, _p_l, _e_l, _l_l = remove_emails_and_phones_from_text(st.session_state.get('cv_original_text', ''))
+                            st.session_state.cv_cleaned_text = _c_txt
+                            st.session_state.cv_phones_count = len(set(_m_phones) | set(_p_l))
+                            st.session_state.cv_emails_count = len(set(_m_emails) | set(_e_l))
+                            st.session_state.cv_labels_count = len(set(_m_labels) | set(_l_l))
+                            if st.session_state.cv_phones_count > 0 or st.session_state.cv_emails_count > 0:
+                                st.success(t("cv_cleaned_success", lang))
+                            else:
+                                st.info("ℹ️ " + ("لم يتم العثور على أرقام هواتف أو إيميلات في الملف" if is_ar else "No phone numbers or emails found in the file"))
+                        else:
+                            img_bytes = st.session_state.cv_image_bytes
+                            boxes = st.session_state.get('cv_image_boxes', [])
+                            orig_text = st.session_state.get('cv_original_text', '')
+                            known_phones = st.session_state.get('cv_detected_phones', [])
+                            known_emails = st.session_state.get('cv_detected_emails', [])
 
-                        sensitive_boxes = []
-                        phones_found = list(known_phones)
-                        emails_found = list(known_emails)
-                        labels_found = []
+                            sensitive_boxes = []
+                            phones_found = list(known_phones)
+                            emails_found = list(known_emails)
+                            labels_found = []
 
-                        # ── Pass 1: Line-level detection ──
-                        # Phone numbers and emails are often split across multiple OCR words
-                        # (e.g. "+966 554 978 543" → separate words). Group by line and redact
-                        # ALL words on any line that contains a phone/email pattern.
-                        line_to_words = {}
-                        for w in boxes:
-                            line_key = w.get('line', '').strip()
-                            if line_key:
-                                line_to_words.setdefault(line_key, []).append(w)
-
-                        line_has_sensitive = set()
-                        for line_text, line_words in line_to_words.items():
-                            # Email on line
-                            if re.findall(EMAIL_PATTERN, line_text):
-                                line_has_sensitive.add(line_text)
-                                for em in re.findall(EMAIL_PATTERN, line_text):
-                                    if em not in emails_found:
-                                        emails_found.append(em)
-                                continue
-                            # Phone on line
-                            for pat in PHONE_PATTERNS:
-                                if re.findall(pat, line_text):
-                                    line_has_sensitive.add(line_text)
-                                    for ph in re.findall(pat, line_text):
-                                        if ph not in phones_found:
-                                            phones_found.append(ph)
-                                    break
-
-                        # Mark ALL words on sensitive lines for redaction
-                        for w in boxes:
-                            if w.get('line', '').strip() in line_has_sensitive:
-                                if w not in sensitive_boxes:
-                                    sensitive_boxes.append(w)
-
-                        # ── Pass 2: Per-word checks (labels, digit fallback, remaining) ──
-                        for w in boxes:
-                            if w in sensitive_boxes:
-                                continue
-                            txt = w.get('text', '').strip()
-
-                            # Check phone by digit sequence (fallback for fragmented OCR)
-                            txt_digits = re.sub(r'\D', '', txt)
-                            if len(txt_digits) >= 6:
-                                for kp in known_phones:
-                                    kp_digits = re.sub(r'\D', '', kp)
-                                    if kp_digits and (kp_digits in txt_digits or txt_digits in kp_digits):
-                                        sensitive_boxes.append(w)
-                                        break
-                            if w in sensitive_boxes:
-                                continue
-
-                            # Check labels
-                            for lab_pat in LABEL_PATTERNS:
-                                if re.search(lab_pat, txt, re.IGNORECASE):
-                                    sensitive_boxes.append(w)
-                                    labels_found.append(txt)
-                                    break
-
-                        # Check manual user input
-                        manual_kw = st.session_state.get('cv_manual_custom_input', '').strip()
-                        if manual_kw:
-                            for kw in [k.strip() for k in re.split(r'[,\s]+', manual_kw) if k.strip()]:
-                                for w in boxes:
-                                    if kw.lower() in w.get('text', '').lower() or kw.lower() in w.get('line', '').lower():
-                                        if w not in sensitive_boxes:
-                                            sensitive_boxes.append(w)
-                                        if any(ch.isdigit() for ch in kw) and kw not in phones_found:
-                                            phones_found.append(kw)
-                                        elif '@' in kw and kw not in emails_found:
-                                            emails_found.append(kw)
-
-                        # ── Pass 3: Fallback — if no boxes matched but we detected phones/emails from text,
-                        # scan all OCR boxes for any containing '@' or phone-like patterns ──
-                        if not sensitive_boxes and (phones_found or emails_found):
+                            # ── Pass 1: Line-level detection ──
+                            # Phone numbers and emails are often split across multiple OCR words
+                            # (e.g. "+966 554 978 543" → separate words). Group by line and redact
+                            # ALL words on any line that contains a phone/email pattern.
+                            line_to_words = {}
                             for w in boxes:
-                                txt = w.get('text', '').strip()
-                                line = w.get('line', '').strip()
-                                combined = (txt + ' ' + line).strip()
+                                line_key = w.get('line', '').strip()
+                                if line_key:
+                                    line_to_words.setdefault(line_key, []).append(w)
 
-                                # Any box containing '@' → likely part of an email
-                                if '@' in combined:
+                            line_has_sensitive = set()
+                            for line_text, line_words in line_to_words.items():
+                                # Email on line
+                                if re.findall(EMAIL_PATTERN, line_text):
+                                    line_has_sensitive.add(line_text)
+                                    for em in re.findall(EMAIL_PATTERN, line_text):
+                                        if em not in emails_found:
+                                            emails_found.append(em)
+                                    continue
+                                # Phone on line
+                                for pat in PHONE_PATTERNS:
+                                    if re.findall(pat, line_text):
+                                        line_has_sensitive.add(line_text)
+                                        for ph in re.findall(pat, line_text):
+                                            if ph not in phones_found:
+                                                phones_found.append(ph)
+                                        break
+
+                            # Mark ALL words on sensitive lines for redaction
+                            for w in boxes:
+                                if w.get('line', '').strip() in line_has_sensitive:
                                     if w not in sensitive_boxes:
                                         sensitive_boxes.append(w)
-                                    continue
 
-                                # Any box with 7+ digits matching a known phone
-                                combined_digits = re.sub(r'\D', '', combined)
-                                if len(combined_digits) >= 7:
+                            # ── Pass 2: Per-word checks (labels, digit fallback, remaining) ──
+                            for w in boxes:
+                                if w in sensitive_boxes:
+                                    continue
+                                txt = w.get('text', '').strip()
+
+                                # Check phone by digit sequence (fallback for fragmented OCR)
+                                txt_digits = re.sub(r'\D', '', txt)
+                                if len(txt_digits) >= 6:
                                     for kp in known_phones:
                                         kp_digits = re.sub(r'\D', '', kp)
-                                        if kp_digits and kp_digits in combined_digits:
+                                        if kp_digits and (kp_digits in txt_digits or txt_digits in kp_digits):
+                                            sensitive_boxes.append(w)
+                                            break
+                                if w in sensitive_boxes:
+                                    continue
+
+                                # Check labels
+                                for lab_pat in LABEL_PATTERNS:
+                                    if re.search(lab_pat, txt, re.IGNORECASE):
+                                        sensitive_boxes.append(w)
+                                        labels_found.append(txt)
+                                        break
+
+                            # Check manual user input
+                            manual_kw = st.session_state.get('cv_manual_custom_input', '').strip()
+                            if manual_kw:
+                                for kw in [k.strip() for k in re.split(r'[,\s]+', manual_kw) if k.strip()]:
+                                    for w in boxes:
+                                        if kw.lower() in w.get('text', '').lower() or kw.lower() in w.get('line', '').lower():
                                             if w not in sensitive_boxes:
                                                 sensitive_boxes.append(w)
-                                            break
+                                            if any(ch.isdigit() for ch in kw) and kw not in phones_found:
+                                                phones_found.append(kw)
+                                            elif '@' in kw and kw not in emails_found:
+                                                emails_found.append(kw)
 
-                        # Clean image and generate both Image and PDF outputs
-                        cleaned_img, cleaned_pdf = redact_image_sensitive_data(
-                            img_bytes, sensitive_boxes, file_ext=file_ext
-                        )
+                            # ── Pass 3: Fallback — if no boxes matched but we detected phones/emails from text,
+                            # scan all OCR boxes for any containing '@' or phone-like patterns ──
+                            if not sensitive_boxes and (phones_found or emails_found):
+                                for w in boxes:
+                                    txt = w.get('text', '').strip()
+                                    line = w.get('line', '').strip()
+                                    combined = (txt + ' ' + line).strip()
 
-                        st.session_state.cv_cleaned_image_bytes = cleaned_img
-                        st.session_state.cv_cleaned_pdf_bytes = cleaned_pdf
+                                    # Any box containing '@' → likely part of an email
+                                    if '@' in combined:
+                                        if w not in sensitive_boxes:
+                                            sensitive_boxes.append(w)
+                                        continue
 
-                        c_txt, p_l, e_l, l_l = remove_emails_and_phones_from_text(orig_text)
-                        st.session_state.cv_cleaned_text = c_txt
-                        phones_found.extend(p_l)
-                        emails_found.extend(e_l)
-                        labels_found.extend(l_l)
+                                    # Any box with 7+ digits matching a known phone
+                                    combined_digits = re.sub(r'\D', '', combined)
+                                    if len(combined_digits) >= 7:
+                                        for kp in known_phones:
+                                            kp_digits = re.sub(r'\D', '', kp)
+                                            if kp_digits and kp_digits in combined_digits:
+                                                if w not in sensitive_boxes:
+                                                    sensitive_boxes.append(w)
+                                                break
 
-                        st.session_state.cv_phones_count = len(set(phones_found))
-                        st.session_state.cv_emails_count = len(set(emails_found))
-                        st.session_state.cv_labels_count = len(set(labels_found))
+                            # Clean image and generate both Image and PDF outputs
+                            cleaned_img, cleaned_pdf = redact_image_sensitive_data(
+                                img_bytes, sensitive_boxes, file_ext=file_ext
+                            )
 
-                        if st.session_state.cv_phones_count > 0 or st.session_state.cv_emails_count > 0:
-                            st.success(t("cv_cleaned_success", lang))
-                        else:
-                            st.info("ℹ️ " + ("لم يتم العثور على أرقام هواتف أو إيميلات في الملف" if is_ar else "No phone numbers or emails found in the file"))
+                            st.session_state.cv_cleaned_image_bytes = cleaned_img
+                            st.session_state.cv_cleaned_pdf_bytes = cleaned_pdf
+
+                            c_txt, p_l, e_l, l_l = remove_emails_and_phones_from_text(orig_text)
+                            st.session_state.cv_cleaned_text = c_txt
+                            phones_found.extend(p_l)
+                            emails_found.extend(e_l)
+                            labels_found.extend(l_l)
+
+                            st.session_state.cv_phones_count = len(set(phones_found))
+                            st.session_state.cv_emails_count = len(set(emails_found))
+                            st.session_state.cv_labels_count = len(set(labels_found))
+
+                            if st.session_state.cv_phones_count > 0 or st.session_state.cv_emails_count > 0:
+                                st.success(t("cv_cleaned_success", lang))
+                            else:
+                                st.info("ℹ️ " + ("لم يتم العثور على أرقام هواتف أو إيميلات في الملف" if is_ar else "No phone numbers or emails found in the file"))
                     except Exception as e:
                         st.error(f"خطأ أثناء تنظيف الصورة: {str(e)}" if is_ar else f"Error cleaning image: {str(e)}")
 
@@ -2557,7 +2938,15 @@ def render_cv_privacy_cleaner_content():
 
             # --- Display Results & Download Options ---
             if 'cv_cleaned_image_bytes' in st.session_state:
-                st.image(st.session_state.cv_cleaned_image_bytes, caption="معاينة الصورة بعد التنظيف" if is_ar else "Cleaned Image Preview", use_container_width=True)
+                # Multi-page image (e.g. TIFF): preview EVERY cleaned page
+                _cleaned_pdf_for_preview = st.session_state.get('cv_cleaned_pdf_bytes')
+                _cleaned_page_count = _pdf_page_count(_cleaned_pdf_for_preview) if (_cleaned_pdf_for_preview and FITZ_AVAILABLE) else 0
+                if _cleaned_page_count > 1:
+                    st.caption("📄 " + (f"عدد صفحات السيرة المنظفة: {_cleaned_page_count} — يتم عرض جميع الصفحات" if is_ar else f"Cleaned CV pages: {_cleaned_page_count} — showing all pages"))
+                    for _ci_idx, _ci_png in enumerate(_pdf_all_pages_to_png_bytes(_cleaned_pdf_for_preview, dpi=100)):
+                        st.image(_ci_png, caption=(f"صفحة {_ci_idx + 1} من {_cleaned_page_count} بعد التنظيف" if is_ar else f"Cleaned page {_ci_idx + 1} of {_cleaned_page_count}"), use_container_width=True)
+                else:
+                    st.image(st.session_state.cv_cleaned_image_bytes, caption="معاينة الصورة بعد التنظيف" if is_ar else "Cleaned Image Preview", use_container_width=True)
 
                 # Stats metrics
                 c_stats1, c_stats2, c_stats3 = st.columns(3)
@@ -2662,17 +3051,20 @@ def render_cv_privacy_cleaner_content():
                         pass
                 st.info("ℹ️ " + ("تم حفظ PDF مع الحفاظ على الصور والتنسيق الأصلي. الإيميلات وأرقام الهواتف محذوفة." if is_ar else "PDF saved preserving images and original format. Emails and phone numbers removed."))
 
-                # Visual preview of cleaned PDF first page
+                # Visual preview of ALL pages of the cleaned PDF
                 if FITZ_AVAILABLE:
                     try:
-                        clean_preview_img = _pdf_page_to_image(st.session_state.cv_cleaned_pdf_bytes, dpi=100)
-                        clean_preview_buf = io.BytesIO()
-                        clean_preview_img.save(clean_preview_buf, format="PNG")
-                        st.image(
-                            clean_preview_buf.getvalue(),
-                            caption=("معاينة الصفحة الأولى بعد التنظيف" if is_ar else "Cleaned first page preview"),
-                            use_container_width=True,
-                        )
+                        clean_preview_pngs = _pdf_all_pages_to_png_bytes(st.session_state.cv_cleaned_pdf_bytes, dpi=100)
+                        _clean_total = len(clean_preview_pngs)
+                        if _clean_total > 1:
+                            st.caption("📄 " + (f"عدد صفحات السيرة المنظفة: {_clean_total} — يتم عرض جميع الصفحات" if is_ar else f"Cleaned CV pages: {_clean_total} — showing all pages"))
+                        for _cp_idx, _cp_png in enumerate(clean_preview_pngs):
+                            _cp_caption = (f"صفحة {_cp_idx + 1} من {_clean_total} بعد التنظيف" if is_ar else f"Cleaned page {_cp_idx + 1} of {_clean_total}") if _clean_total > 1 else ("معاينة السيرة بعد التنظيف" if is_ar else "Cleaned CV preview")
+                            st.image(
+                                _cp_png,
+                                caption=_cp_caption,
+                                use_container_width=True,
+                            )
                     except Exception:
                         pass
 
