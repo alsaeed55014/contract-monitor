@@ -3525,11 +3525,18 @@ HR Manager"""
             st.session_state.wa_done = True
             st.warning("⚠️ " + ("لا توجد أرقام جاهزة للإرسال. ربما تم إرسالها جميعاً." if is_ar else "No numbers ready to send. They may have all been sent already."))
         elif st.session_state.get('wa_running', False) and final_targets:
-            total_targets = len(final_targets)
+            # 🐛 إصلاح انحراف المؤشر: final_targets قائمة "المعلّق فقط" وتتقلص مع كل نجاح،
+            # فاستخدام wa_idx المطلق عليها كان يتخطى رقماً بعد كل نجاح ثم يتجاوز طول القائمة
+            # فيتوقف فجأة عند منتصف القائمة نهائياً. الحل (كحلقة العملاء): المرور على القائمة
+            # الكاملة wa_review_targets بمؤشر مطلق مع تخطي ما أُرسل مسبقاً.
+            total_targets = len(st.session_state.wa_review_targets)
             curr_i = st.session_state.get('wa_idx', 0)
+            while curr_i < total_targets and st.session_state.wa_review_targets[curr_i].get('is_sent', False):
+                curr_i += 1
+            st.session_state.wa_idx = curr_i
 
             if curr_i < total_targets:
-                trg = final_targets[curr_i]
+                trg = st.session_state.wa_review_targets[curr_i]
                 p = trg.get('phone', '')
                 n = trg.get('name', 'Client')
                 v = trg.get('cv', '')
@@ -3675,18 +3682,20 @@ HR Manager"""
                 if ok:
                     st.session_state.wa_history.add(p)
                     save_wa_history(st.session_state.wa_history)
-                    for r_i, r_trg in enumerate(st.session_state.wa_review_targets):
-                        if r_trg.get('phone') == p:
-                            st.session_state.wa_review_targets[r_i]['is_sent'] = True
-                            break
+                    # تعليم بالفهرس المطلق الحالي مباشرة (لا بالبحث عن أول رقم مطابق)
+                    if 0 <= curr_i < len(st.session_state.wa_review_targets):
+                        st.session_state.wa_review_targets[curr_i]['is_sent'] = True
 
                 # ⏸️ أخطاء الأمان عولجت أعلاه كاستراحات مؤقتة مع استئناف تلقائي —
                 # هنا نتقدم للرقم التالي دائماً (التوقف النهائي الوحيد عند آخر رقم)
                 if True:
-                    # 5. Move to next index
-                    st.session_state.wa_idx += 1
+                    # 5. Move to next index — مطلق في القائمة الكاملة مع تخطي المُرسَل مسبقاً
+                    _next_i = curr_i + 1
+                    while _next_i < total_targets and st.session_state.wa_review_targets[_next_i].get('is_sent', False):
+                        _next_i += 1
+                    st.session_state.wa_idx = _next_i
 
-                    # 6. Check if completed
+                    # 6. Check if completed — فقط عند الوصول لآخر القائمة الكاملة
                     if st.session_state.wa_idx >= total_targets:
                         st.session_state.wa_running = False
                         st.session_state.wa_done = True
@@ -3713,7 +3722,7 @@ HR Manager"""
                             high_d = max(int(min_delay), int(max_delay))
                             wait_seconds = random.randint(low_d, high_d)
                         
-                        next_target = final_targets[st.session_state.wa_idx]
+                        next_target = st.session_state.wa_review_targets[st.session_state.wa_idx]
                         next_n = next_target.get('name', 'Client')
                         next_p = next_target.get('phone', '')
 
