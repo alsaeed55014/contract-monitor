@@ -8626,11 +8626,131 @@ def _report_session_seconds(row, now_ts=None):
     return max(0, int(round(end_f - start)))
 
 
+def _report_session_short(sid):
+    """Short session tag shown in report tables: '#' + first 8 chars of the id.
+
+    The hex fragment alone looks truncated/broken; the '#' prefix plus the
+    full id in the Sessions tab / Excel export make it self-explanatory.
+    """
+    sid = str(sid or "").strip()
+    return f"#{sid[:8]}" if sid else "—"
+
+
 def _report_compact_details(details, is_ar=True):
-    """Compact human-readable extra info for report rows (searches, phones, files...)."""
+    """Compact human-readable extra info for report rows (searches, phones, files...).
+
+    Never dumps raw JSON: session_id is omitted (it has its own column),
+    known keys get Arabic/English labels, and any leftover scalar keys are
+    rendered as "label: value" pairs. Events with nothing useful left
+    (e.g. plain page views) show "—".
+    """
     if not isinstance(details, dict) or not details:
-        return ""
+        return "—"
     parts = []
+    handled = set()
+    _labels = {
+        "role": ("الدور", "Role"), "duration_seconds": ("المدة", "Duration"),
+        "duration": ("المدة", "Duration"), "auto_closed": ("إغلاق تلقائي", "Auto-closed"),
+        "source": ("المصدر", "Source"), "source_file": ("الملف الأصلي", "Source file"),
+        "filename": ("الملف", "File"), "file_name": ("الملف", "File"),
+        "workers_count": ("عدد العمال", "Workers"), "workers": ("عمال البحث", "Search workers"),
+        "suppliers": ("الموردون", "Suppliers"), "employers": ("أصحاب العمل", "Employers"),
+        "total_workers": ("إجمالي العمال", "Total workers"), "total": ("الإجمالي", "Total"),
+        "total_pages": ("إجمالي الصفحات", "Total pages"), "section": ("القسم", "Section"),
+        "visible": ("ظاهر", "Visible"), "company": ("الشركة", "Company"),
+        "responsible": ("المسؤول", "Responsible"), "request_index": ("رقم الطلب", "Request #"),
+        "note": ("ملاحظة", "Note"), "notes": ("ملاحظات", "Notes"),
+        "message": ("رسالة", "Message"), "message_preview": ("معاينة الرسالة", "Message preview"),
+        "mode": ("الوضع", "Mode"), "connected": ("متصل", "Connected"),
+        "loaded": ("تم التحميل", "Loaded"), "numbers": ("الأرقام", "Numbers"),
+        "sample": ("عينة", "Sample"), "attachments": ("المرفقات", "Attachments"),
+        "index": ("الفهرس", "Index"), "kind": ("النوع", "Kind"),
+        "target_lang": ("اللغة المستهدفة", "Target language"),
+        "customer": ("العميل", "Customer"), "customer_phone": ("هاتف العميل", "Customer phone"),
+        "phones_removed": ("هواتف أزيلت", "Phones removed"), "emails_removed": ("بريد أزيل", "Emails removed"),
+        "returned": ("أعاد", "Returned"), "headcount": ("العدد المطلوب", "Headcount"),
+        "is_headcount": ("طلب جماعي", "Batch request"), "supplier": ("المورد", "Supplier"),
+        "supplier_id": ("المورد", "Supplier"), "employer": ("جهة العمل", "Employer"),
+        "employer_id": ("جهة العمل", "Employer"), "id": ("المعرّف", "ID"),
+        "worker_uuid": ("معرّف العامل", "Worker ID"), "client_key": ("مفتاح العميل", "Client key"),
+        "cafe": ("المقهى", "Café"), "city": ("المدينة", "City"),
+        "name": ("الاسم", "Name"), "phone": ("الهاتف", "Phone"),
+        "name_ar": ("الاسم بالعربية", "Arabic name"), "name_en": ("الاسم بالإنجليزية", "English name"),
+        "permissions": ("الصلاحيات", "Permissions"),
+        "password_changed": ("تم تغيير كلمة المرور", "Password changed"),
+        "events": ("الأحداث", "Events"), "users": ("المستخدمون", "Users"),
+        "entries": ("الإدخالات", "Entries"), "smart_mode": ("الوضع الذكي", "Smart mode"),
+        "query": ("نص البحث", "Query"), "result_count": ("عدد النتائج", "Results"),
+        "target_user": ("المستخدم المستهدف", "Target user"),
+        "nationality": ("الجنسية", "Nationality"), "country": ("الدولة", "Country"),
+        "gender": ("الجنس", "Gender"), "job": ("المهنة", "Job"), "age": ("العمر", "Age"),
+    }
+
+    def _label(key):
+        pair = _labels.get(str(key))
+        if pair:
+            return pair[0 if is_ar else 1]
+        return str(key).replace("_", " ")
+
+    _role_txt = (
+        {"viewer": "مشاهد (viewer)", "admin": "مدير (admin)"}
+        if is_ar else
+        {"viewer": "Viewer", "admin": "Admin"}
+    )
+    _value_labels = {
+        "city": ("المدن", "Cities"), "region": ("المناطق", "Regions"), "other": ("أخرى", "Other"),
+        "customers": ("العملاء", "Customers"), "marketing": ("التسويق", "Marketing"),
+        "excel": ("Excel", "Excel"), "manual": ("يدوي", "Manual"),
+        "translator": ("المترجم", "Translator"),
+        "customer_db_selected": ("قاعدة العملاء (محدد)", "Customer DB (selected)"),
+        "customer_db_all": ("قاعدة العملاء (الكل)", "Customer DB (all)"),
+        "worker_db_selected": ("قاعدة العمال (محدد)", "Worker DB (selected)"),
+        "worker_db_all": ("قاعدة العمال (الكل)", "Worker DB (all)"),
+        "whatsapp_worker_db": ("قاعدة عمال واتساب", "WhatsApp worker DB"),
+        "cleaned_image": ("صورة منظفة", "Cleaned image"), "cleaned_pdf": ("PDF منظف", "Cleaned PDF"),
+        "cleaned_txt": ("نص منظف", "Cleaned text"),
+    }
+
+    def _fmt_value(key, v):
+        try:
+            if v is None or v == "" or v == [] or v == {}:
+                return None
+            if key == "role":
+                rv = str(v).strip().lower()
+                return _role_txt.get(rv, str(v))
+            if key in ("duration_seconds", "duration") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                return activity_format_duration(v, is_ar)
+            if isinstance(v, bool):
+                return ("نعم" if v else "لا") if is_ar else ("Yes" if v else "No")
+            if isinstance(v, dict):
+                items = []
+                for _dk, _dv in v.items():
+                    if _dv is None or _dv is False or _dv == "" or _dv == [] or _dv == {}:
+                        continue
+                    items.append(f"{_label(str(_dk))}: {_fmt_value(str(_dk), _dv) or _dv}")
+                    if len(items) >= 4:
+                        break
+                return ", ".join(items) if items else None
+            if isinstance(v, (list, tuple, set)):
+                vals = list(v)
+                if not vals:
+                    return None
+                if all(isinstance(x, (str, int, float, bool)) for x in vals):
+                    txt = ", ".join(str(x)[:45] for x in vals[:4])
+                    if len(vals) > 4:
+                        txt += f" (+{len(vals) - 4} " + ("أخرى)" if is_ar else "more)")
+                    return txt
+                return f"{len(vals)} " + ("عنصر" if is_ar else "items")
+            if isinstance(v, float) and float(v).is_integer():
+                v = int(v)
+            if key in ("section", "mode", "source"):
+                mapped = _value_labels.get(str(v).strip().lower())
+                if mapped:
+                    return mapped[0 if is_ar else 1]
+            txt = str(v)
+            return txt[:90] + ("…" if len(txt) > 90 else "")
+        except Exception:
+            return None
     try:
         fname = details.get("filename") or details.get("file_name")
         if fname:
@@ -8658,6 +8778,7 @@ def _report_compact_details(details, is_ar=True):
                 w_txt += (" [القائمة مقتطعة]" if is_ar else " [list truncated]")
             if w_samples:
                 parts.append(w_txt)
+                handled.add("workers")
         elif isinstance(preview, list) and preview:
             samples = []
             for item in preview[:4]:
@@ -8672,13 +8793,15 @@ def _report_compact_details(details, is_ar=True):
                 parts.append(("أمثلة: " if is_ar else "Samples: ") + " | ".join(samples))
         flt = details.get("filters")
         if isinstance(flt, dict) and flt:
-            active = [f"{k}={v}" for k, v in flt.items() if v not in (None, False, "", [], {})]
+            active = [f"{_label(str(k))}={_fmt_value(str(k), v) or v}" for k, v in flt.items() if v not in (None, False, "", [], {})]
             if active:
                 parts.append(("الفلاتر: " if is_ar else "Filters: ") + ", ".join(active[:8]))
         if details.get("name") and not details.get("query") and not details.get("workers"):
             parts.append(("الاسم: " if is_ar else "Name: ") + str(details.get("name")))
+            handled.add("name")
         if details.get("phone") and not details.get("results_preview") and not details.get("workers"):
             parts.append(("الهاتف: " if is_ar else "Phone: ") + str(details.get("phone")))
+            handled.add("phone")
         if details.get("error"):
             parts.append(("الخطأ: " if is_ar else "Error: ") + str(details.get("error"))[:160])
         if details.get("ok") is not None:
@@ -8692,15 +8815,29 @@ def _report_compact_details(details, is_ar=True):
             parts.append(("المستخدم المستهدف: " if is_ar else "Target user: ") + str(details.get("target_user")))
     except Exception:
         pass
+    # Any remaining keys (login/logout duration & auto-close, page dwell,
+    # permissions, WhatsApp/CV counters, ...): human-readable "label: value".
+    # session_id is skipped (own column); page/filters/etc. already handled
+    # above or shown in their own columns. Never fall back to raw JSON.
+    _skip_keys = {
+        "session_id", "page", "filters", "results_preview", "filename", "file_name",
+        "query", "result_count", "error", "ok", "count", "target_user",
+    }
+    try:
+        for _k, _v in details.items():
+            if _k in handled or _k in _skip_keys:
+                continue
+            _txt = _fmt_value(str(_k), _v)
+            if _txt:
+                parts.append(f"{_label(str(_k))}: {_txt}")
+            if len(parts) >= 7:
+                break
+    except Exception:
+        pass
     if not parts:
-        try:
-            raw = json.dumps(details, ensure_ascii=False)
-            if len(raw) > 240:
-                raw = raw[:239] + "…"
-            parts.append(raw)
-        except Exception:
-            return ""
-    return " · ".join(parts)
+        return "—"
+    result = " · ".join(parts)
+    return result[:320] + "…" if len(result) > 320 else result
 
 
 def render_employee_reports_content():
@@ -9007,7 +9144,7 @@ def render_employee_reports_content():
             ("التفاصيل / ما قام به" if is_ar else "Details / What happened"): summary,
             ("الهدف / الرقم" if is_ar else "Target / Number"): e.get("target", ""),
             ("معلومات إضافية" if is_ar else "Extra info"): _report_compact_details(e.get("details"), is_ar),
-            ("الجلسة" if is_ar else "Session"): str(e.get("session_id") or "")[:8],
+            ("الجلسة" if is_ar else "Session"): _report_session_short(e.get("session_id")),
         })
     timeline_df = pd.DataFrame(timeline_records)
 
@@ -9090,7 +9227,7 @@ def render_employee_reports_content():
             ("وقت الخروج" if is_ar else "Logout Time"): s.get("logout_time") or ("لم يسجل خروج" if is_ar else "Not logged out"),
             ("الحالة" if is_ar else "Status"): status_txt,
             ("مدة الجلسة" if is_ar else "Session Duration"): activity_format_duration(s.get("duration", 0), is_ar),
-            ("معرف الجلسة" if is_ar else "Session ID"): str(s.get("session_id") or "")[:8],
+            ("معرف الجلسة" if is_ar else "Session ID"): str(s.get("session_id") or "") or "—",
         })
     sessions_df = pd.DataFrame(session_records)
 
@@ -9142,7 +9279,7 @@ def render_employee_reports_content():
             _w_col_wphone: "",
             _w_col_rcount: "",
             _w_col_ctx: "",
-            _w_col_sid: str(e.get("session_id") or "")[:8],
+            _w_col_sid: _report_session_short(e.get("session_id")),
         }
         try:
             f_ar_txt, f_en_txt = _describe_search_filters(det.get("filters"))
@@ -9217,8 +9354,18 @@ def render_employee_reports_content():
         try:
             out = io.BytesIO()
             empty_col = ("لا توجد بيانات" if is_ar else "No data")
+            # Timeline shows the short "#xxxxxxxx" session tag on screen;
+            # the export carries the full session id for auditing.
+            timeline_export = timeline_df
+            try:
+                _sess_col = "الجلسة" if is_ar else "Session"
+                if not timeline_df.empty and _sess_col in timeline_df.columns and len(filtered) == len(timeline_df):
+                    timeline_export = timeline_df.copy()
+                    timeline_export[_sess_col] = [str(e.get("session_id") or "—") for e in filtered]
+            except Exception:
+                timeline_export = timeline_df
             with pd.ExcelWriter(out, engine="openpyxl") as writer:
-                (timeline_df if not timeline_df.empty else pd.DataFrame({empty_col: []})).to_excel(
+                (timeline_export if not timeline_export.empty else pd.DataFrame({empty_col: []})).to_excel(
                     writer, index=False, sheet_name=("الخط_الزمني" if is_ar else "Timeline")
                 )
                 (worker_activity_df if not worker_activity_df.empty else pd.DataFrame({empty_col: []})).to_excel(
@@ -9289,6 +9436,67 @@ def render_employee_reports_content():
             "💡 Every page an employee opens, each search/filter with every resulting worker name and phone, every worker viewed/copied/summarized/translated/downloaded, and other actions are recorded automatically."
         )
 
+    def _report_display_cfg(df, wide_cols=(), session_col=None):
+        """Pinned-column config, plus: wider free-text columns + session tooltip.
+
+        __apply_pinned_columns clamps every column to 460px, which silently
+        clipped long details text (e.g. the tail of "تسجيل دخول: <username>").
+        Widen the few free-text columns to fit their longest cell (capped);
+        the table simply scrolls horizontally instead.
+        """
+        cfg = __apply_pinned_columns(df)
+
+        def _set_cfg(col, key, value):
+            if col not in cfg:
+                return
+            try:
+                cfg[col][key] = value
+            except Exception:
+                try:
+                    setattr(cfg[col], key, value)
+                except Exception:
+                    pass
+
+        def _est_px(text):
+            px = 0
+            for ch in str(text):
+                o = ord(ch)
+                if 0x1F300 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF or 0xFE00 <= o <= 0xFE0F:
+                    px += 14
+                elif '\u0600' <= ch <= '\u06FF':
+                    px += 8
+                elif ch.isupper():
+                    px += 8.5
+                elif ch.isdigit():
+                    px += 7.5
+                elif ch.islower():
+                    px += 6.5
+                else:
+                    px += 5
+            return px
+
+        for _col, _cap in wide_cols:
+            try:
+                if _col not in df.columns or df.empty:
+                    continue
+                _max_px = max((_est_px(v) for v in df[_col].astype(str)), default=0)
+                _target = int(min(_cap, _max_px + 28))
+                _cur = 0
+                try:
+                    _cur = int(cfg[_col].get("width") or 0)
+                except Exception:
+                    _cur = 0
+                if _target > _cur:
+                    _set_cfg(_col, "width", _target)
+            except Exception:
+                pass
+        if session_col:
+            _set_cfg(session_col, "help",
+                     "أول 8 خانات من معرّف الجلسة (يبدأ بـ #) لربط أحداث الجلسة الواحدة ببعضها. المعرّف الكامل يظهر في تبويب «سجل الجلسات» وفي ملف Excel المصدّر."
+                     if is_ar else
+                     "First 8 chars of the session ID (shown with a # prefix) to group one session's events. The full ID is in the Sessions tab and the exported Excel file.")
+        return cfg
+
     tab_timeline, tab_workers, tab_summary, tab_sessions = st.tabs([
         "🧭 الخط الزمني والنشاط" if is_ar else "🧭 Activity Timeline",
         "👷 عمال البحث الذكي" if is_ar else "👷 Search Workers",
@@ -9303,7 +9511,14 @@ def render_employee_reports_content():
         else:
             st.dataframe(
                 timeline_df, width="stretch", hide_index=True, height=560,
-                column_config=__apply_pinned_columns(timeline_df),
+                column_config=_report_display_cfg(
+                    timeline_df,
+                    wide_cols=[
+                        (("التفاصيل / ما قام به" if is_ar else "Details / What happened"), 640),
+                        (("معلومات إضافية" if is_ar else "Extra info"), 560),
+                    ],
+                    session_col=("الجلسة" if is_ar else "Session"),
+                ),
             )
 
     with tab_workers:
@@ -9327,7 +9542,11 @@ def render_employee_reports_content():
         else:
             st.dataframe(
                 worker_activity_df, width="stretch", hide_index=True, height=600,
-                column_config=__apply_pinned_columns(worker_activity_df),
+                column_config=_report_display_cfg(
+                    worker_activity_df,
+                    wide_cols=[(_w_col_ctx, 560), (_w_col_filters, 400)],
+                    session_col=_w_col_sid,
+                ),
             )
 
     with tab_summary:
