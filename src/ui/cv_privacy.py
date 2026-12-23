@@ -110,9 +110,11 @@ PHONE_PATTERNS = [
     # International with country code: +966547125873, +966 54 712 5873, +63 9...
     r'\+\d{1,4}[\s\-.\u200b]?\(?\d{1,4}\)?[\s\-.\u200b]?\d{2,4}[\s\-.\u200b]?\d{2,4}[\s\-.\u200b]?\d{2,4}',
     r'\+\d{7,15}',
-    # Saudi mobile: 056 036 2968 / 0560362968 / 056-036-2968 / 05...
+    # Saudi mobile: 056 036 2968 / 0560362968 / 056-036-2968 / 05... (also OCR/typo O5...)
     r'05\d{2}[\s\-.\u200b]?\d{3}[\s\-.\u200b]?\d{3}',
     r'05\d{8}',
+    r'\b[Oo]5\d{2}[\s\-.\u200b]?\d{3}[\s\-.\u200b]?\d{3}\b',
+    r'\b[Oo]5\d{8}\b',
     # General continuous 9 to 15 digit numbers (handles international without +)
     r'(?:\+|00)?\d{9,14}',
     # Parentheses format: (+966) 56 036 2968
@@ -126,10 +128,10 @@ PHONE_PATTERNS = [
 ]
 
 LABEL_PATTERNS = [
-    r'Email\s*:', r'Email', r'E-mail\s*:', r'E-mail',
-    r'Mobile No\s*\.\s*', r'Mobile No\s*', r'Mobile\s*:', r'Mobile',
-    r'Phone\s*:', r'Phone', r'Tel\s*:', r'Tel',
-    r'Contact\s*:', r'Contact No\s*:',
+    r'\bEmail\s*:', r'\bEmail\b', r'\bE-mail\s*:', r'\bE-mail\b',
+    r'\bMobile\s+No\s*\.\s*', r'\bMobile\s+No\b', r'\bMobile\s*:', r'\bMobile\b',
+    r'\bPhone\s*:', r'\bPhone\b', r'\bTel\s*:', r'\bTel\b',
+    r'\bContact\s*:', r'\bContact\s+No\s*:',
 ]
 
 
@@ -653,7 +655,8 @@ def _render_background_uploader(is_ar: bool):
     return "cv_bg_bytes" in st.session_state
 
 
-_PUA_BULLET_RX = re.compile(r'[\uf0b7\uf0a7\uf0d8\uf076\uf0fc\u25aa\u25ab\u25cf\u25cb\u25c6\u25c7\u27a2\u27a4\u2713\u2714]')
+_PUA_BULLET_RX = re.compile(r'[\uf0b7\uf0a7\uf0d8\uf076\uf0fc\u25aa\u25ab\u25cf\u25cb\u25c6\u25c7\u27a2\u27a4\u2713\u2714\u00b7]')
+_PUA_ICON_STRIP_RX = re.compile(r'[\ue000-\uf8ff\u25a0-\u25a3\ufffd]')
 _EMOJI_STRIP_RX = re.compile(r'[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0E\uFE0F]')
 _ZERO_WIDTH_RX = re.compile(r'[\u200b\u200c\u200d\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
 
@@ -664,6 +667,7 @@ def _clean_render_text(text: str) -> str:
         return ""
     s = str(text).replace('\xa0', ' ')
     s = _PUA_BULLET_RX.sub('•', s)
+    s = _PUA_ICON_STRIP_RX.sub('', s)
     s = _EMOJI_STRIP_RX.sub('', s)
     s = _ZERO_WIDTH_RX.sub('', s)
     return s
@@ -732,8 +736,8 @@ def _load_ttf_basic(path: str, size: int):
         return ImageFont.truetype(path, size)
 
 
-def _get_arabic_fonts():
-    """Load bilingual (Arabic + Latin/English) TrueType fonts across Windows and Linux."""
+def _resolve_arabic_font_paths():
+    """Locate regular and bold bilingual (Arabic + Latin) TrueType font files."""
     fonts_dir = os.path.join(BASE_DIR, "fonts")
     win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
     font_paths = [
@@ -775,7 +779,12 @@ def _get_arabic_fonts():
         reg_path = bold_path
     if not bold_path and reg_path:
         bold_path = reg_path
+    return reg_path, bold_path
 
+
+def _get_arabic_fonts():
+    """Load bilingual (Arabic + Latin/English) TrueType fonts across Windows and Linux."""
+    reg_path, bold_path = _resolve_arabic_font_paths()
     from PIL import ImageFont
     try:
         title_font = _load_ttf_basic(bold_path, 30) if bold_path else ImageFont.load_default()
@@ -789,6 +798,55 @@ def _get_arabic_fonts():
         small_font = ImageFont.load_default()
 
     return title_font, header_font, body_font, small_font
+
+
+def _get_cv_template_fonts(scale: float = 1.0):
+    """Load scaled regular/bold fonts for the RTL two-column Arabic CV template."""
+    reg_path, bold_path = _resolve_arabic_font_paths()
+    from PIL import ImageFont
+
+    def _mk(path, px, floor_px=10):
+        sz = max(floor_px, int(round(px * scale)))
+        if path:
+            try:
+                return _load_ttf_basic(path, sz)
+            except Exception:
+                pass
+        return ImageFont.load_default()
+
+    return {
+        'reg_path': reg_path,
+        'bold_path': bold_path,
+        'name': _mk(bold_path, 48, 22),
+        'bar': _mk(bold_path, 22, 13),
+        'bar_side': _mk(bold_path, 20, 12),
+        'subhead': _mk(bold_path, 18.5, 12),
+        'body': _mk(reg_path, 17.5, 11),
+        'small': _mk(reg_path, 15, 10),
+        'side_bold': _mk(bold_path, 16.5, 11),
+        'side_body': _mk(reg_path, 16, 10),
+    }
+
+
+def _fit_single_line_font(text: str, bold_path: str, max_width: int, draw: ImageDraw.ImageDraw,
+                          max_px: int = 46, min_px: int = 20):
+    """Return the largest bold font in [min_px, max_px] where *text* fits in *max_width*."""
+    from PIL import ImageFont
+    prep = prepare_arabic_text(text)
+    if not bold_path:
+        return ImageFont.load_default()
+    for sz in range(max(min_px, int(max_px)), max(12, int(min_px)) - 1, -2):
+        try:
+            f = _load_ttf_basic(bold_path, sz)
+            bbox = draw.textbbox((0, 0), prep, font=f)
+            if (bbox[2] - bbox[0]) <= max_width:
+                return f
+        except Exception:
+            continue
+    try:
+        return _load_ttf_basic(bold_path, max(12, int(min_px)))
+    except Exception:
+        return ImageFont.load_default()
 
 
 def _detect_face_skin_box(pil_img):
@@ -1460,6 +1518,25 @@ MANUAL_TRANSLATION_MAP = {
     '(regd. under trust act. 1977 ja': 'مسجل بموجب قانون الائتمان لعام 1977',
     '(regd. under trust act. 1977': 'مسجل بموجب قانون الائتمان لعام 1977',
     'regd. under trust act. 1977': 'مسجل بموجب قانون الائتمان لعام 1977',
+    # Common hospitality / sidebar / award terms (offline fallback)
+    'achievements & awards': 'الإنجازات والشهادات',
+    'achievements and awards': 'الإنجازات والشهادات',
+    'fast learner': 'سريع التعلم',
+    'communication': 'مهارات التواصل',
+    'hard working': 'الجد والاجتهاد في العمل',
+    'hardworking': 'الجد والاجتهاد في العمل',
+    'relationship development': 'بناء وتطوير العلاقات',
+    'award on': 'تاريخ المنح',
+    'issued on': 'تاريخ الإصدار',
+    'certificate number': 'رقم الشهادة',
+    'junior high school': 'المرحلة المتوسطة',
+    'senior high school': 'المرحلة الثانوية',
+    'housekeeping': 'التدبير الفندقي والنظافة',
+    'foodserver': 'مقدم طعام',
+    'junior barista': 'باريستا مبتدئ',
+    'juniorbarista': 'باريستا مبتدئ',
+    'food safety for catering': 'سلامة الغذاء للتموين والضيافة',
+    'principle of health and safety': 'مبادئ الصحة والسلامة',
 }
 
 
@@ -1536,6 +1613,9 @@ _ABBREV_TRANSLATION_FIXES = (
     (re.compile(r'\bGovt\b\.?', re.IGNORECASE), 'حكومة'),
     (re.compile(r'&\s*XAMINER\b', re.IGNORECASE), 'الممتحن'),
     (re.compile(r'\b(?:CONTROLLE|CONTROLLER)\b', re.IGNORECASE), 'المراقب'),
+    (re.compile(r'(?<=[-–—]\s)الحاضر\s*$'), 'حتى الآن'),
+    (re.compile(r'^الجائزة\s+في\s*:'), 'تاريخ المنح:'),
+    (re.compile(r'^صدر\s+بتاريخ\s*:'), 'تاريخ الإصدار:'),
 )
 
 
@@ -1717,14 +1797,16 @@ _CV_JUNK_PATTERNS = [
 ]
 _CV_SECTION_TITLES = {
     'general': 'معلومات عامة',
-    'summary': 'النبذة التعريفية والملخص المهني',
-    'experience': 'الخبرات المهنية وسجل العمل',
-    'skills': 'المهارات والقدرات الأساسية',
+    'objective': 'الهدف الوظيفي',
+    'summary': 'الملخص المهني',
+    'experience': 'الخبرات العملية',
+    'skills': 'المهارات',
     'strengths': 'نقاط القوة',
-    'education': 'المؤهلات العلمية والدراسية',
+    'achievements': 'الإنجازات والشهادات',
+    'certifications': 'الشهادات والدورات',
+    'education': 'التعليم والمؤهلات',
     'additional': 'مؤهلات إضافية',
-    'certifications': 'الشهادات والدورات التدريبية',
-    'languages': 'اللغات المتقنة',
+    'languages': 'اللغات',
     'personal': 'البيانات الشخصية',
     'hobbies': 'الهوايات والاهتمامات',
     'declaration': 'الإقرار',
@@ -1732,86 +1814,108 @@ _CV_SECTION_TITLES = {
     'marksheet': 'كشف الدرجات',
     'diploma': 'دبلوم الحاسب الآلي',
     'passport': 'جواز السفر',
+    'contact': '__drop__',
 }
+_SIDEBAR_SECTION_KEYS = frozenset({
+    'skills', 'strengths', 'achievements', 'certifications',
+    'additional', 'languages', 'personal', 'hobbies',
+})
 _CV_SECTION_ALIASES = {
+    # Contact (dropped completely to preserve privacy)
+    'contact': 'contact', 'contacts': 'contact', 'contact info': 'contact',
+    'contact information': 'contact', 'contact details': 'contact', 'contact detail': 'contact',
+    'contact me': 'contact', 'get in touch': 'contact', 'reach me': 'contact',
+    'التواصل': 'contact', 'بيانات التواصل': 'contact', 'معلومات التواصل': 'contact',
+    'الاتصال': 'contact', 'معلومات الاتصال': 'contact', 'طرق التواصل': 'contact',
+    'بيانات الاتصال': 'contact',
+    # Objective
+    'objective': 'objective', 'objectives': 'objective', 'career objective': 'objective',
+    'career objectives': 'objective', 'الهدف الوظيفي': 'objective', 'الهدف المهني': 'objective',
     # Summary
-    'objective': 'summary', 'objectives': 'summary', 'career objective': 'summary',
-    'career objectives': 'summary', 'profile summary': 'summary', 'professional summary': 'summary',
+    'profile summary': 'summary', 'professional summary': 'summary',
     'summary': 'summary', 'profile': 'summary', 'about me': 'summary', 'personal statement': 'summary',
     'executive summary': 'summary', 'النبذة': 'summary', 'الملخص': 'summary',
-    'الملخص المهني': 'summary', 'الهدف الوظيفي': 'summary',
+    'الملخص المهني': 'summary', 'نبذة عني': 'summary',
     # Experience
     'work experience': 'experience', 'work experiences': 'experience', 'experience': 'experience',
     'experiences': 'experience', 'employment history': 'experience', 'work history': 'experience',
     'professional experience': 'experience', 'career history': 'experience', 'employment': 'experience',
     'الخبرات': 'experience', 'الخبرات المهنية': 'experience', 'سجل العمل': 'experience', 'الخبرة': 'experience',
+    'الخبرة العملية': 'experience', 'الخبرات العملية': 'experience',
     # Education
     'education': 'education', 'education qualification': 'education', 'education qualifications': 'education',
     'educational qualification': 'education', 'educational qualifications': 'education',
     'academic background': 'education', 'academic qualification': 'education',
     'academic qualifications': 'education', 'qualification': 'education', 'qualifications': 'education',
     'educational level': 'education', 'المؤهلات': 'education', 'المؤهلات العلمية': 'education',
-    'التعليم': 'education',
+    'التعليم': 'education', 'المؤهلات الأكاديمية': 'education', 'التعليم والمؤهلات': 'education',
     # Skills
     'skills': 'skills', 'skill': 'skills', 'personal skills': 'skills', 'core skills': 'skills',
     'key skills': 'skills', 'technical skills': 'skills', 'soft skills': 'skills',
     'competencies': 'skills', 'abilities': 'skills', 'capabilities': 'skills',
-    'المهارات': 'skills', 'المهارات الشخصية': 'skills', 'القدرات': 'skills',
+    'المهارات': 'skills', 'المهارات الشخصية': 'skills', 'القدرات': 'skills', 'المهارات العملية': 'skills',
     # Strengths
     'strengths': 'strengths', 'srengths': 'strengths', 'strength': 'strengths',
     'personal strengths': 'strengths', 'نقاط القوة': 'strengths',
+    # Achievements & Awards
+    'achievements': 'achievements', 'achievement': 'achievements', 'awards': 'achievements',
+    'award': 'achievements', 'achievements & awards': 'achievements', 'achievements and awards': 'achievements',
+    'awards & achievements': 'achievements', 'awards and achievements': 'achievements',
+    'honors & awards': 'achievements', 'honors and awards': 'achievements', 'accomplishments': 'achievements',
+    'الإنجازات': 'achievements', 'الإنجازات والجوائز': 'achievements', 'الإنجازات والشهادات': 'achievements',
+    'الجوائز': 'achievements', 'الشهادات والجوائز': 'achievements',
     # Additional qualifications / certifications
     'additional qualification': 'additional', 'additional qualifications': 'additional',
-    'مؤهلات إضافية': 'additional', 'certifications': 'certifications', 'certification': 'certifications',
+    'مؤهلات إضافية': 'additional', 'المؤهلات الإضافية': 'additional',
+    'certifications': 'certifications', 'certification': 'certifications',
     'certificates': 'certifications', 'courses': 'certifications', 'training': 'certifications',
     'training courses': 'certifications', 'professional certifications': 'certifications',
-    'الدورات': 'certifications', 'الشهادات': 'certifications',
+    'الدورات': 'certifications', 'الشهادات': 'certifications', 'الدورات التدريبية': 'certifications',
     # Languages
     'languages': 'languages', 'languages known': 'languages', 'language known': 'languages',
     'language skills': 'languages', 'اللغات': 'languages', 'اللغات المتقنة': 'languages',
     # Personal profile / info
     'personal profile': 'personal', 'personal information': 'personal', 'personal details': 'personal',
     'personal data': 'personal', 'personal info': 'personal', 'information': 'personal',
-    'البيانات الشخصية': 'personal', 'الملف الشخصي': 'personal',
+    'البيانات الشخصية': 'personal', 'الملف الشخصي': 'personal', 'معلومات شخصية': 'personal',
+    'البيانات الأساسية': 'personal',
     # Hobbies
     'hobbies': 'hobbies', 'hobby': 'hobbies', 'interests': 'hobbies', 'hobbies and interests': 'hobbies',
-    'hobbies & interests': 'hobbies', 'extracurricular activities': 'hobbies', 'الهوايات': 'hobbies',
+    'hobbies & interests': 'hobbies', 'extracurricular activities': 'hobbies',
+    'الهوايات': 'hobbies', 'الاهتمامات': 'hobbies', 'الهوايات والاهتمامات': 'hobbies',
     # Declaration / references
     'declaration': 'declaration', 'references': 'declaration', 'reference': 'declaration',
     'self declaration': 'declaration', 'الإقرار': 'declaration', 'إقرار': 'declaration',
+    'المراجع': 'declaration',
     # Documents & certificates found on extra CV pages
     'experience certificate': 'certificate', 'experience certificates': 'certificate',
     'marksheet': 'marksheet', 'marks sheet': 'marksheet', 'transcript': 'marksheet',
     'academic transcript': 'marksheet', 'subjects': 'marksheet',
     'passport': 'passport', 'passport details': 'passport',
     'republic of india': 'passport', 'a national computer literacy programme': 'diploma',
-    'it education': 'diploma', 'it programme vce ngo': 'diploma',
+    'it education': 'diploma', 'it programme vce ngo': 'diploma', 'الدبلوم': 'diploma',
     'شهادة خبرة': 'certificate', 'كشف الدرجات': 'marksheet', 'جواز السفر': 'passport',
-    # Arabic CV headings
-    'الهدف الوظيفي': 'summary', 'الملخص المهني': 'summary', 'نبذة عني': 'summary',
-    'الخبرة العملية': 'experience', 'الخبرات العملية': 'experience',
-    'المؤهلات الأكاديمية': 'education', 'التعليم والمؤهلات': 'education',
-    'المهارات الشخصية': 'skills', 'المهارات العملية': 'skills',
-    'معلومات شخصية': 'personal', 'البيانات الشخصية': 'personal', 'البيانات الأساسية': 'personal',
-    'الهوايات': 'hobbies', 'الاهتمامات': 'hobbies',
-    'المراجع': 'declaration', 'الشهادات': 'certifications', 'الدورات التدريبية': 'certifications',
-    'المؤهلات الإضافية': 'additional', 'الدبلوم': 'diploma',
-    'نقاط القوة': 'strengths', 'اللغات': 'languages',
 }
 _CV_FORBIDDEN_NAME_WORDS = {
     'curriculum', 'vitae', 'resume', 'cv', 'quality', 'assurance', 'core', 'skills', 'skill',
     'high', 'school', 'work', 'experience', 'experiences', 'education', 'profile', 'summary',
     'information', 'duties', 'responsibilities', 'applicant', 'objective', 'declaration',
     'hobbies', 'languages', 'language', 'personal', 'additional', 'marksheet', 'passport',
-    'certificate', 'strengths', 'srengths', 'mobile', 'email', 'phone', 'contact',
-    'address', 'references', 'reference', 'nationality', 'religion', 'birth', 'date',
-    'status', 'gender', 'visa', 'iqama', 'male', 'female', 'single', 'married',
+    'certificate', 'certificates', 'certifications', 'strengths', 'srengths', 'mobile', 'email',
+    'phone', 'contact', 'contacts', 'address', 'references', 'reference', 'nationality',
+    'religion', 'birth', 'date', 'status', 'gender', 'visa', 'iqama', 'male', 'female',
+    'single', 'married', 'achievements', 'awards', 'award', 'learner', 'fast', 'communication',
+    'hard', 'working', 'hardworking', 'relationship', 'development', 'teamwork', 'barista',
+    'waiter', 'housekeeping', 'foodserver', 'driver', 'cleaner', 'helper', 'chef', 'cook',
+    'restaurant', 'hotel', 'company', 'global', 'neom', 'level', 'international', 'safety',
+    'food', 'coffee', 'sustainability', 'series', 'national', 'junior', 'senior', 'issued',
+    'qualifications', 'principle', 'health', 'catering', 'maintenance', 'machinery',
     # Common countries/cities/nationalities/languages that appear in sidebars near names
     'saudi', 'arabia', 'emirates', 'filipino', 'philippines', 'india', 'indian',
     'pakistan', 'bangladesh', 'nepal', 'egypt', 'jordan', 'syria', 'yemen', 'sudan',
     'indonesia', 'malaysia', 'jeddah', 'riyadh', 'makkah', 'mecca', 'dammam', 'medina',
-    'dubai', 'sharjah', 'qatar', 'kuwait', 'bahrain', 'english', 'arabic', 'french',
-    'german', 'spanish', 'urdu', 'hindi', 'tagalog',
+    'dubai', 'sharjah', 'qatar', 'kuwait', 'bahrain', 'tabuk', 'city',
+    'english', 'arabic', 'french', 'german', 'spanish', 'urdu', 'hindi', 'tagalog',
 }
 
 
@@ -1865,10 +1969,10 @@ def _normalize_cv_heading(line):
 
 
 def _clean_cv_line(line):
-    raw = str(line or '')
+    raw = _PUA_ICON_STRIP_RX.sub('', str(line or ''))
     had_placeholder = bool(_CV_PLACEHOLDER_RE.search(raw))
     s = _CV_PLACEHOLDER_RE.sub(' ', raw)
-    s = re.sub(r'^[>\u2022\u25cf\u25aa\u25ab\u27a2\u27a4\u2013\u2014\-•*\s]+', '', s)
+    s = re.sub(r'^[>\u2022\u00b7\u25cf\u25aa\u25ab\u27a2\u27a4\u2013\u2014\-•*.\s]+', lambda m: '' if not re.match(r'^\.\d', m.group(0)) else m.group(0), s)
     # OCR often reads capital "I" as a standalone pipe "|" ("where | can", "| certify")
     s = re.sub(r'(?<!\S)\|(?!\S)', 'I', s)
     # Empty parentheses left behind by removed phone/email placeholders
@@ -1944,6 +2048,15 @@ def _detect_cv_section(line):
     raw = str(line).strip()
     words = norm.split()
     if raw.endswith(':') and 1 <= len(words) <= 5 and len(raw) <= 48:
+        # Never mistake inline metadata labels ("Award on:", "Issued on:",
+        # "Date:", "Note:") for standalone section headings.
+        if _AWARD_META_PREFIX_RE.match(raw) or norm in (
+            'award on', 'awarded on', 'issued on', 'issue date', 'date', 'note', 'notes',
+            'from', 'to', 'tel', 'fax', 'address', 'nationality', 'dob', 'date of birth',
+            'place of birth', 'place of issue', 'date of issue', 'date of expiry',
+            'marital status', 'religion', 'gender', 'sex', 'passport no', 'iqama',
+        ):
+            return None
         # Custom "Heading:" lines must look like real headings: letters only
         # (plus & / - . '), no digits/quotes/odd OCR punctuation. This prevents
         # passport/OCR lines like `gt, "5701/2016 :` from splitting sections.
@@ -1983,44 +2096,370 @@ def _same_cv_text(a, b):
     return bool(na) and na == nb
 
 
-def parse_and_structure_cv(raw_lines):
-    """
-    Parse extracted CV lines into clean, logically-ordered Arabic sections.
+# ── Structured CV Parsing & RTL Two-Column Template Helpers ──────────────────
 
-    Works for arbitrary CV layouts/documents (including multi-page scanned CVs):
-    every non-junk line is kept and routed to the current recognised section
-    (or an auto-created/general section) instead of being dropped when a heading
-    is not in the old fixed five-section list.
+_DATE_MONTH_PAT = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"يناير|فبراير|مارس|أبريل|ابريل|مايو|يونيو|يوليو|أغسطس|اغسطس|سبتمبر|أكتوبر|اكتوبر|نوفمبر|ديسمبر)"
+)
+_SINGLE_DATE_PAT = (
+    rf"(?:{_DATE_MONTH_PAT}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}"
+    rf"|{_DATE_MONTH_PAT}\.?,?\s+\d{{4}}"
+    rf"|\d{{1,2}}\s+{_DATE_MONTH_PAT}\.?,?\s+\d{{4}}"
+    rf"|\d{{1,2}}[/-]\d{{1,2}}[/-]\d{{2,4}}"
+    rf"|\d{{1,2}}[/-]\d{{4}}"
+    rf"|(?:19|20)\d{{2}})"
+)
+_DATE_END_PAT = rf"(?:{_SINGLE_DATE_PAT}|present|current|now|till\s*date|to\s*date|ongoing|حتى\s*الآن|الآن|حالياً)"
+_DATE_SPAN_RE = re.compile(
+    rf"^\s*(?:from\s+)?{_SINGLE_DATE_PAT}(?:\s*(?:[-–—~]|to|until|حتى|إلى)\s*{_DATE_END_PAT})?\s*$",
+    re.IGNORECASE,
+)
+_YEAR_RANGE_RE = re.compile(r"^\s*(?:19|20)\d{2}(?:\s*[-–—/]\s*(?:(?:19|20)\d{2}|present|now|حتى\s*الآن))?\s*$", re.IGNORECASE)
+_AWARD_META_PREFIX_RE = re.compile(
+    r"^\s*(?:award(?:ed)?\s*on|issued\s*on|issue\s*date|date\s*(?:of\s*issue)?|"
+    r"certificate\s*(?:number|no\.?|id)|cert\.?\s*no\.?|license\s*(?:number|no\.?)|"
+    r"valid\s*(?:until|thru|through)|تاريخ\s*(?:المنح|الإصدار|الاصدار)?|رقم\s*الشهادة)\s*:?",
+    re.IGNORECASE,
+)
+_EDU_DEGREE_START_RE = re.compile(
+    r"^\s*(?:junior\s+high|senior\s+high|high\s+school|secondary|elementary|primary|"
+    r"bachelor|master|diploma|associate|degree|b\.?sc|b\.?a\.?|m\.?sc|m\.?a\.?|ph\.?d|"
+    r"vocational|college|university|بكالوريوس|ماجستير|دبلوم|ثانوي|الثانوية|المتوسطة|المرحلة)",
+    re.IGNORECASE,
+)
+_EXP_DUTY_VERB_RE = re.compile(
+    r"^(?:brew|prepare|preparing|follow|greet|make|handle|clean|wipe|take|check|process|"
+    r"maintain|responsible|ensuring|ensure|restocked|restock|assist|assisting|perform|"
+    r"performed|conduct|conducted|monitor|monitored|provide|provided|serve|served|"
+    r"operate|operated|manage|managed|support|deliver|delivered|coordinate|develop|"
+    r"worked|working|washed|cleaned|served|handled|assisted|followed|maintained)\b",
+    re.IGNORECASE,
+)
+_RAW_BULLET_START_RE = re.compile(r"^\s*[•\u2022\u00b7\uf0b7\uf0a7\uf0d8\u25aa\u25ab\u25cf\u25cb\u27a2\u27a4\-*–—]")
+_WRAP_JOIN_TAIL_RE = re.compile(r"\b(?:in|of|for|and|to|on|at|with|by|from|the|a|an|&)\s*$", re.IGNORECASE)
+
+
+def _is_date_span(text: str) -> bool:
+    s = _clean_render_text(str(text or "")).strip(" ()[]|•-–—")
+    if not s or len(s) > 55:
+        return False
+    return bool(_DATE_SPAN_RE.match(s))
+
+
+def _merge_multiline_headings(raw_entries):
+    """Merge wrapped 2-line headings such as 'ACHIEVEMENTS &' + 'AWARDS'."""
+    merged = []
+    i = 0
+    n = len(raw_entries)
+    while i < n:
+        cur_text, cur_bullet, cur_date = raw_entries[i]
+        if (
+            not cur_date
+            and i + 1 < n
+            and not raw_entries[i + 1][2]
+            and len(cur_text) <= 28
+            and len(raw_entries[i + 1][0]) <= 24
+            and re.search(r"(?:&|/|and|و)\s*$", cur_text, re.IGNORECASE)
+        ):
+            combined = f"{cur_text} {raw_entries[i + 1][0]}".strip()
+            if _detect_cv_section(combined) is not None:
+                merged.append((combined, False, ""))
+                i += 2
+                continue
+        merged.append((cur_text, cur_bullet, cur_date))
+        i += 1
+    return merged
+
+
+def _merge_paragraph_lines(entries):
+    """Join wrapped prose lines into fluent paragraphs before translation."""
+    paragraphs = []
+    for text, had_bullet, _dt in entries:
+        s = text.strip()
+        if not s:
+            continue
+        if not paragraphs or had_bullet:
+            paragraphs.append(s)
+        else:
+            prev = paragraphs[-1]
+            if prev.endswith((".", "!", "?", "؟")) and len(prev) > 95:
+                paragraphs.append(s)
+            else:
+                paragraphs[-1] = (prev + " " + s).strip()
+    return paragraphs
+
+
+def _parse_experience_entries(entries):
+    """Group experience lines into structured jobs: role, company, dates, duties."""
+    jobs = []
+    current = None
+
+    def _start_job(role, date_str=""):
+        nonlocal current
+        current = {
+            'role': role.strip(),
+            'company': '',
+            'dates': [date_str.strip()] if date_str.strip() else [],
+            'duties': [],  # list of (text, is_bullet)
+        }
+        jobs.append(current)
+
+    for idx, (text, had_bullet, date_str) in enumerate(entries):
+        s = text.strip()
+        d = date_str.strip()
+        if not s and not d:
+            continue
+
+        # Pure standalone date line (e.g. OCR or wrapped end date)
+        if (not s and d) or (not had_bullet and not d and _is_date_span(s)):
+            dt_val = d or s
+            if current is not None and not current['duties'] and len(current['dates']) < 2:
+                current['dates'].append(dt_val)
+            elif current is not None:
+                current['duties'].append((dt_val, False))
+            else:
+                _start_job('', dt_val)
+            continue
+
+        # Line paired with a date on the same row
+        if d:
+            # Second stacked date row = company line directly under job title
+            if (
+                current is not None
+                and current['role']
+                and not current['company']
+                and not current['duties']
+                and len(current['dates']) == 1
+                and not _EXP_DUTY_VERB_RE.match(s)
+                and len(s) <= 65
+            ):
+                current['company'] = s
+                current['dates'].append(d)
+            else:
+                _start_job(s, d)
+            continue
+
+        # Check if a short non-bullet line looks like the company directly below a job title
+        if (
+            current is not None
+            and current['role']
+            and not current['company']
+            and not current['duties']
+            and not had_bullet
+            and len(s) <= 65
+            and ':' not in s
+            and not s.endswith('.')
+            and not _EXP_DUTY_VERB_RE.match(s)
+        ):
+            current['company'] = s
+            continue
+
+        # Check if a non-bullet short title starts a new job (when followed by a date line)
+        next_is_date = (
+            idx + 1 < len(entries)
+            and not entries[idx + 1][1]
+            and (_is_date_span(entries[idx + 1][0]) or bool(entries[idx + 1][2]))
+        )
+        if not had_bullet and next_is_date and len(s) <= 65 and not s.endswith('.'):
+            _start_job(s, "")
+            continue
+
+        # Otherwise this is a responsibility/duty line
+        if current is None:
+            _start_job('', '')
+
+        # Merge wrapped continuation lines so translation receives complete sentences
+        is_labeled_duty = bool(re.match(r"^[A-Za-z\u0600-\u06FF][^:]{1,32}:\s+\S", s))
+        starts_lower = bool(s) and s[0].islower()
+        if (
+            current['duties']
+            and not had_bullet
+            and not is_labeled_duty
+            and (
+                starts_lower
+                or (
+                    not current['duties'][-1][0].endswith(('.', '!', '?', '؟'))
+                    and not _EXP_DUTY_VERB_RE.match(s)
+                    and len(current['duties'][-1][0]) >= 30
+                )
+            )
+        ):
+            prev_txt, prev_bul = current['duties'][-1]
+            current['duties'][-1] = (f"{prev_txt} {s}".strip(), prev_bul)
+        else:
+            current['duties'].append((s, had_bullet))
+
+    return jobs
+
+
+def _parse_education_entries(entries):
+    """Group education lines into entries: [{'lines': [...], 'year': '...'}]."""
+    edu_items = []
+    cur = {'lines': [], 'year': ''}
+
+    def _flush():
+        nonlocal cur
+        if cur['lines'] or cur['year']:
+            edu_items.append(cur)
+        cur = {'lines': [], 'year': ''}
+
+    for text, _had_bullet, date_str in entries:
+        s = text.strip()
+        d = date_str.strip()
+        if not s and not d:
+            continue
+        if _YEAR_RANGE_RE.match(s) or _is_date_span(s):
+            cur['year'] = s
+            _flush()
+            continue
+        if cur['lines'] and _EDU_DEGREE_START_RE.match(s) and len(cur['lines']) >= 2:
+            _flush()
+        if s:
+            cur['lines'].append(s)
+        if d:
+            cur['year'] = d
+            _flush()
+    _flush()
+    return edu_items
+
+
+def _parse_award_cards(entries):
+    """Group achievements/certifications lines into cards with bold title_lines and regular meta_lines."""
+    cards = []
+    cur = {'titles': [], 'meta': []}
+    in_meta = False
+
+    def _flush():
+        nonlocal cur, in_meta
+        if cur['titles'] or cur['meta']:
+            cards.append(cur)
+        cur = {'titles': [], 'meta': []}
+        in_meta = False
+
+    i = 0
+    n = len(entries)
+    while i < n:
+        text, _had_bullet, date_str = entries[i]
+        s = (f"{text} {date_str}".strip() if date_str else text.strip())
+        if not s:
+            i += 1
+            continue
+
+        is_meta = bool(_AWARD_META_PREFIX_RE.match(s)) or _is_date_span(s)
+        if is_meta:
+            in_meta = True
+            # Merge "Award on:" + "June 20, 2025" onto one concise line
+            if s.endswith(':') and i + 1 < n:
+                nxt_txt, _nb, nxt_dt = entries[i + 1]
+                nxt = (f"{nxt_txt} {nxt_dt}".strip() if nxt_dt else nxt_txt.strip())
+                if nxt and (len(nxt) <= 38 or _is_date_span(nxt)):
+                    s = f"{s} {nxt}"
+                    i += 1
+            cur['meta'].append(s)
+        else:
+            if in_meta:
+                _flush()
+            # Join wrapped title fragment ending with preposition/connector ("Award in" + "Principle...")
+            if cur['titles'] and _WRAP_JOIN_TAIL_RE.search(cur['titles'][-1]):
+                cur['titles'][-1] = f"{cur['titles'][-1]} {s}".strip()
+            else:
+                cur['titles'].append(s)
+        i += 1
+    _flush()
+    return cards
+
+
+def parse_cv_for_template(raw_lines):
+    """Parse extracted CV lines into structured Arabic sidebar & main-column data.
+
+    - Candidate name is kept strictly untranslated (exact extracted text).
+    - The CONTACT section is dropped completely for privacy.
+    - Sections are routed to the right sidebar (skills, achievements, certifications,
+      languages, personal, hobbies) and left main column (objective/summary,
+      experience, education, and any remaining sections).
     """
-    cleaned = []
+    # 1. Pre-clean raw lines while preserving bullet flag and tab-separated dates
+    raw_entries = []  # [(clean_text, had_bullet, date_str)]
     for raw in (raw_lines or []):
-        s = _clean_cv_line(raw)
-        if _cv_line_is_junk(s):
+        raw_s = str(raw or '').strip()
+        if not raw_s:
             continue
-        cleaned.append(s)
+        date_str = ''
+        main_part = raw_s
+        if '\t' in raw_s:
+            parts = [p.strip() for p in raw_s.split('\t') if p.strip()]
+            if len(parts) >= 2 and _is_date_span(parts[-1]):
+                date_str = parts[-1]
+                main_part = ' '.join(parts[:-1])
+            elif len(parts) >= 2 and _is_date_span(parts[0]):
+                date_str = parts[0]
+                main_part = ' '.join(parts[1:])
+        had_bullet = bool(_RAW_BULLET_START_RE.match(main_part))
+        s = _clean_cv_line(main_part)
+        if date_str:
+            date_str = _clean_cv_line(date_str)
+        if not s and not date_str:
+            continue
+        if s and _cv_line_is_junk(s) and not date_str:
+            continue
+        raw_entries.append((s, had_bullet, date_str))
 
-    # ── Detect candidate name (first plausible name near the top) ───────────
-    # Sidebar headings/nationalities/languages are filtered via forbidden words,
-    # so the first remaining plausible line is the actual candidate name.
+    raw_entries = _merge_multiline_headings(raw_entries)
+
+    # 2. Detect candidate name BEFORE body sections (never pick bullets/skills)
     cand_name = ''
-    for l in cleaned[:25]:
-        if _detect_cv_section(l) is not None:
+    for text, had_bullet, date_str in raw_entries[:30]:
+        if date_str or had_bullet:
             continue
-        if _is_plausible_name_line(l):
-            cand_name = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', l.strip(), flags=re.IGNORECASE).strip()
+        if _detect_cv_section(text) is not None:
+            # Stop searching past the first body section unless an explicit "Name:" line appears
             break
+        if _is_plausible_name_line(text):
+            cand_name = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', text.strip(), flags=re.IGNORECASE).strip()
+            break
+    if not cand_name:
+        for text, had_bullet, date_str in raw_entries[:30]:
+            if date_str or had_bullet:
+                continue
+            if re.match(r'^(?:full\s+)?name\s*[:\-]\s*\S', text, re.IGNORECASE):
+                cand = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', text.strip(), flags=re.IGNORECASE).strip()
+                if _is_plausible_name_line(cand):
+                    cand_name = cand
+                    break
+    if not cand_name:
+        # Last resort fallback (e.g., scanned CV where a header preceded the name)
+        cur_sec = None
+        for text, had_bullet, date_str in raw_entries[:25]:
+            det = _detect_cv_section(text)
+            if det is not None:
+                cur_sec = det[0]
+                continue
+            if cur_sec in ('contact', 'skills', 'achievements', 'certifications', 'experience', 'education', 'objective', 'summary'):
+                continue
+            if not had_bullet and not date_str and _is_plausible_name_line(text):
+                cand_name = text.strip()
+                break
 
-    # ── Build ordered sections, keeping every line ───────────────────────────
+    # 3. Route entries into ordered sections (drop CONTACT completely)
     sections = []
     by_key = {}
     current_key = None
 
     def _ensure_section(key, title):
         nonlocal current_key
+        if key == 'contact':
+            current_key = 'contact'
+            return None
         if key not in by_key:
             idx = len(sections)
-            sections.append({'key': key, 'title': title or _CV_SECTION_TITLES.get(key, ''),
-                             'items': [], 'custom_title': key == 'custom'})
+            sections.append({
+                'key': key,
+                'title': title or _CV_SECTION_TITLES.get(key, ''),
+                'entries': [],
+                'custom_title': key == 'custom',
+            })
             by_key[key] = idx
         else:
             idx = by_key[key]
@@ -2030,132 +2469,391 @@ def parse_and_structure_cv(raw_lines):
         return sections[idx]
 
     def _current_section():
+        if current_key == 'contact':
+            return None
         if current_key is not None:
             return sections[by_key[current_key]]
         return _ensure_section('general', _CV_SECTION_TITLES['general'])
 
-    for l in cleaned:
-        if cand_name and _same_cv_text(l, cand_name):
+    for text, had_bullet, date_str in raw_entries:
+        if cand_name and not date_str and _same_cv_text(text, cand_name):
             continue
-        det = _detect_cv_section(l)
-        if det is not None:
-            key, title = det
-            if key == '__skip__':
-                current_key = None
+        if not date_str:
+            det = _detect_cv_section(text)
+            if det is not None:
+                key, title = det
+                if key == '__skip__':
+                    current_key = None
+                    continue
+                _ensure_section(key, title)
                 continue
-            _ensure_section(key, title)
+        sec = _current_section()
+        if sec is None:
+            # Inside dropped CONTACT section — discard completely
             continue
-        item = _clean_cv_line(l)
-        if not item or _cv_line_is_junk(item):
-            continue
-        _current_section()['items'].append(item)
+        sec['entries'].append((text, had_bullet, date_str))
 
-    # ── Translate EVERY content line + custom headings in ONE batch ──────────
-    custom_sections = [sec for sec in sections
-                       if sec.get('custom_title') or not (sec.get('title') or '').strip()]
+    # 4. Structure each section BEFORE translation, then batch-translate everything at once
     payload = []
-    title_pos = {}
-    for sec in custom_sections:
-        title_pos[id(sec)] = len(payload)
-        payload.append(sec.get('title') or '')
-    item_pos = []
+
+    def _queue(s: str) -> int:
+        idx = len(payload)
+        payload.append(s)
+        return idx
+
+    structured = []
     for sec in sections:
-        positions = []
-        for item in sec['items']:
-            positions.append(len(payload))
-            payload.append(item)
-        item_pos.append(positions)
+        if not sec['entries']:
+            continue
+        key = sec['key']
+        title_idx = _queue(sec['title']) if (sec.get('custom_title') or not (sec.get('title') or '').strip()) else None
+
+        if key in ('objective', 'summary'):
+            paras = _merge_paragraph_lines(sec['entries'])
+            para_idxs = [_queue(p) for p in paras]
+            structured.append({'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                               'kind': 'paragraph', 'para_idxs': para_idxs})
+        elif key == 'experience':
+            jobs = _parse_experience_entries(sec['entries'])
+            job_specs = []
+            for j in jobs:
+                job_specs.append({
+                    'role_idx': _queue(j['role']) if j['role'] else None,
+                    'company_idx': _queue(j['company']) if j['company'] else None,
+                    'date_idxs': [_queue(dt) for dt in j['dates']],
+                    'duty_specs': [(_queue(dt_txt), is_bul) for dt_txt, is_bul in j['duties']],
+                })
+            structured.append({'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                               'kind': 'experience', 'jobs': job_specs})
+        elif key == 'education':
+            edu_entries = _parse_education_entries(sec['entries'])
+            edu_specs = []
+            for ed in edu_entries:
+                edu_specs.append({
+                    'line_idxs': [_queue(ln) for ln in ed['lines']],
+                    'year_idx': _queue(ed['year']) if ed['year'] else None,
+                })
+            structured.append({'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                               'kind': 'education', 'items': edu_specs})
+        elif key in ('achievements', 'certifications', 'additional'):
+            cards = _parse_award_cards(sec['entries'])
+            card_specs = []
+            for c in cards:
+                card_specs.append({
+                    'title_idxs': [_queue(t_ln) for t_ln in c['titles']],
+                    'meta_idxs': [_queue(m_ln) for m_ln in c['meta']],
+                })
+            structured.append({'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                               'kind': 'cards', 'cards': card_specs})
+        else:
+            item_idxs = [_queue((f"{t} {d}".strip() if d else t)) for t, _b, d in sec['entries'] if (t or d)]
+            structured.append({'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                               'kind': 'list', 'item_idxs': item_idxs})
 
     translated = translate_lines_to_arabic(payload) if payload else []
 
-    for sec in custom_sections:
-        idx = title_pos[id(sec)]
-        if idx < len(translated):
-            tr_title = _clean_render_text(str(translated[idx] or '')).strip()
-            if tr_title:
-                sec['title'] = tr_title
-        if not (sec.get('title') or '').strip():
-            sec['title'] = _CV_SECTION_TITLES.get(sec['key'], 'معلومات عامة')
+    def _tr(idx):
+        if idx is None or idx >= len(translated):
+            return ''
+        return _clean_render_text(str(translated[idx] or '')).strip()
 
-    for sec, positions in zip(sections, item_pos):
-        tr_items = []
-        for idx in positions:
-            if idx >= len(translated):
-                continue
-            tr = _clean_render_text(str(translated[idx] or '')).strip()
-            if not tr:
-                continue
-            if not tr_items or tr_items[-1] != tr:
-                tr_items.append(tr)
-        sec['items'] = tr_items
+    sidebar_sections = []
+    main_sections = []
 
-    # Remove sections that ended up with no content
-    sections = [sec for sec in sections if sec['items']]
+    # Preferred section ordering inside each column for a clean, familiar CV flow
+    _SIDEBAR_ORDER = {
+        'personal': 10, 'skills': 20, 'strengths': 25,
+        'achievements': 30, 'certifications': 35, 'additional': 40,
+        'languages': 50, 'hobbies': 60,
+    }
+    _MAIN_ORDER = {
+        'objective': 10, 'summary': 15, 'experience': 20, 'education': 30,
+        'certificate': 40, 'diploma': 45, 'marksheet': 50, 'passport': 55,
+        'declaration': 60, 'general': 70, 'custom': 80,
+    }
 
-    # ── Header badges: personal info (shown at top; avoid duplicating in body) ─
-    badge_items = []
-    personal_sec = None
-    for sec in sections:
-        if sec['key'] == 'personal' and sec['items']:
-            personal_sec = sec
-            break
-    if personal_sec is not None:
-        badge_items = personal_sec['items'][:3]
-        if len(personal_sec['items']) <= 3:
-            sections = [sec for sec in sections if sec is not personal_sec]
-    if not badge_items:
-        badge_pat = re.compile(
-            r'^(?:تاريخ الميلاد|الجنسية|الحالة الاجتماعية|العنوان|العنوان الحالي|اللغات|رقم الهوية|رقم الجواز)'
-        )
-        for sec in sections:
-            kept = []
-            for it in sec['items']:
-                if len(badge_items) < 3 and badge_pat.match(str(it or '').strip()):
-                    badge_items.append(it)
-                else:
-                    kept.append(it)
-            sec['items'] = kept
-        sections = [sec for sec in sections if sec['items']]
-    badge_str = "  |  ".join(str(b).strip() for b in badge_items if str(b).strip())
+    for pos, st_sec in enumerate(structured):
+        key = st_sec['key']
+        title = _tr(st_sec['title_idx']) if st_sec['title_idx'] is not None else st_sec['title']
+        title = _clean_render_text(title).strip() or _CV_SECTION_TITLES.get(key, 'معلومات عامة')
+        kind = st_sec['kind']
 
-    doc_sections = []
-    for sec in sections:
-        title = _clean_render_text(str(sec.get('title') or '')).strip() or 'معلومات عامة'
-        items = [it for it in sec['items'] if str(it).strip()]
-        if items:
-            doc_sections.append((title, items))
+        built = None
+        if kind == 'paragraph':
+            paras = [p for p in (_tr(i) for i in st_sec['para_idxs']) if p]
+            if paras:
+                built = {'key': key, 'title': title, 'kind': 'paragraph', 'paragraphs': paras}
+        elif kind == 'experience':
+            jobs = []
+            for j in st_sec['jobs']:
+                role = _tr(j['role_idx'])
+                company = _tr(j['company_idx'])
+                dates = [d for d in (_tr(i) for i in j['date_idxs']) if d]
+                duties = []
+                for di, is_bul in j['duty_specs']:
+                    txt = _tr(di)
+                    if txt and (not duties or duties[-1][0] != txt):
+                        duties.append((txt, is_bul))
+                if role or company or dates or duties:
+                    jobs.append({'role': role, 'company': company, 'dates': dates, 'duties': duties})
+            if jobs:
+                built = {'key': key, 'title': title, 'kind': 'experience', 'jobs': jobs}
+        elif kind == 'education':
+            edu_items = []
+            for ed in st_sec['items']:
+                lines_ar = [ln for ln in (_tr(i) for i in ed['line_idxs']) if ln]
+                year_ar = _tr(ed['year_idx'])
+                if lines_ar or year_ar:
+                    edu_items.append({'lines': lines_ar, 'year': year_ar})
+            if edu_items:
+                built = {'key': key, 'title': title, 'kind': 'education', 'items': edu_items}
+        elif kind == 'cards':
+            cards = []
+            for c in st_sec['cards']:
+                t_lines = [ln for ln in (_tr(i) for i in c['title_idxs']) if ln]
+                m_lines = [ln for ln in (_tr(i) for i in c['meta_idxs']) if ln]
+                if t_lines or m_lines:
+                    cards.append({'titles': t_lines, 'meta': m_lines})
+            if cards:
+                built = {'key': key, 'title': title, 'kind': 'cards', 'cards': cards}
+        else:
+            items = []
+            for i in st_sec['item_idxs']:
+                txt = _tr(i)
+                if txt and (not items or items[-1] != txt):
+                    items.append(txt)
+            if items:
+                built = {'key': key, 'title': title, 'kind': 'list', 'items': items}
 
-    # Candidate Name: Keep strictly as extracted in English per user request (no alteration)
+        if built is None:
+            continue
+        if key in _SIDEBAR_SECTION_KEYS:
+            sidebar_sections.append((_SIDEBAR_ORDER.get(key, 90), pos, built))
+        else:
+            main_sections.append((_MAIN_ORDER.get(key, 90), pos, built))
+
+    sidebar_sections.sort(key=lambda x: (x[0], x[1]))
+    main_sections.sort(key=lambda x: (x[0], x[1]))
+
+    # Keep candidate name strictly untranslated as extracted
     display_name = cand_name.strip() if cand_name else "APPLICANT"
+    return {
+        'name': display_name,
+        'sidebar': [s[2] for s in sidebar_sections],
+        'main': [s[2] for s in main_sections],
+    }
 
-    # Dynamic Job Title detection based on content
-    display_title = ""
-    summary_and_exp_text = " ".join(str(x) for x in (raw_lines or [])).lower()
-    if any(k in summary_and_exp_text for k in ['barista', 'tea boy', 'coffee', 'cafe', 'قهوة', 'باريستا']):
-        display_title = "المسمى الوظيفي: باريستا / صانع قهوة ومشروبات / خدمات ضيافة"
-    elif any(k in summary_and_exp_text for k in ['domestic helper', 'housemaid', 'housekeeper', 'cleaning', 'عاملة منزلية']):
-        display_title = "المسمى الوظيفي: عاملة منزلية / خدمات ونظافة"
-    elif any(k in summary_and_exp_text for k in ['driver', 'سائق']):
-        display_title = "المسمى الوظيفي: سائق خاص / خدمات نقل"
-    elif any(k in summary_and_exp_text for k in ['caregiver', 'nurse', 'رعاية']):
-        display_title = "المسمى الوظيفي: مقدم رعاية / رعاية صحية ومنزلية"
-    elif any(k in summary_and_exp_text for k in ['cook', 'chef', 'طباخ']):
-        display_title = "المسمى الوظيفي: طاهي / خدمات طهي ومطبخ"
+
+def parse_and_structure_cv(raw_lines):
+    """Backward-compatible wrapper returning (display_name, display_title, badge_str, doc_sections)."""
+    parsed = parse_cv_for_template(raw_lines)
+    doc_sections = []
+    for sec in parsed['main'] + parsed['sidebar']:
+        flat = []
+        if sec['kind'] == 'paragraph':
+            flat.extend(sec['paragraphs'])
+        elif sec['kind'] == 'experience':
+            for j in sec['jobs']:
+                hdr = ' — '.join(x for x in (j['role'], j['company'], ' - '.join(j['dates'])) if x)
+                if hdr:
+                    flat.append(hdr)
+                flat.extend(d[0] for d in j['duties'])
+        elif sec['kind'] == 'education':
+            for ed in sec['items']:
+                flat.extend(ed['lines'])
+                if ed['year']:
+                    flat.append(ed['year'])
+        elif sec['kind'] == 'cards':
+            for c in sec['cards']:
+                flat.extend(c['titles'])
+                flat.extend(c['meta'])
+        else:
+            flat.extend(sec['items'])
+        if flat:
+            doc_sections.append((sec['title'], flat))
+    return parsed['name'], '', '', doc_sections
+
+
+def _extract_pdf_page_lines_visual_order(page):
+    """Extract text lines from a PDF page in true visual reading order.
+
+    Handles two-column CV layouts (sidebar + main column, as in Canva/Word
+    templates) where raw PDF content-stream order scrambles headings and body
+    text, pairs same-row right-aligned dates with their job title using a tab
+    separator, and separates 2-column sub-blocks (e.g. side-by-side Education).
+    """
+    try:
+        td = page.get_text("dict")
+    except Exception:
+        return None
+
+    page_w = float(page.rect.width or 595.0)
+    page_h = float(page.rect.height or 842.0)
+
+    items = []  # dicts: x0, y0, x1, y1, text, max_size
+    for block in td.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            spans = [sp for sp in line.get("spans", []) if str(sp.get("text", "")).strip()]
+            if not spans:
+                continue
+            txt = "".join(str(sp.get("text", "")) for sp in spans)
+            txt = re.sub(r"\s+", " ", txt).strip()
+            if not txt:
+                continue
+            bbox = line.get("bbox")
+            if not bbox or len(bbox) < 4:
+                continue
+            max_sz = max(float(sp.get("size", 10.0) or 10.0) for sp in spans)
+            items.append({
+                'x0': float(bbox[0]), 'y0': float(bbox[1]),
+                'x1': float(bbox[2]), 'y1': float(bbox[3]),
+                'text': txt, 'size': max_sz,
+            })
+
+    if not items:
+        return []
+
+    def _emit_column_lines(col_items, col_w):
+        """Sort a single column's fragments top-to-bottom, handling dates and 2-col sub-blocks."""
+        if not col_items:
+            return []
+        ordered = sorted(col_items, key=lambda it: (it['y0'], it['x0']))
+        # Group into visual rows
+        rows = []
+        for it in ordered:
+            h = max(6.0, it['y1'] - it['y0'])
+            tol = max(4.5, h * 0.45)
+            if rows and abs(it['y0'] - rows[-1]['y0']) <= tol:
+                rows[-1]['items'].append(it)
+            else:
+                rows.append({'y0': it['y0'], 'items': [it]})
+        for r in rows:
+            r['items'].sort(key=lambda it: it['x0'])
+
+        # Merge horizontally adjacent fragments on the same row into logical segments
+        seg_rows = []
+        for r in rows:
+            segs = []
+            for it in r['items']:
+                if segs and (it['x0'] - segs[-1]['x1']) < max(16.0, col_w * 0.045):
+                    segs[-1]['text'] = (segs[-1]['text'] + ' ' + it['text']).strip()
+                    segs[-1]['x1'] = max(segs[-1]['x1'], it['x1'])
+                    segs[-1]['y1'] = max(segs[-1]['y1'], it['y1'])
+                else:
+                    segs.append(dict(it))
+            seg_rows.append(segs)
+
+        out = []
+        i = 0
+        n = len(seg_rows)
+        while i < n:
+            segs = seg_rows[i]
+            if len(segs) == 1:
+                out.append(segs[0]['text'])
+                i += 1
+                continue
+
+            # Check for a 2-sub-column block (e.g. Junior High School | Senior High School)
+            # where >= 2 consecutive rows each have 2 segments aligned on left & right x0
+            # and the right segments are NOT all job-experience dates.
+            if len(segs) == 2 and not _is_date_span(segs[1]['text']) and (segs[1]['x0'] - segs[0]['x1']) >= max(18.0, col_w * 0.06):
+                j = i + 1
+                left_x0 = segs[0]['x0']
+                right_x0 = segs[1]['x0']
+                while j < n and len(seg_rows[j]) == 2:
+                    s0, s1 = seg_rows[j]
+                    if (
+                        abs(s0['x0'] - left_x0) <= max(28.0, col_w * 0.12)
+                        and abs(s1['x0'] - right_x0) <= max(28.0, col_w * 0.12)
+                        and (s1['x0'] - s0['x1']) >= max(12.0, col_w * 0.04)
+                    ):
+                        j += 1
+                    else:
+                        break
+                if j - i >= 2:
+                    for k in range(i, j):
+                        out.append(seg_rows[k][0]['text'])
+                    for k in range(i, j):
+                        out.append(seg_rows[k][1]['text'])
+                    i = j
+                    continue
+
+            # Check if a segment on the row is a right-aligned (or left-aligned) date
+            if len(segs) == 2:
+                left_t, right_t = segs[0]['text'], segs[1]['text']
+                if _is_date_span(right_t) and not _is_date_span(left_t):
+                    out.append(f"{left_t}\t{right_t}")
+                    i += 1
+                    continue
+                if _is_date_span(left_t) and not _is_date_span(right_t):
+                    out.append(f"{right_t}\t{left_t}")
+                    i += 1
+                    continue
+
+            # Fallback: join segments on the row
+            out.append(" ".join(sg['text'] for sg in segs))
+            i += 1
+        return out
+
+    # Detect a clean two-column vertical gutter across the page body
+    body_items = [it for it in items if page_h * 0.14 <= it['y0'] <= page_h * 0.94]
+    best_split = None  # (gap_width, split_x)
+    if len(body_items) >= 10:
+        for pct in range(22, 79):
+            sx = page_w * (pct / 100.0)
+            left = [it for it in body_items if it['x1'] <= sx + 4.0]
+            right = [it for it in body_items if it['x0'] >= sx - 4.0]
+            crossing = [it for it in body_items if it['x0'] < sx - 4.0 and it['x1'] > sx + 4.0]
+            if len(crossing) > max(1, int(0.03 * len(body_items))):
+                continue
+            if len(left) < 4 or len(right) < 4:
+                continue
+            left_span = max(it['y1'] for it in left) - min(it['y0'] for it in left)
+            right_span = max(it['y1'] for it in right) - min(it['y0'] for it in right)
+            if left_span < page_h * 0.22 or right_span < page_h * 0.22:
+                continue
+            gap = min(it['x0'] for it in right) - max(it['x1'] for it in left)
+            if gap >= 6.0 and (best_split is None or gap > best_split[0]):
+                best_split = (gap, sx)
+
+    if best_split is None:
+        return _emit_column_lines(items, page_w)
+
+    split_x = best_split[1]
+    top_crossing = [it for it in items if it['x0'] < split_x - 4.0 and it['x1'] > split_x + 4.0 and it['y0'] < page_h * 0.20]
+    bottom_crossing = [it for it in items if it['x0'] < split_x - 4.0 and it['x1'] > split_x + 4.0 and it['y0'] >= page_h * 0.20]
+    left_all = [it for it in items if it['x1'] <= split_x + 4.0]
+    right_all = [it for it in items if it['x0'] >= split_x - 4.0]
+
+    left_w = max(1.0, split_x)
+    right_w = max(1.0, page_w - split_x)
+    # Emit top full-width header first, then the wider (main) column so the
+    # candidate name at the top of the main column is always seen first, then
+    # the narrower sidebar column.
+    result = []
+    if top_crossing:
+        result.extend(_emit_column_lines(top_crossing, page_w))
+    if right_w >= left_w:
+        result.extend(_emit_column_lines(right_all, right_w))
+        result.extend(_emit_column_lines(left_all, left_w))
     else:
-        display_title = "المسمى الوظيفي: سيرة ذاتية مهنية / طاقم خدمات"
-
-    return display_name, display_title, badge_str, doc_sections
+        result.extend(_emit_column_lines(left_all, left_w))
+        result.extend(_emit_column_lines(right_all, right_w))
+    if bottom_crossing:
+        result.extend(_emit_column_lines(bottom_crossing, page_w))
+    return result
 
 
 def extract_cv_text_lines(cv_bytes, is_pdf=False):
     """
     Extract raw text lines from a CV (PDF or Image) — ALL pages/frames.
 
-    PDF: every page is processed in order. Pages with a text layer use it.
-    Scanned/image pages are OCR'd from their embedded raster image(s) at native
-    resolution first (rendered letter-size pages shrink/blur the embedded scan
-    and make Tesseract return empty output), falling back to a 200-DPI page
-    render. Image files: every frame (e.g. multi-page TIFF) is OCR'd.
+    PDF: every page is processed in order. Pages with a text layer use
+    column-aware visual reading order. Scanned/image pages are OCR'd from
+    their embedded raster image(s) at native resolution first, falling back
+    to a 200-DPI page render. Image files: every frame is OCR'd.
     """
     lines = []
 
@@ -2181,8 +2879,12 @@ def extract_cv_text_lines(cv_bytes, is_pdf=False):
             page_text = ""
         page_lines = [s.strip() for s in page_text.splitlines() if s.strip()]
         if len(page_text.strip()) >= 25:
-            # Real text layer on this page — use it as-is.
-            lines.extend(page_lines)
+            # Real text layer on this page — use visual reading order (column-aware).
+            visual_lines = _extract_pdf_page_lines_visual_order(page)
+            if visual_lines:
+                lines.extend(visual_lines)
+            else:
+                lines.extend(page_lines)
             return
 
         # Scanned/image page with no text layer → OCR embedded image(s) directly.
@@ -2293,17 +2995,382 @@ def extract_cv_text_lines(cv_bytes, is_pdf=False):
     return lines
 
 
+# ── Reference Two-Column Arabic CV Template Palette ─────────────────────────
+_CV_COLOR_SIDEBAR_BG = (243, 244, 224)  # Soft cream / pale olive-beige (#F3F4E0)
+_CV_COLOR_PHOTO_RING = (232, 233, 228)  # Soft light warm-gray photo ring (#E8E9E4)
+_CV_COLOR_NAME       = (82, 92, 102)    # Cool dark slate gray (#525C66)
+_CV_COLOR_BAR_BG     = (74, 74, 74)     # Solid dark charcoal section bar (#4A4A4A)
+_CV_COLOR_BAR_TEXT   = (255, 255, 255)  # Crisp white section title (#FFFFFF)
+_CV_COLOR_SUBHEAD    = (55, 55, 55)     # Bold sub-headings (#373737)
+_CV_COLOR_BODY       = (70, 70, 70)     # Body text (#464646)
+_CV_COLOR_MUTED      = (102, 102, 102)  # Dates, company names, cert meta (#666666)
+
+
+def _draw_rtl_line(draw: ImageDraw.ImageDraw, right_x: int, y: int, text: str, font, fill, max_w: int = None):
+    """Draw a single right-aligned Arabic/bilingual line anchored at *right_x*."""
+    prep = prepare_arabic_text(text)
+    if not prep:
+        return
+    bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=font)
+    tw = bx1 - bx0
+    if max_w is not None:
+        tw = min(tw, max_w)
+    draw.text((int(round(right_x - tw - bx0)), int(round(y))), prep, fill=fill, font=font)
+
+
+def _draw_ltr_line(draw: ImageDraw.ImageDraw, left_x: int, y: int, text: str, font, fill):
+    """Draw a single left-aligned Arabic/bilingual line anchored at *left_x* (used for opposite-side dates)."""
+    prep = prepare_arabic_text(text)
+    if not prep:
+        return
+    bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=font)
+    draw.text((int(round(left_x - bx0)), int(round(y))), prep, fill=fill, font=font)
+
+
+def _draw_circular_profile_photo(page_img: Image.Image, profile_img_bytes: bytes,
+                                 cx: int, cy: int, ring_d: int, photo_d: int) -> bool:
+    """Draw a crisp antialiased circular profile photo inside a light-gray ring."""
+    if not profile_img_bytes or ring_d < 24 or photo_d < 16:
+        return False
+    try:
+        pimg = Image.open(io.BytesIO(profile_img_bytes))
+        try:
+            pimg = ImageOps.exif_transpose(pimg)
+        except Exception:
+            pass
+        pimg = pimg.convert("RGB")
+        sw, sh = pimg.size
+        if sw <= 0 or sh <= 0:
+            return False
+
+        # Smart square crop: keep head centered and never clip top of head
+        if sh > sw:
+            side = sw
+            top = int(round((sh - side) * 0.18))
+            pimg = pimg.crop((0, top, sw, top + side))
+        elif sw > sh:
+            side = sh
+            left = (sw - side) // 2
+            pimg = pimg.crop((left, 0, left + side, sh))
+
+        pimg = pimg.resize((photo_d, photo_d), Image.LANCZOS)
+
+        # 4x supersampled outer ring for smooth antialiased edge
+        ss = 4
+        ring_layer = Image.new("RGBA", (ring_d * ss, ring_d * ss), (0, 0, 0, 0))
+        r_draw = ImageDraw.Draw(ring_layer)
+        r_draw.ellipse([(0, 0), (ring_d * ss - 1, ring_d * ss - 1)], fill=_CV_COLOR_PHOTO_RING + (255,))
+        ring_layer = ring_layer.resize((ring_d, ring_d), Image.LANCZOS)
+        page_img.paste(ring_layer, (cx - ring_d // 2, cy - ring_d // 2), ring_layer)
+
+        # 4x supersampled circular mask for the portrait
+        mask_hi = Image.new("L", (photo_d * ss, photo_d * ss), 0)
+        m_draw = ImageDraw.Draw(mask_hi)
+        m_draw.ellipse([(0, 0), (photo_d * ss - 1, photo_d * ss - 1)], fill=255)
+        mask = mask_hi.resize((photo_d, photo_d), Image.LANCZOS)
+        page_img.paste(pimg, (cx - photo_d // 2, cy - photo_d // 2), mask)
+        return True
+    except Exception as e:
+        print(f"Error drawing circular profile photo: {e}")
+        return False
+
+
+def _measure_section_bar(title: str, font, bar_w: int, pad_x: int, pad_y: int, draw: ImageDraw.ImageDraw):
+    """Wrap a section bar title and return (lines, bar_height, line_step)."""
+    avail_w = max(40, bar_w - 2 * pad_x)
+    t_lines = wrap_arabic_text(title, font, avail_w, draw) or [title]
+    sample_bbox = draw.textbbox((0, 0), prepare_arabic_text(t_lines[0]), font=font)
+    line_h = max(14, sample_bbox[3] - sample_bbox[1])
+    line_gap = max(4, int(round(line_h * 0.35)))
+    total_text_h = len(t_lines) * line_h + max(0, len(t_lines) - 1) * line_gap
+    bar_h = total_text_h + 2 * pad_y
+    return t_lines, bar_h, line_h, line_gap
+
+
+def _draw_section_bar(draw: ImageDraw.ImageDraw, x0: int, x1: int, y: int,
+                      t_lines: list, bar_h: int, line_h: int, line_gap: int,
+                      font, align: str = 'right', pad_x: int = 16):
+    """Draw a dark charcoal header bar with vertically-centered crisp white Arabic text."""
+    draw.rectangle([(x0, y), (x1, y + bar_h)], fill=_CV_COLOR_BAR_BG)
+    total_text_h = len(t_lines) * line_h + max(0, len(t_lines) - 1) * line_gap
+    cur_y = y + (bar_h - total_text_h) / 2.0
+    cx = (x0 + x1) / 2.0
+    for ln in t_lines:
+        prep = prepare_arabic_text(ln)
+        bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=font)
+        tw = bx1 - bx0
+        th = by1 - by0
+        if align == 'center':
+            tx = cx - tw / 2.0 - bx0
+        else:
+            tx = (x1 - pad_x) - tw - bx0
+        ty = cur_y + (line_h - th) / 2.0 - by0
+        draw.text((int(round(tx)), int(round(ty))), prep, fill=_CV_COLOR_BAR_TEXT, font=font)
+        cur_y += line_h + line_gap
+
+
+def _build_column_blocks(sections, col_left: int, col_right: int, fonts: dict,
+                         sf: float, measure_draw: ImageDraw.ImageDraw, is_sidebar: bool):
+    """Convert structured Arabic sections into atomic, pre-measured drawable blocks.
+
+    Each returned item is ``(height_px, draw_fn)`` where ``draw_fn(draw, y)``
+    renders that block at vertical offset ``y``. Section bars are bundled with
+    their first content block so no header is ever stranded at the bottom of a page.
+    """
+    col_w = max(80, col_right - col_left)
+    bar_font = fonts['bar_side'] if is_sidebar else fonts['bar']
+    sub_font = fonts['side_bold'] if is_sidebar else fonts['subhead']
+    body_font = fonts['side_body'] if is_sidebar else fonts['body']
+    small_font = fonts['small']
+
+    bar_inset = int(round(14 * sf)) if is_sidebar else 0
+    text_pad_x = int(round(15 * sf)) if is_sidebar else int(round(4 * sf))
+    bar_x0 = col_left + bar_inset
+    bar_x1 = col_right - bar_inset
+    text_left = col_left + text_pad_x
+    text_right = col_right - text_pad_x
+    text_w = max(60, text_right - text_left)
+
+    bar_pad_x = int(round(12 * sf)) if is_sidebar else int(round(16 * sf))
+    bar_pad_y = int(round(9 * sf))
+    lh_body = max(16, int(round((24 if is_sidebar else 26) * sf)))
+    lh_sub = max(17, int(round((25 if is_sidebar else 27) * sf)))
+    lh_small = max(15, int(round(22 * sf)))
+    sec_gap = int(round(18 * sf))
+    bar_after_gap = int(round(11 * sf))
+
+    blocks = []  # [(height, draw_fn)]
+
+    def _make_bar_block(title: str, top_gap: int):
+        t_lines, bar_h, line_h, line_gap = _measure_section_bar(
+            title, bar_font, bar_x1 - bar_x0, bar_pad_x, bar_pad_y, measure_draw
+        )
+        total_h = top_gap + bar_h + bar_after_gap
+        align_mode = 'center' if is_sidebar else 'right'
+
+        def _draw(d, y):
+            _draw_section_bar(
+                d, bar_x0, bar_x1, y + top_gap,
+                t_lines, bar_h, line_h, line_gap,
+                bar_font, align=align_mode, pad_x=bar_pad_x,
+            )
+        return total_h, _draw
+
+    def _merge_blocks(b1, b2):
+        h1, f1 = b1
+        h2, f2 = b2
+
+        def _draw(d, y):
+            f1(d, y)
+            f2(d, y + h1)
+        return h1 + h2, _draw
+
+    for sec_idx, sec in enumerate(sections):
+        top_gap = 0 if sec_idx == 0 else sec_gap
+        bar_blk = _make_bar_block(sec['title'], top_gap)
+        sec_items = []  # [(h, draw_fn)]
+
+        kind = sec['kind']
+        if kind == 'paragraph':
+            para_gap = int(round(6 * sf))
+            for p_idx, p in enumerate(sec['paragraphs']):
+                wlines = wrap_arabic_text(p, body_font, text_w, measure_draw)
+                if not wlines:
+                    continue
+                h = len(wlines) * lh_body + (para_gap if p_idx < len(sec['paragraphs']) - 1 else 0)
+
+                def _draw_para(d, y, _wl=wlines):
+                    cy = y
+                    for wl in _wl:
+                        _draw_rtl_line(d, text_right, cy, wl, body_font, _CV_COLOR_BODY, text_w)
+                        cy += lh_body
+                sec_items.append((h, _draw_para))
+
+        elif kind == 'experience':
+            job_gap = int(round(12 * sf))
+            duty_gap = int(round(2 * sf))
+            for j_idx, job in enumerate(sec['jobs']):
+                role = job.get('role', '')
+                company = job.get('company', '')
+                dates = job.get('dates', []) or []
+                duties = job.get('duties', []) or []
+
+                # Measure header block (role + company on right, dates aligned on left)
+                date_col_w = 0
+                if dates:
+                    for dt_s in dates:
+                        bb = measure_draw.textbbox((0, 0), prepare_arabic_text(dt_s), font=small_font)
+                        date_col_w = max(date_col_w, bb[2] - bb[0])
+                    date_col_w = min(date_col_w + int(round(18 * sf)), int(text_w * 0.42))
+
+                role_w = max(80, text_w - date_col_w)
+                role_lines = wrap_arabic_text(role, sub_font, role_w, measure_draw) if role else []
+                comp_lines = wrap_arabic_text(company, body_font, role_w, measure_draw) if company else []
+
+                right_h = len(role_lines) * lh_sub + len(comp_lines) * lh_body
+                left_h = len(dates) * lh_small
+                hdr_h = max(right_h, left_h)
+                if hdr_h > 0:
+                    hdr_h += int(round(4 * sf))
+
+                def _draw_job_hdr(d, y, _rl=role_lines, _cl=comp_lines, _dts=dates, _rw=role_w):
+                    cy_r = y
+                    for rl in _rl:
+                        _draw_rtl_line(d, text_right, cy_r, rl, sub_font, _CV_COLOR_SUBHEAD, _rw)
+                        cy_r += lh_sub
+                    for cl in _cl:
+                        _draw_rtl_line(d, text_right, cy_r, cl, body_font, _CV_COLOR_MUTED, _rw)
+                        cy_r += lh_body
+                    cy_l = y + int(round(2 * sf))
+                    for dt_s in _dts:
+                        _draw_ltr_line(d, text_left, cy_l, dt_s, small_font, _CV_COLOR_MUTED)
+                        cy_l += lh_small
+
+                duty_blocks = []
+                for d_idx, (d_txt, is_bul) in enumerate(duties):
+                    if is_bul:
+                        disp = re.sub(r'^[•\-\*–—]\s*', '', d_txt).strip()
+                        disp = '• ' + disp if disp else ''
+                    else:
+                        disp = d_txt
+                    wlines = wrap_arabic_text(disp, body_font, text_w, measure_draw)
+                    if not wlines:
+                        continue
+                    extra = job_gap if (d_idx == len(duties) - 1 and j_idx < len(sec['jobs']) - 1) else duty_gap
+                    dh = len(wlines) * lh_body + extra
+
+                    def _draw_duty(d, y, _wl=wlines):
+                        cy = y
+                        for wl in _wl:
+                            _draw_rtl_line(d, text_right, cy, wl, body_font, _CV_COLOR_BODY, text_w)
+                            cy += lh_body
+                    duty_blocks.append((dh, _draw_duty))
+
+                if hdr_h > 0 and duty_blocks:
+                    # Keep job header attached to its first duty so header never orphans
+                    sec_items.append(_merge_blocks((hdr_h, _draw_job_hdr), duty_blocks[0]))
+                    sec_items.extend(duty_blocks[1:])
+                elif hdr_h > 0:
+                    extra = job_gap if j_idx < len(sec['jobs']) - 1 else 0
+                    sec_items.append((hdr_h + extra, _draw_job_hdr))
+                else:
+                    sec_items.extend(duty_blocks)
+
+        elif kind == 'education':
+            edu_items = sec['items']
+            row_gap = int(round(12 * sf))
+            if len(edu_items) >= 2 and not is_sidebar:
+                # 2-column grid matching the reference image (RTL: first on right, second on left)
+                half_gap = int(round(24 * sf))
+                half_w = max(80, (text_w - half_gap) // 2)
+                for pair_i in range(0, len(edu_items), 2):
+                    pair = edu_items[pair_i:pair_i + 2]
+                    measured_pair = []
+                    max_col_h = 0
+                    for ed in pair:
+                        ed_lines = []
+                        for li, ln in enumerate(ed.get('lines', [])):
+                            f = sub_font
+                            lh = lh_sub
+                            col = _CV_COLOR_SUBHEAD
+                            wl = wrap_arabic_text(ln, f, half_w, measure_draw)
+                            ed_lines.append((wl, f, lh, col))
+                        yr = ed.get('year', '')
+                        if yr:
+                            wl = wrap_arabic_text(yr, body_font, half_w, measure_draw)
+                            ed_lines.append((wl, body_font, lh_body, _CV_COLOR_MUTED))
+                        ch = sum(len(wl) * lh for wl, _f, lh, _c in ed_lines) + max(0, len(ed_lines) - 1) * int(round(3 * sf))
+                        max_col_h = max(max_col_h, ch)
+                        measured_pair.append(ed_lines)
+                    extra = row_gap if (pair_i + 2 < len(edu_items)) else 0
+
+                    def _draw_edu_pair(d, y, _mp=measured_pair, _hw=half_w, _hg=half_gap):
+                        col_rights = [text_right, text_right - _hw - _hg]
+                        for ci, ed_lines in enumerate(_mp):
+                            rx = col_rights[ci]
+                            cy = y
+                            for wl, f, lh, col in ed_lines:
+                                for ln in wl:
+                                    _draw_rtl_line(d, rx, cy, ln, f, col, _hw)
+                                    cy += lh
+                                cy += int(round(3 * sf))
+                    sec_items.append((max_col_h + extra, _draw_edu_pair))
+            else:
+                for ei, ed in enumerate(edu_items):
+                    ed_lines = []
+                    for ln in ed.get('lines', []):
+                        ed_lines.append((wrap_arabic_text(ln, sub_font, text_w, measure_draw), sub_font, lh_sub, _CV_COLOR_SUBHEAD))
+                    if ed.get('year'):
+                        ed_lines.append((wrap_arabic_text(ed['year'], body_font, text_w, measure_draw), body_font, lh_body, _CV_COLOR_MUTED))
+                    ch = sum(len(wl) * lh for wl, _f, lh, _c in ed_lines) + (row_gap if ei < len(edu_items) - 1 else 0)
+
+                    def _draw_edu_one(d, y, _el=ed_lines):
+                        cy = y
+                        for wl, f, lh, col in _el:
+                            for ln in wl:
+                                _draw_rtl_line(d, text_right, cy, ln, f, col, text_w)
+                                cy += lh
+                    sec_items.append((ch, _draw_edu_one))
+
+        elif kind == 'cards':
+            card_gap = int(round(13 * sf))
+            for ci, card in enumerate(sec['cards']):
+                rows_spec = []
+                for t_ln in card.get('titles', []):
+                    wl = wrap_arabic_text(t_ln, sub_font, text_w, measure_draw)
+                    if wl:
+                        rows_spec.append((wl, sub_font, lh_sub, _CV_COLOR_SUBHEAD))
+                for m_ln in card.get('meta', []):
+                    wl = wrap_arabic_text(m_ln, body_font, text_w, measure_draw)
+                    if wl:
+                        rows_spec.append((wl, body_font, lh_body, _CV_COLOR_MUTED))
+                if not rows_spec:
+                    continue
+                ch = sum(len(wl) * lh for wl, _f, lh, _c in rows_spec) + (card_gap if ci < len(sec['cards']) - 1 else 0)
+
+                def _draw_card(d, y, _rs=rows_spec):
+                    cy = y
+                    for wl, f, lh, col in _rs:
+                        for ln in wl:
+                            _draw_rtl_line(d, text_right, cy, ln, f, col, text_w)
+                            cy += lh
+                sec_items.append((ch, _draw_card))
+
+        else:
+            item_gap = int(round(3 * sf))
+            use_bullets = sec['key'] in ('skills', 'strengths', 'languages', 'hobbies', 'general', 'custom')
+            for ii, it in enumerate(sec['items']):
+                disp = ('• ' + it) if (use_bullets and not it.startswith(('•', '-', '*'))) else it
+                wlines = wrap_arabic_text(disp, body_font, text_w, measure_draw)
+                if not wlines:
+                    continue
+                h = len(wlines) * lh_body + (item_gap if ii < len(sec['items']) - 1 else 0)
+
+                def _draw_item(d, y, _wl=wlines):
+                    cy = y
+                    for wl in _wl:
+                        _draw_rtl_line(d, text_right, cy, wl, body_font, _CV_COLOR_BODY, text_w)
+                        cy += lh_body
+                sec_items.append((h, _draw_item))
+
+        if sec_items:
+            # Bind the section bar with its first item so a bar is never orphaned at page bottom
+            blocks.append(_merge_blocks(bar_blk, sec_items[0]))
+            blocks.extend(sec_items[1:])
+
+    return blocks
+
+
 def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img_bytes=None, left_cm=1.0, right_cm=1.0):
     """
-    Render formatted Arabic text lines on the letterhead background with the
-    candidate photo on the LEFT — paginated over as many background pages as
-    the text needs, so content from every CV page is shown (previously the
-    text was silently cut off at the bottom of the first page).
+    Render formatted Arabic CV on the company letterhead using the two-column
+    RTL corporate template (pale olive-beige sidebar on the RIGHT with circular
+    profile photo, untranslated bold candidate name on the LEFT main column,
+    solid charcoal section bars with crisp white titles, and CONTACT hidden).
 
+    Paginates cleanly over as many letterhead pages as needed.
     Returns: (page_png_bytes_list, pdf_bytes_with_all_pages)
     """
-    # Warn if BiDi libraries are missing on the deployed server — Arabic will
-    # still display right-to-left via fallback, but letter shaping may be lost.
     if not BIDI_AVAILABLE:
         try:
             import streamlit as st
@@ -2318,27 +3385,32 @@ def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, fo
 
     bg_w, bg_h = bg_template.size
 
-    # Detect horizontal line position
+    # Compute safe content area strictly below letterhead header and above footer
     line_y = _detect_horizontal_line_position(bg_template)
+    cm_to_px = max(32.0, bg_w / 21.0)
+    content_left = max(int(round(left_cm * cm_to_px)), int(round(bg_w * 0.03)))
+    content_right = bg_w - max(int(round(right_cm * cm_to_px)), int(round(bg_w * 0.03)))
+    content_w = max(240, content_right - content_left)
+    base_sf = max(0.65, min(2.0, content_w / 1120.0))
 
-    # Calculate optimal content area (safe zone)
-    content_top, content_bottom, content_width, left_margin_px = _calculate_content_area(
-        bg_template, header_px, footer_px, line_y, left_cm, right_cm
-    )
+    content_top = int(header_px)
+    if line_y is not None and line_y < int(bg_h * 0.38):
+        content_top = max(content_top, int(line_y) + int(round(12 * base_sf)))
+    content_top = min(content_top, int(bg_h * 0.42))
+    content_top = max(content_top, int(round(20 * base_sf)))
 
-    title_font, header_font, body_font, small_font = _get_arabic_fonts()
+    bottom_pad = int(round(18 * base_sf))
+    content_bottom = bg_h - int(footer_px) - bottom_pad
+    if content_bottom < content_top + int(round(320 * base_sf)):
+        content_bottom = max(content_top + int(round(320 * base_sf)), bg_h - int(footer_px) - 8)
+    content_bottom = min(content_bottom, bg_h - 6)
 
-    cm_to_px = 59
-    content_left = max(int(left_cm * cm_to_px), 45)
-    content_right = bg_w - max(int(right_cm * cm_to_px), 45)
-    right_x = content_right - 10
-    full_w = right_x - (content_left + 15)
+    # Parse, structure, drop CONTACT, keep candidate name untranslated, translate body to Arabic
+    parsed = parse_cv_for_template(text_lines)
+    cand_name = parsed['name']
+    sidebar_sections = parsed['sidebar']
+    main_sections = parsed['main']
 
-    # Parse and structure semantic sections (all CV pages' text together)
-    cand_name, cand_title, badge_str, doc_sections = parse_and_structure_cv(text_lines)
-
-    # Never silently leave English behind: if every online provider failed
-    # for some lines, tell the user (the manual fallback was used for them).
     _tr_failed = (_LAST_TRANSLATION_STATS or {}).get("failed", 0)
     if _tr_failed:
         try:
@@ -2351,138 +3423,147 @@ def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, fo
         except Exception:
             pass
 
-    # ── Pre-wrap every item so pagination is measured before drawing ─────────
-    # A throwaway draw on a copy is only used for text-width measurement.
+    # Two-column RTL geometry: RIGHT sidebar (#F3F4E0), LEFT main column (letterhead white)
+    sidebar_w = int(round(content_w * 0.305))
+    col_gap = int(round(content_w * 0.026))
+    sidebar_right = content_right
+    sidebar_left = sidebar_right - sidebar_w
+    main_right = sidebar_left - col_gap
+    main_left = content_left
+    main_w = max(120, main_right - main_left)
+
     measure_draw = ImageDraw.Draw(bg_template.copy())
-    wrapped_sections = []  # [(sec_title, [[wrapped line, ...] per item, ...]), ...]
-    for sec_title, items in doc_sections:
-        wrapped_items = []
-        for it in items:
-            s_item = _clean_render_text(it).strip()
-            if not s_item:
-                continue
-            bullet_s = '• ' + s_item if not s_item.startswith(('•', '-', '*', '–', '—')) else s_item
-            wrapped_items.append(wrap_arabic_text(bullet_s, body_font, full_w, measure_draw))
-        wrapped_sections.append((sec_title, wrapped_items))
 
-    line_height_body = 26
-    line_height_header = 36
-    continuation_top = content_top + 15
+    # Header zone (Page 1): circular profile photo in right sidebar + untranslated name in main column
+    has_photo = bool(profile_img_bytes)
+    ring_d = int(round(sidebar_w * 0.66))
+    photo_d = max(24, ring_d - int(round(18 * base_sf)))
+    photo_top = content_top + int(round(20 * base_sf))
+    photo_cx = (sidebar_left + sidebar_right) // 2
+    photo_cy = photo_top + ring_d // 2
 
-    # 1. Candidate Profile Photo on the LEFT (first page only)
-    photo_w = 145
-    photo_h = 165
-    photo_x = content_left + 15
-    photo_y = content_top + 15
-    photo_bottom = photo_y + photo_h
-
-    # ── Pagination state ─────────────────────────────────────────────────────
-    pages = []
-    page_img = bg_template.copy()
-    draw = ImageDraw.Draw(page_img)
-    has_profile_photo = False
-
-    if profile_img_bytes:
-        try:
-            pimg = Image.open(io.BytesIO(profile_img_bytes)).convert("RGB")
-            # Preserve the photo's aspect ratio: scale to fit inside the
-            # 145x165 frame (contain) and center on a neutral canvas instead of
-            # stretching the face to the frame's exact dimensions.
-            src_w, src_h = pimg.size
-            if src_w > 0 and src_h > 0:
-                scale = min(photo_w / float(src_w), photo_h / float(src_h))
-                new_w = max(1, int(round(src_w * scale)))
-                new_h = max(1, int(round(src_h * scale)))
-                pimg = pimg.resize((new_w, new_h), Image.LANCZOS)
-                photo_canvas = Image.new("RGB", (photo_w, photo_h), (246, 247, 249))
-                photo_canvas.paste(pimg, ((photo_w - new_w) // 2, (photo_h - new_h) // 2))
-                pimg = photo_canvas
-            else:
-                pimg = pimg.resize((photo_w, photo_h), Image.LANCZOS)
-            mask = Image.new("L", (photo_w, photo_h), 0)
-            mask_draw = ImageDraw.Draw(mask)
-            mask_draw.rounded_rectangle([(0, 0), (photo_w, photo_h)], radius=12, fill=255)
-            page_img.paste(pimg, (photo_x, photo_y), mask)
-            draw.rounded_rectangle(
-                [(photo_x - 2, photo_y - 2), (photo_x + photo_w + 2, photo_y + photo_h + 2)],
-                radius=14, outline=(24, 52, 94), width=3
-            )
-            has_profile_photo = True
-        except Exception as e:
-            print(f"Error drawing profile photo: {e}")
-            has_profile_photo = False
-
-    # 2. Candidate Header beside photo on the RIGHT (RTL zone, first page only)
-    top_left_limit = photo_x + photo_w + 35
-    top_available_w = right_x - top_left_limit
-    cur_y = photo_y + 10
-
-    # Candidate Name (Bold 30px, Dark Navy)
-    name_prep = prepare_arabic_text(cand_name)
-    bbox = draw.textbbox((0, 0), name_prep, font=title_font)
-    nw = bbox[2] - bbox[0]
-    draw.text((right_x - min(nw, top_available_w), cur_y), name_prep, fill=(24, 52, 94), font=title_font)
-    cur_y += 42
-
-    # Candidate Job Title (Bold 21px, Bronze Gold)
-    title_prep = prepare_arabic_text(cand_title)
-    bbox = draw.textbbox((0, 0), title_prep, font=header_font)
-    tw = bbox[2] - bbox[0]
-    draw.text((right_x - min(tw, top_available_w), cur_y), title_prep, fill=(180, 110, 25), font=header_font)
-    cur_y += 36
-
-    # Personal Badges (14px, Dark Grey)
-    badge_prep = prepare_arabic_text(badge_str)
-    bbox = draw.textbbox((0, 0), badge_prep, font=small_font)
-    bw = bbox[2] - bbox[0]
-    draw.text((right_x - min(bw, top_available_w), cur_y), badge_prep, fill=(80, 80, 80), font=small_font)
-    cur_y += 30
-
-    # 3. Main Body Sections start STRICTLY BELOW the photo
-    if has_profile_photo:
-        cur_y = max(cur_y + 15, photo_bottom + 30)
+    if has_photo:
+        header_zone_bottom = photo_top + ring_d + int(round(22 * base_sf))
     else:
-        cur_y += 25
+        header_zone_bottom = content_top + int(round(96 * base_sf))
 
-    def _start_new_page():
-        """Finish the current page and open a fresh letterhead page below its header."""
-        nonlocal page_img, draw, cur_y
-        pages.append(page_img)
+    page1_body_h = max(160, content_bottom - header_zone_bottom - int(round(12 * base_sf)))
+
+    # Auto-fit typography scale so a 1-page CV that barely overflows fits cleanly on 1 page
+    chosen_sf = base_sf
+    chosen_fonts = None
+    sidebar_blocks = []
+    main_blocks = []
+
+    for mult in (1.0, 0.93, 0.87, 0.81):
+        trial_sf = base_sf * mult
+        trial_fonts = _get_cv_template_fonts(trial_sf)
+        sb = _build_column_blocks(
+            sidebar_sections, sidebar_left, sidebar_right, trial_fonts,
+            trial_sf, measure_draw, is_sidebar=True,
+        )
+        mb = _build_column_blocks(
+            main_sections, main_left, main_right, trial_fonts,
+            trial_sf, measure_draw, is_sidebar=False,
+        )
+        sb_h = sum(h for h, _ in sb)
+        mb_h = sum(h for h, _ in mb)
+        peak_h = max(sb_h, mb_h)
+        if mult == 1.0:
+            chosen_sf, chosen_fonts, sidebar_blocks, main_blocks = trial_sf, trial_fonts, sb, mb
+            if peak_h <= page1_body_h or peak_h > page1_body_h * 1.38:
+                # Either fits comfortably on page 1 at 100%, or is genuinely multi-page
+                break
+        else:
+            if peak_h <= page1_body_h:
+                chosen_sf, chosen_fonts, sidebar_blocks, main_blocks = trial_sf, trial_fonts, sb, mb
+                break
+            if mult == 0.81 and peak_h <= page1_body_h * 1.08:
+                chosen_sf, chosen_fonts, sidebar_blocks, main_blocks = trial_sf, trial_fonts, sb, mb
+
+    # ── Render pages (independent two-column pagination) ─────────────────────
+    pages = []
+    sb_idx = 0
+    mb_idx = 0
+    page_num = 0
+    max_pages = 20
+
+    while page_num < max_pages and (page_num == 0 or sb_idx < len(sidebar_blocks) or mb_idx < len(main_blocks)):
         page_img = bg_template.copy()
         draw = ImageDraw.Draw(page_img)
-        cur_y = continuation_top
 
-    def _draw_section_header(sec_title):
-        nonlocal cur_y
-        # Never strand a header at the very bottom with no body line under it:
-        # move header + at least one line to the next page (unless we're at a
-        # fresh page top, where drawing anyway avoids an infinite loop).
-        if cur_y > continuation_top and cur_y + line_height_header + line_height_body > content_bottom:
-            _start_new_page()
-        prep_hdr = prepare_arabic_text(sec_title)
-        bbox = draw.textbbox((0, 0), prep_hdr, font=header_font)
-        hw = bbox[2] - bbox[0]
-        draw.text((right_x - min(hw, full_w), cur_y), prep_hdr, fill=(24, 52, 94), font=header_font)
-        draw.line([(content_left + 15, cur_y + 26), (right_x, cur_y + 26)], fill=(195, 215, 235), width=2)
-        cur_y += line_height_header
+        # Paint consistent full-height pale olive-beige sidebar on the RIGHT of every page
+        draw.rectangle(
+            [(sidebar_left, content_top), (sidebar_right, content_bottom)],
+            fill=_CV_COLOR_SIDEBAR_BG,
+        )
 
-    for sec_title, wrapped_items in wrapped_sections:
-        _draw_section_header(sec_title)
+        if page_num == 0:
+            # 1. Circular Profile Photo at top of RIGHT sidebar
+            photo_drawn = False
+            if has_photo:
+                photo_drawn = _draw_circular_profile_photo(
+                    page_img, profile_img_bytes, photo_cx, photo_cy, ring_d, photo_d
+                )
+            cur_header_bottom = header_zone_bottom if (photo_drawn or not has_photo) else (content_top + int(round(96 * base_sf)))
 
-        # Draw items, flowing onto new letterhead pages when a page fills up
-        for wrapped in wrapped_items:
-            for wline in wrapped:
-                if cur_y > continuation_top and cur_y + line_height_body > content_bottom:
-                    _start_new_page()
-                prep_line = prepare_arabic_text(wline)
-                bbox = draw.textbbox((0, 0), prep_line, font=body_font)
-                lw = bbox[2] - bbox[0]
-                draw.text((right_x - min(lw, full_w), cur_y), prep_line, fill=(35, 35, 35), font=body_font)
-                cur_y += line_height_body
-            cur_y += 3
-        cur_y += 8
+            # 2. Candidate Name (UNTRANSLATED) at top of LEFT main column, aligned beside photo
+            name_max_px = int(round(46 * chosen_sf))
+            name_font = _fit_single_line_font(
+                cand_name, chosen_fonts.get('bold_path'), max(100, main_w - int(round(8 * chosen_sf))),
+                draw, max_px=name_max_px, min_px=max(18, int(round(22 * chosen_sf))),
+            )
+            name_lines = wrap_arabic_text(cand_name, name_font, max(100, main_w - int(round(8 * chosen_sf))), draw) or [cand_name]
+            name_line_heights = []
+            for nl in name_lines:
+                bb = draw.textbbox((0, 0), prepare_arabic_text(nl), font=name_font)
+                name_line_heights.append((bb[3] - bb[1], bb[1]))
+            name_gap = int(round(8 * chosen_sf))
+            total_name_h = sum(h for h, _ in name_line_heights) + max(0, len(name_lines) - 1) * name_gap
+            name_y = content_top + max(8, int(round((cur_header_bottom - content_top - total_name_h) / 2.0)))
+            for nl, (nl_h, nl_y0) in zip(name_lines, name_line_heights):
+                prep = prepare_arabic_text(nl)
+                bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=name_font)
+                tw = bx1 - bx0
+                tx = main_right - tw - bx0
+                ty = name_y - nl_y0
+                draw.text((int(round(tx)), int(round(ty))), prep, fill=_CV_COLOR_NAME, font=name_font)
+                name_y += nl_h + name_gap
 
-    pages.append(page_img)
+            col_start_y = cur_header_bottom
+        else:
+            col_start_y = content_top + int(round(10 * chosen_sf))
+
+        # 3. Fill RIGHT sidebar on this page
+        y_sb = col_start_y
+        sb_drawn_here = 0
+        while sb_idx < len(sidebar_blocks):
+            bh, bfn = sidebar_blocks[sb_idx]
+            if sb_drawn_here > 0 and (y_sb + bh) > content_bottom:
+                break
+            bfn(draw, y_sb)
+            y_sb += bh
+            sb_idx += 1
+            sb_drawn_here += 1
+
+        # 4. Fill LEFT main column on this page
+        y_mb = col_start_y
+        mb_drawn_here = 0
+        while mb_idx < len(main_blocks):
+            bh, bfn = main_blocks[mb_idx]
+            if mb_drawn_here > 0 and (y_mb + bh) > content_bottom:
+                break
+            bfn(draw, y_mb)
+            y_mb += bh
+            mb_idx += 1
+            mb_drawn_here += 1
+
+        pages.append(page_img)
+        page_num += 1
+
+        # Safety guard against infinite loop if a single block cannot advance
+        if sb_drawn_here == 0 and mb_drawn_here == 0:
+            break
 
     png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(pages)
     return png_list, pdf_bytes
@@ -2664,21 +3745,24 @@ def _render_merge_section(is_ar: bool):
                 # 1. Extract text lines (handles both PDF direct extraction and OCR)
                 raw_lines = extract_cv_text_lines(cv_bytes, is_pdf=cv_is_pdf)
 
-                # 2. Privacy cleaning: strip phone numbers and emails
+                # 2. Privacy cleaning: strip phone numbers and emails (preserve CONTACT heading marker so the entire CONTACT section is dropped)
                 cleaned_lines = []
                 total_phones = 0
                 total_emails = 0
                 for line in raw_lines:
+                    det_sec = _detect_cv_section(line)
                     cl, p, e, _ = remove_emails_and_phones_from_text(line)
                     total_phones += len(p)
                     total_emails += len(e)
-                    if cl.strip():
+                    if det_sec is not None and det_sec[0] == 'contact':
+                        cleaned_lines.append("CONTACT")
+                    elif cl.strip():
                         cleaned_lines.append(cl)
 
                 # 3. Extract candidate profile photo (from PDF objects or image crop)
                 profile_img = _extract_profile_image(cv_bytes, is_pdf=cv_is_pdf)
 
-                # 4. Render onto letterhead background (photo on LEFT, formatted Arabic on RIGHT)
+                # 4. Render onto letterhead background (RTL two-column corporate Arabic template)
                 #    Paginated: text from ALL CV pages flows over as many letterhead pages as needed.
                 extracted_page_pngs, merged_pdf_bytes = _render_text_on_background_pages(
                     cleaned_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img,
