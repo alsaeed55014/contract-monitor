@@ -74,7 +74,37 @@ IMAGE_EXTS = ["jpg", "jpeg", "png", "webp", "bmp", "tiff", "jfif"]
 DOC_EXTS = ["doc", "docx"]
 
 # --- Patterns for Sensitive Data Detection ---
-EMAIL_PATTERN = r'[a-zA-Z0-9._%+\u200b-]+@[a-zA-Z0-9.\u200b-]+\.[a-zA-Z]{2,}'
+# Tolerates OCR quirks around '@' / '.' and invisible bidi marks in emails.
+_EMAIL_BODY_PATTERN = (
+    r'[A-Za-z0-9._%+\u200b-\u200f-]+[ \t]*@[ \t]*'
+    r'[A-Za-z0-9\u200b-\u200f-]+(?:[ \t]*\.[ \t]*|[ \t]+)[A-Za-z]{2,}'
+)
+EMAIL_PATTERN = _EMAIL_BODY_PATTERN
+_EMAIL_SEARCH_RE = re.compile(_EMAIL_BODY_PATTERN, re.IGNORECASE)
+
+_OCR_INVISIBLE_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
+
+
+def _strip_ocr_invisible(text):
+    """Remove bidi/zero-width characters that break contact-pattern matching."""
+    return _OCR_INVISIBLE_RE.sub('', str(text or ''))
+
+
+def _find_emails_in_text(text):
+    """Return all email addresses in *text*, tolerating OCR spacing/bidi marks."""
+    clean = _strip_ocr_invisible(text)
+    return [m.group(0) for m in _EMAIL_SEARCH_RE.finditer(clean)]
+
+
+def _find_phones_in_text(text):
+    """Return all phone numbers in *text* using the shared OCR-friendly patterns."""
+    clean = _strip_ocr_invisible(text)
+    found = []
+    for pattern in PHONE_PATTERNS:
+        for match in re.findall(pattern, clean):
+            if match not in found:
+                found.append(match)
+    return found
 
 PHONE_PATTERNS = [
     # International with country code: +966547125873, +966 54 712 5873, +63 9...
@@ -761,6 +791,163 @@ def _get_arabic_fonts():
     return title_font, header_font, body_font, small_font
 
 
+def _detect_face_skin_box(pil_img):
+    """Locate the main face on a CV page using a skin-colour mask.
+
+    Returns ``((fx1, fy1, fx2, fy2), head_w, head_cx)`` or ``None`` when no
+    plausible face region exists. Only the upper part of the skin component is
+    used to estimate the head width/centre so neck, shoulders and arms do not
+    skew the photo crop.
+    """
+    try:
+        arr = np.array(pil_img.convert("RGB")).astype(np.float32)
+        h, w = arr.shape[:2]
+        if w < 40 or h < 40:
+            return None
+        R, G, B = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        mx = np.maximum(np.maximum(R, G), B)
+        mn = np.minimum(np.minimum(R, G), B)
+        Cr = 128.0 + 0.5 * R - 0.4187 * G - 0.0813 * B
+        Cb = 128.0 - 0.1687 * R - 0.3313 * G + 0.5 * B
+        skin = (
+            (R > 95) & (G > 40) & (B > 20) & ((mx - mn) > 15) &
+            (np.abs(R - G) > 15) & (R > G) & (R > B) &
+            (Cr >= 133) & (Cr <= 180) & (Cb >= 77) & (Cb <= 130)
+        )
+        # Faces on CVs are in the upper half of the page.
+        skin[int(h * 0.62):, :] = False
+        if float(skin.mean()) < 0.00015:
+            return None
+        bs = max(6, min(10, w // 100))
+        gh, gw = h // bs, w // bs
+        if gh < 4 or gw < 4:
+            return None
+        dens = skin[:gh * bs, :gw * bs].reshape(gh, bs, gw, bs).mean(axis=(1, 3))
+        active = dens > 0.22
+        seen = np.zeros_like(active)
+        best = None
+        for y in range(gh):
+            for x in range(gw):
+                if not active[y, x] or seen[y, x]:
+                    continue
+                stack = [(y, x)]
+                seen[y, x] = True
+                minx = maxx = x
+                miny = maxy = y
+                n = 0
+                while stack:
+                    cy, cx = stack.pop()
+                    n += 1
+                    if cx < minx:
+                        minx = cx
+                    if cx > maxx:
+                        maxx = cx
+                    if cy < miny:
+                        miny = cy
+                    if cy > maxy:
+                        maxy = cy
+                    for dy in (-1, 0, 1):
+                        ny = cy + dy
+                        if ny < 0 or ny >= gh:
+                            continue
+                        for dx in (-1, 0, 1):
+                            nx = cx + dx
+                            if nx < 0 or nx >= gw:
+                                continue
+                            if active[ny, nx] and not seen[ny, nx]:
+                                seen[ny, nx] = True
+                                stack.append((ny, nx))
+                bw = (maxx - minx + 1) * bs
+                bh = (maxy - miny + 1) * bs
+                if bw < max(24, w * 0.03) or bh < max(30, h * 0.035):
+                    continue
+                aspect = bw / float(bh)
+                if not (0.35 <= aspect <= 2.2):
+                    continue
+                if (maxy + 1) * bs > h * 0.68:
+                    continue
+                area = n * bs * bs
+                if best is None or area > best[0]:
+                    best = (area, minx * bs, miny * bs, (maxx + 1) * bs, (maxy + 1) * bs)
+        if best is None:
+            return None
+        _, fx1, fy1, fx2, fy2 = best
+        sub = skin[fy1:fy2, fx1:fx2]
+        comp_h = max(1, sub.shape[0])
+        widths = []
+        centers = []
+        top_rows = sub[:max(1, int(comp_h * 0.4))]
+        for r in range(top_rows.shape[0]):
+            xs = np.where(top_rows[r])[0]
+            if len(xs) >= 3:
+                widths.append(int(xs.max() - xs.min() + 1))
+                centers.append((float(xs.min()) + float(xs.max())) / 2.0 + fx1)
+        if widths:
+            head_w = float(np.percentile(widths, 85))
+            head_cx = float(np.median(centers))
+        else:
+            head_w = max(1.0, (fx2 - fx1) * 0.55)
+            head_cx = (fx1 + fx2) / 2.0
+        return (fx1, fy1, fx2, fy2), head_w, head_cx
+    except Exception:
+        return None
+
+
+def _photo_box_around_face(pil_img, face_info):
+    """Expand a detected face into the rectangular CV photo surrounding it."""
+    try:
+        face_box, head_w, head_cx = face_info
+        fx1, fy1, fx2, fy2 = face_box
+        w, h = pil_img.size
+        comp_h = max(1, fy2 - fy1)
+        box_w = int(round(head_w * 3.0))
+        box_w = max(box_w, int((fx2 - fx1) * 1.6), 40)
+        box_w = min(box_w, int(w * 0.55))
+        x_left = int(round(head_cx - box_w / 2.0))
+        x_left = max(0, min(x_left, max(0, w - box_w)))
+        x_right = min(w, x_left + box_w)
+        if x_right - x_left < 30:
+            return None
+
+        mid_y = int((fy1 + fy2) / 2)
+        top_limit = max(0, fy1 - int(max(comp_h, head_w) * 1.4))
+        bottom_limit = min(h - 1, fy2 + int(max(comp_h, head_w) * 1.4))
+        top = max(0, int(fy1 - head_w * 0.65))
+        bottom = min(h, int(fy2 + head_w * 0.65))
+        try:
+            gray = np.array(pil_img.convert("L")).astype(np.float32)
+            row_std = gray[:, x_left:x_right].std(axis=1)
+            thr = 10.0
+            if 0 <= mid_y < h:
+                t = mid_y
+                while t > top_limit and row_std[t - 1] > thr:
+                    t -= 1
+                b = mid_y
+                while b < bottom_limit and row_std[b + 1] > thr:
+                    b += 1
+                if (b + 1 - t) >= comp_h * 0.55:
+                    top, bottom = t, min(h, b + 1)
+        except Exception:
+            pass
+
+        if bottom <= top or (bottom - top) < max(30, comp_h * 0.55):
+            top = max(0, int(fy1 - head_w * 0.65))
+            bottom = min(h, int(fy2 + head_w * 0.65))
+        if bottom <= top:
+            return None
+        aspect = (x_right - x_left) / float(bottom - top)
+        if not (0.4 <= aspect <= 2.4):
+            target_h = int(round((x_right - x_left) / 0.9))
+            cy = int((fy1 + fy2) / 2)
+            top = max(0, min(top, cy - target_h // 2))
+            bottom = min(h, top + target_h)
+        if bottom - top < 30:
+            return None
+        return (x_left, int(top), x_right, int(bottom))
+    except Exception:
+        return None
+
+
 def _extract_profile_image(cv_bytes, is_pdf=False):
     """
     Extract profile picture from CV (PDF or Image).
@@ -768,8 +955,8 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
 
     For scanned CV PDFs the whole page is often a single embedded raster image;
     such full-page scans must NOT be mistaken for the profile photo. Embedded
-    photo-only images (Word/designed CVs) are used first, then the top-left /
-    top-right / top-center photo region of the first pages is detected.
+    photo-only images (Word/designed CVs) are used first, then the profile photo
+    is located around the detected face on the first pages/frames.
     """
     # 1. If PDF, inspect embedded image objects first (profile photo is on page 1)
     if is_pdf and FITZ_AVAILABLE:
@@ -829,7 +1016,7 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
             if doc is not None and not doc.is_closed:
                 doc.close()
 
-    # 2. Render PDF page(s) to image or load image directly, then detect photo region
+    # 2. Render PDF page(s) / image frames and locate the photo around the face
     try:
         if is_pdf and FITZ_AVAILABLE:
             doc = fitz.open(stream=cv_bytes, filetype="pdf")
@@ -839,13 +1026,28 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
             finally:
                 doc.close()
         else:
-            page_images = [_image_all_frames(cv_bytes)[0]
-                           if _image_frame_count(cv_bytes) > 0
-                           else Image.open(io.BytesIO(cv_bytes)).convert("RGB")]
+            page_images = [im.convert("RGB") for im in _image_all_frames(cv_bytes)[:2]]
     except Exception as e:
         print(f"Error in image profile extraction: {e}")
         return None
 
+    # 2a. Preferred: detect the face and crop the rectangular photo around it
+    # (works regardless of whether the photo sits on a coloured sidebar or a
+    # plain white page, and never grabs nearby header text).
+    for pil_img in page_images:
+        try:
+            face_info = _detect_face_skin_box(pil_img)
+            if not face_info:
+                continue
+            box = _photo_box_around_face(pil_img, face_info)
+            if box:
+                out = io.BytesIO()
+                pil_img.crop(box).save(out, format="PNG")
+                return out.getvalue()
+        except Exception as e:
+            print(f"Error detecting face photo region: {e}")
+
+    # 2b. Fallback: variance-based region detection (e.g. greyscale photos)
     best_overall = None
     best_overall_area = 0
     for pil_img in page_images:
@@ -910,6 +1112,8 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
                     aspect = bw / float(bh)
                     # A portrait / square-ish photo, never a full-width text band
                     if not (0.45 <= aspect <= 2.2):
+                        continue
+                    if bh > h * 0.55 or bw > w * 0.65:
                         continue
                     area = bw * bh
                     if area > best_overall_area:
@@ -1599,7 +1803,15 @@ _CV_FORBIDDEN_NAME_WORDS = {
     'high', 'school', 'work', 'experience', 'experiences', 'education', 'profile', 'summary',
     'information', 'duties', 'responsibilities', 'applicant', 'objective', 'declaration',
     'hobbies', 'languages', 'language', 'personal', 'additional', 'marksheet', 'passport',
-    'certificate', 'strengths', 'srengths', 'mobile', 'email', 'phone',
+    'certificate', 'strengths', 'srengths', 'mobile', 'email', 'phone', 'contact',
+    'address', 'references', 'reference', 'nationality', 'religion', 'birth', 'date',
+    'status', 'gender', 'visa', 'iqama', 'male', 'female', 'single', 'married',
+    # Common countries/cities/nationalities/languages that appear in sidebars near names
+    'saudi', 'arabia', 'emirates', 'filipino', 'philippines', 'india', 'indian',
+    'pakistan', 'bangladesh', 'nepal', 'egypt', 'jordan', 'syria', 'yemen', 'sudan',
+    'indonesia', 'malaysia', 'jeddah', 'riyadh', 'makkah', 'mecca', 'dammam', 'medina',
+    'dubai', 'sharjah', 'qatar', 'kuwait', 'bahrain', 'english', 'arabic', 'french',
+    'german', 'spanish', 'urdu', 'hindi', 'tagalog',
 }
 
 
@@ -1788,8 +2000,10 @@ def parse_and_structure_cv(raw_lines):
         cleaned.append(s)
 
     # ── Detect candidate name (first plausible name near the top) ───────────
+    # Sidebar headings/nationalities/languages are filtered via forbidden words,
+    # so the first remaining plausible line is the actual candidate name.
     cand_name = ''
-    for l in cleaned[:15]:
+    for l in cleaned[:25]:
         if _detect_cv_section(l) is not None:
             continue
         if _is_plausible_name_line(l):
@@ -2567,7 +2781,7 @@ def _load_image_clean(img_bytes):
 
 def remove_emails_and_phones_from_text(text):
     """Remove emails, phone numbers, and their labels from text."""
-    cleaned = text
+    cleaned = _strip_ocr_invisible(text)
     phones_found = []
     emails_found = []
     labels_found = []
@@ -2580,18 +2794,13 @@ def remove_emails_and_phones_from_text(text):
                 labels_found.append(match)
             cleaned = cleaned.replace(match, "")
 
-    # Find and remove emails
-    emails_found = re.findall(EMAIL_PATTERN, cleaned)
+    # Find and remove emails (tolerant of OCR spacing/variants)
+    emails_found = _find_emails_in_text(cleaned)
     for email in sorted(set(emails_found), key=len, reverse=True):
         cleaned = cleaned.replace(email, "[EMAIL REMOVED]")
 
     # Find and remove phones (longest matches first)
-    all_phones = []
-    for pattern in PHONE_PATTERNS:
-        matches = re.findall(pattern, cleaned)
-        for match in matches:
-            if match not in all_phones:
-                all_phones.append(match)
+    all_phones = _find_phones_in_text(cleaned)
     for phone in sorted(set(all_phones), key=len, reverse=True):
         if phone not in phones_found:
             phones_found.append(phone)
@@ -2599,14 +2808,15 @@ def remove_emails_and_phones_from_text(text):
 
     return cleaned, phones_found, emails_found, labels_found
 
-def _detect_sensitive_boxes_from_ocr_words(boxes):
+def _detect_sensitive_boxes_from_ocr_words(boxes, known_phones=None, known_emails=None, manual_kw=""):
     """
     Detect sensitive bounding boxes (emails, phones, labels) from OCR word boxes.
-    Same logic as the image-cleaning path. Returns (sensitive_boxes, phones_found, emails_found).
+    Returns (sensitive_boxes, phones_found, emails_found).
+    Tolerates OCR-spaced emails (e.g. "name@gmail com") and bidi marks.
     """
     sensitive_boxes = []
-    phones_found = []
-    emails_found = []
+    phones_found = list(known_phones or [])
+    emails_found = list(known_emails or [])
     labels_found = []
 
     # ── Pass 1: Line-level detection ──
@@ -2618,21 +2828,23 @@ def _detect_sensitive_boxes_from_ocr_words(boxes):
 
     line_has_sensitive = set()
     for line_text, line_words in line_to_words.items():
-        # Email on line
-        if re.findall(EMAIL_PATTERN, line_text):
+        clean_line = _strip_ocr_invisible(line_text)
+        # Email on line (including OCR variants where '.' became a space)
+        line_emails = _find_emails_in_text(clean_line)
+        loose_at_email = bool(re.search(r'[A-Za-z0-9]@[A-Za-z0-9]', clean_line))
+        if line_emails or loose_at_email:
             line_has_sensitive.add(line_text)
-            for em in re.findall(EMAIL_PATTERN, line_text):
+            for em in line_emails:
                 if em not in emails_found:
                     emails_found.append(em)
             continue
         # Phone on line
-        for pat in PHONE_PATTERNS:
-            if re.findall(pat, line_text):
-                line_has_sensitive.add(line_text)
-                for ph in re.findall(pat, line_text):
-                    if ph not in phones_found:
-                        phones_found.append(ph)
-                break
+        line_phones = _find_phones_in_text(clean_line)
+        if line_phones:
+            line_has_sensitive.add(line_text)
+            for ph in line_phones:
+                if ph not in phones_found:
+                    phones_found.append(ph)
 
     # Mark ALL words on sensitive lines for redaction
     for w in boxes:
@@ -2644,7 +2856,16 @@ def _detect_sensitive_boxes_from_ocr_words(boxes):
     for w in boxes:
         if w in sensitive_boxes:
             continue
-        txt = w.get('text', '').strip()
+        txt = _strip_ocr_invisible(w.get('text', '')).strip()
+
+        # Check email fragment by '@'
+        if '@' in txt and (re.search(r'[A-Za-z0-9]@[A-Za-z0-9]', txt) or _find_emails_in_text(txt)):
+            if w not in sensitive_boxes:
+                sensitive_boxes.append(w)
+            for em in _find_emails_in_text(txt):
+                if em not in emails_found:
+                    emails_found.append(em)
+            continue
 
         # Check phone by digit sequence (fallback for fragmented OCR)
         txt_digits = re.sub(r'\D', '', txt)
@@ -2652,7 +2873,8 @@ def _detect_sensitive_boxes_from_ocr_words(boxes):
             for kp in phones_found:
                 kp_digits = re.sub(r'\D', '', kp)
                 if kp_digits and (kp_digits in txt_digits or txt_digits in kp_digits):
-                    sensitive_boxes.append(w)
+                    if w not in sensitive_boxes:
+                        sensitive_boxes.append(w)
                     break
         if w in sensitive_boxes:
             continue
@@ -2664,15 +2886,30 @@ def _detect_sensitive_boxes_from_ocr_words(boxes):
                 labels_found.append(txt)
                 break
 
+    # ── Manual keywords from the UI ──
+    manual_keywords = [k.strip() for k in re.split(r'[,\s]+', (manual_kw or "").strip()) if k.strip()]
+    for kw in manual_keywords:
+        low = kw.lower()
+        for w in boxes:
+            if low in w.get('text', '').lower() or low in w.get('line', '').lower():
+                if w not in sensitive_boxes:
+                    sensitive_boxes.append(w)
+                if any(ch.isdigit() for ch in kw):
+                    if kw not in phones_found:
+                        phones_found.append(kw)
+                elif '@' in kw:
+                    if kw not in emails_found:
+                        emails_found.append(kw)
+
     # ── Pass 3: Fallback ──
     if not sensitive_boxes and (phones_found or emails_found):
         for w in boxes:
-            txt = w.get('text', '').strip()
-            line = w.get('line', '').strip()
+            txt = _strip_ocr_invisible(w.get('text', '')).strip()
+            line = _strip_ocr_invisible(w.get('line', '')).strip()
             combined = (txt + ' ' + line).strip()
 
             # Any box containing '@' → likely part of an email
-            if '@' in combined:
+            if '@' in combined or _find_emails_in_text(combined):
                 if w not in sensitive_boxes:
                     sensitive_boxes.append(w)
                 continue
@@ -2759,7 +2996,7 @@ def clean_pdf_preserve_format(pdf_bytes):
                     span_bbox = span.get("bbox", None)
 
                     # ── Emails: aggressive — if ANY span in the line has '@', redact the whole line ──
-                    has_email = ("@" in span_text) or bool(re.findall(EMAIL_PATTERN, span_text))
+                    has_email = ("@" in span_text) or bool(_find_emails_in_text(span_text))
                     if has_email:
                         # Prefer span bbox, fallback to line bbox
                         rect_bbox = span_bbox if span_bbox else line_bbox
@@ -2777,9 +3014,7 @@ def clean_pdf_preserve_format(pdf_bytes):
 
                     # ── Phones ── (only if this span/line is not an email line)
                     if not line_has_email:
-                        phones_in_span = []
-                        for pattern in PHONE_PATTERNS:
-                            phones_in_span.extend(re.findall(pattern, span_text))
+                        phones_in_span = _find_phones_in_text(span_text)
                         for phone in sorted(set(phones_in_span), key=len, reverse=True):
                             instances = page.search_for(phone)
                             if instances:
@@ -3065,14 +3300,19 @@ def _get_tesseract_langs(pyt):
 
 
 def _crop_ocr_whitespace(img):
-    """Crop wide white scan borders around an embedded document photo to help OCR."""
+    """Crop wide white scan borders around an embedded document photo to help OCR.
+
+    Returns ``(cropped_image, offset_x, offset_y)`` so word boxes reported by
+    Tesseract can be mapped back to the original image coordinates (needed for
+    redaction rectangles).
+    """
     try:
         arr = np.array(img.convert("L"))
         mask = arr < 240
         rows = np.where(mask.any(axis=1))[0]
         cols = np.where(mask.any(axis=0))[0]
         if len(rows) == 0 or len(cols) == 0:
-            return img
+            return img, 0, 0
         y0, y1 = int(rows[0]), int(rows[-1]) + 1
         x0, x1 = int(cols[0]), int(cols[-1]) + 1
         if (y1 - y0) < img.height * 0.92 or (x1 - x0) < img.width * 0.92:
@@ -3082,10 +3322,10 @@ def _crop_ocr_whitespace(img):
             x1 = min(img.width, x1 + pad)
             y1 = min(img.height, y1 + pad)
             if (x1 - x0) >= 60 and (y1 - y0) >= 60:
-                return img.crop((x0, y0, x1, y1))
+                return img.crop((x0, y0, x1, y1)), x0, y0
     except Exception:
         pass
-    return img
+    return img, 0, 0
 
 
 _OCR_COMMON_WORDS = frozenset("""
@@ -3143,6 +3383,10 @@ def _ocr_line_is_plausible(line_text, avg_conf):
     alnum = sum(1 for c in s if c.isalnum())
     if alnum < 2:
         return False
+    # Never discard an email line due to low OCR confidence: misread digits in
+    # the local part still carry an '@' and must reach the redaction stage.
+    if '@' in s and _find_emails_in_text(s):
+        return True
     arabic_n = sum(1 for c in s if '\u0600' <= c <= '\u06FF')
     if arabic_n >= 2:
         if avg_conf >= 48:
@@ -3205,7 +3449,24 @@ def _ocr_pytesseract(img_bytes):
     except Exception:
         return None
 
-    work_img = _crop_ocr_whitespace(img)
+    cropped_img, crop_off_x, crop_off_y = _crop_ocr_whitespace(img)
+    work_img = cropped_img
+    ocr_scale = 1.0
+    try:
+        cw, ch = cropped_img.size
+        if cw > 0 and ch > 0 and cw < 1400:
+            scale = 2.0
+            if cw * ch * scale * scale > 14_000_000:
+                scale = max(1.0, (14_000_000.0 / float(cw * ch)) ** 0.5)
+            if scale > 1.05:
+                resample = getattr(Image, "Resampling", Image).LANCZOS
+                new_w = max(1, int(round(cw * scale)))
+                new_h = max(1, int(round(ch * scale)))
+                work_img = cropped_img.resize((new_w, new_h), resample)
+                ocr_scale = new_w / float(cw)
+    except Exception:
+        work_img = cropped_img
+        ocr_scale = 1.0
     langs = _get_tesseract_langs(pyt)
     if 'ara' in langs and 'eng' in langs:
         # English-first keeps Latin text/certificates crisp while Arabic script
@@ -3268,12 +3529,22 @@ def _ocr_pytesseract(img_bytes):
             conf_val = float(data['conf'][i])
         except Exception:
             conf_val = -1.0
+        # Map word box from the (possibly upscaled + whitespace-cropped) OCR
+        # image back to original input-image pixel coordinates.
+        raw_left = int(data['left'][i])
+        raw_top = int(data['top'][i])
+        raw_w = int(data['width'][i])
+        raw_h = int(data['height'][i])
+        mapped_left = int(round(raw_left / ocr_scale)) + crop_off_x
+        mapped_top = int(round(raw_top / ocr_scale)) + crop_off_y
+        mapped_right = int(round((raw_left + raw_w) / ocr_scale)) + crop_off_x
+        mapped_bottom = int(round((raw_top + raw_h) / ocr_scale)) + crop_off_y
         line_groups[key].append({
             'text': t_word,
-            'left': int(data['left'][i]),
-            'top': int(data['top'][i]),
-            'width': int(data['width'][i]),
-            'height': int(data['height'][i]),
+            'left': mapped_left,
+            'top': mapped_top,
+            'width': max(1, mapped_right - mapped_left),
+            'height': max(1, mapped_bottom - mapped_top),
             'conf': conf_val,
         })
 
@@ -3801,105 +4072,12 @@ def render_cv_privacy_cleaner_content():
                             known_phones = st.session_state.get('cv_detected_phones', [])
                             known_emails = st.session_state.get('cv_detected_emails', [])
 
-                            sensitive_boxes = []
-                            phones_found = list(known_phones)
-                            emails_found = list(known_emails)
-                            labels_found = []
-
-                            # ── Pass 1: Line-level detection ──
-                            # Phone numbers and emails are often split across multiple OCR words
-                            # (e.g. "+966 554 978 543" → separate words). Group by line and redact
-                            # ALL words on any line that contains a phone/email pattern.
-                            line_to_words = {}
-                            for w in boxes:
-                                line_key = w.get('line', '').strip()
-                                if line_key:
-                                    line_to_words.setdefault(line_key, []).append(w)
-
-                            line_has_sensitive = set()
-                            for line_text, line_words in line_to_words.items():
-                                # Email on line
-                                if re.findall(EMAIL_PATTERN, line_text):
-                                    line_has_sensitive.add(line_text)
-                                    for em in re.findall(EMAIL_PATTERN, line_text):
-                                        if em not in emails_found:
-                                            emails_found.append(em)
-                                    continue
-                                # Phone on line
-                                for pat in PHONE_PATTERNS:
-                                    if re.findall(pat, line_text):
-                                        line_has_sensitive.add(line_text)
-                                        for ph in re.findall(pat, line_text):
-                                            if ph not in phones_found:
-                                                phones_found.append(ph)
-                                        break
-
-                            # Mark ALL words on sensitive lines for redaction
-                            for w in boxes:
-                                if w.get('line', '').strip() in line_has_sensitive:
-                                    if w not in sensitive_boxes:
-                                        sensitive_boxes.append(w)
-
-                            # ── Pass 2: Per-word checks (labels, digit fallback, remaining) ──
-                            for w in boxes:
-                                if w in sensitive_boxes:
-                                    continue
-                                txt = w.get('text', '').strip()
-
-                                # Check phone by digit sequence (fallback for fragmented OCR)
-                                txt_digits = re.sub(r'\D', '', txt)
-                                if len(txt_digits) >= 6:
-                                    for kp in known_phones:
-                                        kp_digits = re.sub(r'\D', '', kp)
-                                        if kp_digits and (kp_digits in txt_digits or txt_digits in kp_digits):
-                                            sensitive_boxes.append(w)
-                                            break
-                                if w in sensitive_boxes:
-                                    continue
-
-                                # Check labels
-                                for lab_pat in LABEL_PATTERNS:
-                                    if re.search(lab_pat, txt, re.IGNORECASE):
-                                        sensitive_boxes.append(w)
-                                        labels_found.append(txt)
-                                        break
-
-                            # Check manual user input
                             manual_kw = st.session_state.get('cv_manual_custom_input', '').strip()
-                            if manual_kw:
-                                for kw in [k.strip() for k in re.split(r'[,\s]+', manual_kw) if k.strip()]:
-                                    for w in boxes:
-                                        if kw.lower() in w.get('text', '').lower() or kw.lower() in w.get('line', '').lower():
-                                            if w not in sensitive_boxes:
-                                                sensitive_boxes.append(w)
-                                            if any(ch.isdigit() for ch in kw) and kw not in phones_found:
-                                                phones_found.append(kw)
-                                            elif '@' in kw and kw not in emails_found:
-                                                emails_found.append(kw)
-
-                            # ── Pass 3: Fallback — if no boxes matched but we detected phones/emails from text,
-                            # scan all OCR boxes for any containing '@' or phone-like patterns ──
-                            if not sensitive_boxes and (phones_found or emails_found):
-                                for w in boxes:
-                                    txt = w.get('text', '').strip()
-                                    line = w.get('line', '').strip()
-                                    combined = (txt + ' ' + line).strip()
-
-                                    # Any box containing '@' → likely part of an email
-                                    if '@' in combined:
-                                        if w not in sensitive_boxes:
-                                            sensitive_boxes.append(w)
-                                        continue
-
-                                    # Any box with 7+ digits matching a known phone
-                                    combined_digits = re.sub(r'\D', '', combined)
-                                    if len(combined_digits) >= 7:
-                                        for kp in known_phones:
-                                            kp_digits = re.sub(r'\D', '', kp)
-                                            if kp_digits and kp_digits in combined_digits:
-                                                if w not in sensitive_boxes:
-                                                    sensitive_boxes.append(w)
-                                                break
+                            sensitive_boxes, phones_found, emails_found = _detect_sensitive_boxes_from_ocr_words(
+                                boxes, known_phones=known_phones, known_emails=known_emails,
+                                manual_kw=manual_kw
+                            )
+                            labels_found = []
 
                             # Clean image and generate both Image and PDF outputs
                             cleaned_img, cleaned_pdf = redact_image_sensitive_data(
