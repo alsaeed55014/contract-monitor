@@ -1005,29 +1005,266 @@ MANUAL_TRANSLATION_MAP = {
     'bathrooms': 'الحمامات',
     'kitchen': 'المطبخ',
     'living areas': 'صالات المعيشة',
+
+    # Barista / coffee & hospitality (offline fallback vocabulary)
+    'barista': 'باريستا',
+    'coffee': 'قهوة',
+    'coffee shop': 'مقهى',
+    'cafe': 'مقهى',
+    'espresso': 'إسبريسو',
+    'espresso preparation': 'تحضير الإسبريسو',
+    'coffee preparation': 'تحضير القهوة',
+    'espresso machine operation': 'تشغيل ماكينة الإسبريسو',
+    'espresso machines': 'ماكينات الإسبريسو',
+    'coffee machines': 'ماكينات القهوة',
+    'coffee machine': 'ماكينة القهوة',
+    'coffee grinders': 'مطاحن القهوة',
+    'coffee grinder': 'مطحنة القهوة',
+    'grinder calibration': 'معايرة المطحنة',
+    'coffee grinder calibration': 'معايرة مطحنة القهوة',
+    'machine operation': 'تشغيل الماكينة',
+    'beverage quality': 'جودة المشروبات',
+    'latte making': 'صنع اللاتيه',
+    'beverage presentation': 'تقديم المشروبات',
+    'beverages': 'المشروبات',
+    'beverage': 'المشروبات',
+    'hot beverages': 'المشروبات الساخنة',
+    'cold beverages': 'المشروبات الباردة',
+    'hot coffee': 'القهوة الساخنة',
+    'cold coffee': 'القهوة الباردة',
+    'specialty coffee': 'القهوة المختصة',
+    'espresso-based drinks': 'مشروبات الإسبريسو',
+    'iced latte': 'لاتيه مثلج',
+    'caramel latte': 'لاتيه بالكراميل',
+    'cappuccino': 'كابتشينو',
+    'latte': 'لاتيه',
+    'latte art': 'فن اللاتيه',
+    'milk steaming': 'تبخير الحليب',
+    'steaming': 'التبخير',
+    'frothing': 'الرغوة',
+    'prepared': 'قام بتحضير',
+    'maintained': 'حافظ على',
+    'operated': 'شغّل',
+    'provided': 'قدّم',
+    'ensured': 'ضمن',
+    'served': 'قدّم',
+    'delivered': 'قدّم',
+    'dedicated': 'متفانٍ في عمله',
+    'customer-focused': 'يركز على خدمة العملاء',
+    'customer satisfaction': 'رضا العملاء',
+    'hygiene': 'النظافة',
+    'hygiene standards': 'معايير النظافة',
+    'food safety': 'سلامة الغذاء',
+    'workspace': 'مكان العمل',
+    'equipment': 'المعدات',
+    'efficient': 'بكفاءة',
+    'effectively': 'بكفاءة',
+    'safely': 'بأمان',
+    'friendly': 'ودودة',
+    'attentive': 'منتبهة',
+    'welcoming': 'ترحيبية',
+    'basic': 'أساسية',
+    'native': 'اللغة الأم',
+    'references': 'المراجع',
+    'available upon request': 'متاح عند الطلب',
+    'secondary school certificate': 'شهادة الثانوية العامة',
+    'bangladesh': 'بنغلادش',
+    'bangladeshi': 'بنغلاديشي',
+    'nov': 'نوفمبر', 'feb': 'فبراير', 'mar': 'مارس', 'apr': 'أبريل',
+    'jun': 'يونيو', 'jul': 'يوليو', 'aug': 'أغسطس', 'sep': 'سبتمبر',
+    'sept': 'سبتمبر', 'oct': 'أكتوبر', 'dec': 'ديسمبر',
+
+    # Other common CV trades
+    'cleaning': 'التنظيف',
+    'cleaner': 'عامل نظافة',
+    'driver': 'سائق',
+    'delivery driver': 'سائق توصيل',
+    'delivery': 'التوصيل',
+    'cook': 'طاهي',
+    'chef': 'طاهي',
+    'cashier': 'كاشير',
+    'security guard': 'حارس أمن',
+    'warehouse': 'المستودع',
+    'construction': 'البناء',
+    'painter': 'دهّان',
+    'electrician': 'كهربائي',
+    'plumber': 'سبّاك',
+    'technician': 'فني',
+    'salesman': 'بائع',
+    'waiter': 'مقدم طعام',
+    'hospitality': 'الضيافة',
 }
 
 
-def _translate_online_gtx(text: str) -> str:
-    """Translate English text to Arabic using Google Translate gtx endpoint with retry and timeout."""
-    import urllib.request
-    import urllib.parse
+# Shared multi-provider translation service (src/core/file_translator.py):
+# clients5 -> GTX -> MyMemory -> deep_translator, 12s timeouts, error-page
+# detection. Reused here instead of a bespoke per-line urllib call with a 5s
+# timeout whose failures were swallowed, silently leaving English behind
+# whenever Google throttled/timed out (shared server IPs get 429 quickly).
+_TRANSLATION_SERVICE = None
+_TRANSLATION_CACHE = {}
+_LAST_TRANSLATION_STATS = {"total": 0, "online_ok": 0, "failed": 0}
+
+
+def _get_translation_service():
+    """Return the shared TranslationService singleton, or None if unavailable."""
+    global _TRANSLATION_SERVICE
+    if _TRANSLATION_SERVICE is not None:
+        return _TRANSLATION_SERVICE
     try:
-        url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q=' + urllib.parse.quote(text)
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            res = ''.join([p[0] for p in data[0] if p and p[0]])
-            if res and res.strip():
-                return res.strip()
+        try:
+            from src.core.file_translator import TranslationService
+        except ImportError:
+            from core.file_translator import TranslationService
     except Exception:
-        pass
-    return ""
+        try:
+            from ..core.file_translator import TranslationService
+        except Exception:
+            return None
+    try:
+        _TRANSLATION_SERVICE = TranslationService(source_lang="auto", target_lang="ar")
+    except Exception:
+        return None
+    return _TRANSLATION_SERVICE
+
+
+def _translate_online_gtx(text: str) -> str:
+    """Translate via the Google GTX endpoint (kept for backward compatibility)."""
+    service = _get_translation_service()
+    if service is None or not str(text).strip():
+        return ""
+    try:
+        return service._call_gtx(str(text).strip(), service.source_lang, service.target_lang) or ""
+    except Exception:
+        return ""
+
+
+def _has_latin_letters(text: str) -> bool:
+    return any('a' <= c <= 'z' or 'A' <= c <= 'Z' for c in str(text or ""))
+
+
+def _online_translation_ok(source: str, result) -> bool:
+    """True only when a provider returned a genuinely different, non-error result."""
+    if result is None:
+        return False
+    res = str(result).strip()
+    src = str(source).strip()
+    if not res or res == src:
+        return False
+    low = res.lower()
+    if any(sig in low for sig in ("translation error", "too many requests", "<html", "<!doctype", "|||split|||")):
+        return False
+    # A whole mega-chunk wrongly assigned to one line on split failure
+    if len(res) > len(src) * 4 + 100:
+        return False
+    # Providers that fail return the source text; a Latin-only "translation"
+    # of Latin source text means nothing was actually translated.
+    if _has_latin_letters(src) and not any('\u0600' <= c <= '\u06FF' for c in res):
+        return False
+    return True
+
+
+def _manual_fallback_translate(clean: str) -> str:
+    """Last-resort term-by-term replacement using MANUAL_TRANSLATION_MAP (offline)."""
+    processed = clean
+    for eng_term in sorted(MANUAL_TRANSLATION_MAP.keys(), key=len, reverse=True):
+        pattern = re.compile(rf'\b{re.escape(eng_term)}\b', re.IGNORECASE)
+        processed = pattern.sub(MANUAL_TRANSLATION_MAP[eng_term], processed)
+
+    # Clean residual punctuation or dangling English words
+    processed = re.sub(r'\b(and|with|in|of|for|to|the|at|by|from|yrs|yr|years|year)\b', '', processed, flags=re.IGNORECASE)
+    processed = re.sub(r'\s{2,}', ' ', processed).strip()
+    return processed
+
+
+def translate_lines_to_arabic(lines: list) -> list:
+    """Translate lines to Arabic: manual map -> one batched online pass -> manual fallback.
+
+    The whole CV is sent through TranslationService.translate_batch_fast in a
+    handful of requests instead of one fragile request per line, and successes
+    are cached so Streamlit reruns do not re-hit the provider. Lines that
+    still cannot be translated online fall back to the manual map and are
+    counted in _LAST_TRANSLATION_STATS so the UI can warn the user instead of
+    silently rendering raw English.
+    """
+    global _LAST_TRANSLATION_STATS
+    inputs = [str(l) for l in (lines or []) if str(l).strip()]
+    results = [None] * len(inputs)
+    pending_idx = []
+    for i, raw in enumerate(inputs):
+        clean = raw.strip()
+        key = clean.lower().rstrip('.:;,')
+        if key in MANUAL_TRANSLATION_MAP:
+            results[i] = MANUAL_TRANSLATION_MAP[key]
+        elif not _has_latin_letters(clean):
+            results[i] = clean
+        elif clean in _TRANSLATION_CACHE:
+            results[i] = _TRANSLATION_CACHE[clean]
+        else:
+            pending_idx.append(i)
+
+    online_ok = 0
+    failed = 0
+    if pending_idx:
+        pending_texts = [inputs[i].strip() for i in pending_idx]
+        service = _get_translation_service()
+        translated = None
+        if service is not None:
+            try:
+                translated = service.translate_batch_fast(pending_texts)
+            except Exception:
+                translated = None
+
+        still_pending = []
+        if translated:
+            for pos, idx in enumerate(pending_idx):
+                res = translated[pos] if pos < len(translated) else ""
+                if _online_translation_ok(inputs[idx], res):
+                    text_ar = str(res).strip()
+                    results[idx] = text_ar
+                    _TRANSLATION_CACHE[inputs[idx].strip()] = text_ar
+                    online_ok += 1
+                else:
+                    still_pending.append(idx)
+        else:
+            still_pending = list(pending_idx)
+
+        if still_pending and translated is None and service is not None:
+            # Batch call itself blew up: retry line-by-line (all providers,
+            # inside _translate_piece; batch_fast already retries per-item
+            # when it returns results, so this avoids a redundant 3rd pass).
+            try:
+                import time as _time
+                _time.sleep(1)
+            except Exception:
+                pass
+            retry_pending = []
+            for idx in still_pending:
+                res = None
+                try:
+                    res = service._translate_piece(inputs[idx].strip())
+                except Exception:
+                    res = None
+                if _online_translation_ok(inputs[idx], res):
+                    text_ar = str(res).strip()
+                    results[idx] = text_ar
+                    _TRANSLATION_CACHE[inputs[idx].strip()] = text_ar
+                    online_ok += 1
+                else:
+                    retry_pending.append(idx)
+            still_pending = retry_pending
+
+        for idx in still_pending:
+            results[idx] = _manual_fallback_translate(inputs[idx].strip())
+            failed += 1
+
+    _LAST_TRANSLATION_STATS = {"total": len(pending_idx), "online_ok": online_ok, "failed": failed}
+    return [r if r is not None else "" for r in results]
 
 
 def translate_sentence_to_arabic(text: str) -> str:
     """Translate an English sentence or phrase into natural Arabic without leaving raw English words."""
-    clean = text.strip()
+    clean = str(text or "").strip()
     if not clean:
         return ""
 
@@ -1035,42 +1272,18 @@ def translate_sentence_to_arabic(text: str) -> str:
     clean_lower = clean.lower().rstrip('.:;,')
     if clean_lower in MANUAL_TRANSLATION_MAP:
         return MANUAL_TRANSLATION_MAP[clean_lower]
+    if not _has_latin_letters(clean):
+        return clean
 
-    has_latin = any('a' <= c.lower() <= 'z' for c in clean)
-    if has_latin:
-        # 1. Try Google Translate gtx direct API
-        gtx_res = _translate_online_gtx(clean)
-        if gtx_res:
-            return gtx_res
-
-        # 2. Try deep_translator GoogleTranslator
-        if TRANSLATOR_AVAILABLE:
-            try:
-                trans = GoogleTranslator(source='auto', target='ar').translate(clean)
-                if trans and trans.strip():
-                    return trans.strip()
-            except Exception:
-                pass
-
-    # 3. Fallback: Term-by-term and phrase replacement using manual dictionary
-    processed = clean
-    for eng_term in sorted(MANUAL_TRANSLATION_MAP.keys(), key=len, reverse=True):
-        ar_term = MANUAL_TRANSLATION_MAP[eng_term]
-        pattern = re.compile(rf'\b{re.escape(eng_term)}\b', re.IGNORECASE)
-        processed = pattern.sub(ar_term, processed)
-
-    # Clean residual punctuation or dangling English words
-    processed = re.sub(r'\b(and|with|in|of|for|to|the|at|by|from|yrs|yr|years|year)\b', '', processed, flags=re.IGNORECASE)
-    processed = re.sub(r'\s{2,}', ' ', processed).strip()
-
-    return processed
+    translated = translate_lines_to_arabic([clean])
+    return translated[0] if translated else clean
 
 
 def translate_or_format_to_arabic(lines: list) -> list:
-    """Helper to translate list of strings to Arabic."""
+    """Helper to translate list of strings to Arabic (one batched online pass)."""
     if not lines:
         return []
-    return [translate_sentence_to_arabic(l) for l in lines if str(l).strip()]
+    return translate_lines_to_arabic([l for l in lines if str(l).strip()])
 
 
 def parse_and_structure_cv(raw_lines):
@@ -1154,10 +1367,10 @@ def parse_and_structure_cv(raw_lines):
 
         s_low = s.lower().rstrip('.:;,')
 
-        # Info lines become badge items
+        # Info lines become badge items (translated in one batch below)
         if cur_sec == 'info' or any(k in s_low for k in ['date of birth', 'dob', 'marital status', 'nationality', 'languages:']):
             if not any(ign in s_low for kw in ['[phone', '[email', 'phone', 'email'] for ign in [kw]):
-                badge_items.append(translate_sentence_to_arabic(s))
+                badge_items.append(s)
             continue
 
         # Route to active section
@@ -1200,27 +1413,42 @@ def parse_and_structure_cv(raw_lines):
     skills_merged = skills_lines
     edu_merged = merge_fragments(education_lines)
 
-    # Build final structured document
+    # Build final structured document. Translate every bucket in ONE batch
+    # (badges + summary + experience + skills + education) so the whole CV
+    # costs a handful of provider requests instead of one request per line.
+    exp_kept = [l for l in exp_merged if 'duties' not in l.lower() and 'مهام ومسؤوليات' not in l.lower()]
+    skills_kept = [l for l in skills_lines if len(l.strip()) > 2]
+    badge_kept = badge_items[:4]
+
+    _all_to_translate = badge_kept + summary_merged + exp_kept + skills_kept + edu_merged
+    _all_translated = translate_lines_to_arabic(_all_to_translate) if _all_to_translate else []
+    _off = 0
+
+    def _take(n):
+        nonlocal _off
+        part = _all_translated[_off:_off + n]
+        _off += n
+        return part
+
+    trans_badges = _take(len(badge_kept))
+    trans_sum = _take(len(summary_merged))
+    trans_exp_all = _take(len(exp_kept))
+    trans_skills = _take(len(skills_kept))
+    trans_edu = _take(len(edu_merged))
+
     doc_sections = []
 
     # 1. Summary Section
     if summary_merged:
-        trans_sum = [translate_sentence_to_arabic(l) for l in summary_merged]
         doc_sections.append(('النبذة التعريفية والملخص المهني', trans_sum))
 
     # 2. Experience Section
-    if exp_merged:
-        trans_exp = []
-        for l in exp_merged:
-            t = translate_sentence_to_arabic(l)
-            if 'مهام ومسؤوليات' in t.lower() or 'duties' in l.lower():
-                continue
-            trans_exp.append(t)
+    if exp_kept:
+        trans_exp = [t for t in trans_exp_all if 'مهام ومسؤوليات' not in t.lower()]
         doc_sections.append(('الخبرات المهنية وسجل العمل', trans_exp))
 
     # 3. Skills Section
-    if skills_merged:
-        trans_skills = [translate_sentence_to_arabic(l) for l in skills_merged if len(l.strip()) > 2]
+    if skills_kept:
         # Group skills into compact bullet lines
         grouped_skills = []
         for i in range(0, len(trans_skills), 4):
@@ -1230,13 +1458,12 @@ def parse_and_structure_cv(raw_lines):
 
     # 4. Education Section
     if edu_merged:
-        trans_edu = [translate_sentence_to_arabic(l) for l in edu_merged]
         doc_sections.append(('المؤهلات العلمية والدراسية', trans_edu))
 
     # Format badges
     clean_badges = []
-    if badge_items:
-        clean_badges = badge_items[:4]
+    if trans_badges:
+        clean_badges = trans_badges
     else:
         # Default placeholder if no specific personal info was listed
         clean_badges.append("الحالة: جاهز للعمل")
@@ -1388,6 +1615,20 @@ def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, fo
 
     # Parse and structure semantic sections (all CV pages' text together)
     cand_name, cand_title, badge_str, doc_sections = parse_and_structure_cv(text_lines)
+
+    # Never silently leave English behind: if every online provider failed
+    # for some lines, tell the user (the manual fallback was used for them).
+    _tr_failed = (_LAST_TRANSLATION_STATS or {}).get("failed", 0)
+    if _tr_failed:
+        try:
+            import streamlit as st
+            st.warning("⚠️ " + (
+                f"تعذّرت ترجمة {_tr_failed} سطر إلى العربية عبر الإنترنت، فتم إدراجها بالقاموس اليدوي وقد تبقى فيها كلمات إنجليزية. تحقق من اتصال الخادم بالإنترنت ثم أعد الضغط على زر التفريغ."
+                if st.session_state.get('lang') == 'ar' else
+                f"Could not translate {_tr_failed} line(s) to Arabic online; the manual dictionary was used and some English words may remain. Check the server's internet connection and press the extract button again."
+            ))
+        except Exception:
+            pass
 
     # ── Pre-wrap every item so pagination is measured before drawing ─────────
     # A throwaway draw on a copy is only used for text-width measurement.
