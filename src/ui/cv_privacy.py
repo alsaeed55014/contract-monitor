@@ -255,28 +255,42 @@ def _detect_header_footer_height(bg_img: Image.Image):
 
 def _detect_horizontal_line_position(bg_img: Image.Image):
     """
-    Detect the horizontal line below the header in the letterhead.
-    Returns the y-position (pixels) of the line, or None if not found.
+    Detect the horizontal separator line below the letterhead header.
+    Returns the y-position (pixels) just below the line, or None if not found.
+
+    The previous implementation summed booleans across the 3 RGB channels
+    instead of across the row's pixels, so its ``> width * 0.6`` test could
+    never be true and it always returned None. It also must not mistake a
+    solid coloured header/footer band for a thin rule, hence the run-length
+    check.
     """
     import numpy as np
-    arr = np.array(bg_img.convert("RGB"))
+    arr = np.array(bg_img.convert("RGB")).astype(np.float32)
     h, w = arr.shape[:2]
+    search_h = max(1, int(h * 0.4))
+    lum = arr[:search_h, :, 0] * 0.299 + arr[:search_h, :, 1] * 0.587 + arr[:search_h, :, 2] * 0.114
+    dark = lum < 200
+    is_dark_row = dark.mean(axis=1) > 0.6
 
-    # Scan top 40% of the page for horizontal lines
-    search_h = int(h * 0.4)
-
-    for y in range(search_h):
-        row = arr[y]
-        # Check if this row has a horizontal line (dark pixels spanning most of width)
-        dark_pixels = np.sum(row < 200, axis=1)
-        if len(dark_pixels) > 0 and np.max(dark_pixels) > w * 0.6:
-            # Found a potential horizontal line
-            # Verify it's continuous (not just scattered pixels)
-            line_pixels = np.where(row < 200)[0]
-            if len(line_pixels) > 0:
-                max_gap = np.max(np.diff(line_pixels)) if len(line_pixels) > 1 else 0
-                if max_gap < 50:  # Maximum gap of 50 pixels
-                    return y + 1  # Return position below the line
+    y = 0
+    while y < search_h:
+        if not is_dark_row[y]:
+            y += 1
+            continue
+        start = y
+        while y < search_h and is_dark_row[y]:
+            y += 1
+        run_len = y - start
+        if run_len > 12:
+            # Solid header band (e.g. coloured letterhead banner), not a rule.
+            continue
+        mid = (start + y - 1) // 2
+        cols = np.where(dark[mid])[0]
+        if len(cols) == 0:
+            continue
+        max_gap = int(np.max(np.diff(cols))) if len(cols) > 1 else 0
+        if max_gap < 50:
+            return y  # position just below the line
 
     return None
 
@@ -751,6 +765,11 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
     """
     Extract profile picture from CV (PDF or Image).
     Returns PNG bytes of cropped/extracted profile photo or None.
+
+    For scanned CV PDFs the whole page is often a single embedded raster image;
+    such full-page scans must NOT be mistaken for the profile photo. Embedded
+    photo-only images (Word/designed CVs) are used first, then the top-left /
+    top-right / top-center photo region of the first pages is detected.
     """
     # 1. If PDF, inspect embedded image objects first (profile photo is on page 1)
     if is_pdf and FITZ_AVAILABLE:
@@ -759,23 +778,48 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
             doc = fitz.open(stream=cv_bytes, filetype="pdf")
             for page_idx in range(min(len(doc), 2)):
                 page = doc[page_idx]
+                try:
+                    page_rect = page.rect
+                    page_area = float(page_rect.width * page_rect.height) or 1.0
+                except Exception:
+                    page_rect = None
+                    page_area = 1.0
                 for img_info in page.get_images(full=True):
                     xref = img_info[0]
-                    base_img = doc.extract_image(xref)
+                    try:
+                        # Skip images displayed over most of the page (full page scans)
+                        if page_rect is not None:
+                            try:
+                                rects = page.get_image_rects(xref)
+                            except Exception:
+                                rects = []
+                            if rects:
+                                disp_area = max(
+                                    max(0.0, r.width) * max(0.0, r.height) for r in rects
+                                )
+                                if disp_area > page_area * 0.65:
+                                    continue
+                        base_img = doc.extract_image(xref)
+                    except Exception:
+                        continue
                     raw_data = base_img.get("image")
                     if not raw_data:
                         continue
                     try:
-                        cand = Image.open(io.BytesIO(raw_data)).convert("RGB")
+                        cand = Image.open(io.BytesIO(raw_data))
+                        try:
+                            cand = ImageOps.exif_transpose(cand)
+                        except Exception:
+                            pass
+                        cand = cand.convert("RGB")
                         cw, ch = cand.size
-                        if 70 <= cw <= 1400 and 70 <= ch <= 1400:
+                        if 70 <= cw <= 1600 and 70 <= ch <= 1600:
                             aspect = cw / ch
-                            if 0.55 <= aspect <= 1.8:
+                            if 0.5 <= aspect <= 2.0:
                                 arr = np.array(cand)
                                 if float(arr.std()) > 20:
                                     out = io.BytesIO()
                                     cand.save(out, format="PNG")
-                                    doc.close()
                                     return out.getvalue()
                     except Exception:
                         pass
@@ -785,77 +829,100 @@ def _extract_profile_image(cv_bytes, is_pdf=False):
             if doc is not None and not doc.is_closed:
                 doc.close()
 
-    # 2. Render PDF to image or load image directly
+    # 2. Render PDF page(s) to image or load image directly, then detect photo region
     try:
         if is_pdf and FITZ_AVAILABLE:
-            pil_img = _pdf_page_to_image(cv_bytes, dpi=150)
+            doc = fitz.open(stream=cv_bytes, filetype="pdf")
+            try:
+                page_images = [_pdf_page_to_image(cv_bytes, dpi=150, page_index=pi)
+                               for pi in range(min(len(doc), 2))]
+            finally:
+                doc.close()
         else:
-            pil_img = Image.open(io.BytesIO(cv_bytes)).convert("RGB")
-
-        w, h = pil_img.size
-        arr = np.array(pil_img)
-        search_h = int(h * 0.38)
-
-        def detect_box(x_start, x_end):
-            row_stds = [arr[y, x_start:x_end].std() for y in range(search_h)]
-            in_photo = False
-            best_run = (0, 0)
-            cur_start = 0
-            for y, s in enumerate(row_stds):
-                if s > 30:
-                    if not in_photo:
-                        in_photo = True
-                        cur_start = y
-                else:
-                    if in_photo:
-                        in_photo = False
-                        if (y - cur_start) > (best_run[1] - best_run[0]):
-                            best_run = (cur_start, y)
-            if in_photo and (search_h - cur_start) > (best_run[1] - best_run[0]):
-                best_run = (cur_start, search_h)
-            y1, y2 = best_run
-            if y2 - y1 < 50:
-                return None
-            photo_slice = arr[y1:y2, x_start:x_end]
-            col_stds = [photo_slice[:, x].std() for x in range(x_end - x_start)]
-            x_in = False
-            x_run = (0, 0)
-            cx_start = 0
-            for x, s in enumerate(col_stds):
-                if s > 20:
-                    if not x_in:
-                        x_in = True
-                        cx_start = x
-                else:
-                    if x_in:
-                        x_in = False
-                        if (x - cx_start) > (x_run[1] - x_run[0]):
-                            x_run = (cx_start, x)
-            if x_in and (len(col_stds) - cx_start) > (x_run[1] - x_run[0]):
-                x_run = (cx_start, len(col_stds))
-            return (x_start + x_run[0], y1, x_start + x_run[1], y2)
-
-        # Check Top-Left (English CV), Top-Right (Arabic CV), and Top-Center
-        candidate_boxes = [
-            detect_box(0, int(w * 0.45)),
-            detect_box(int(w * 0.55), w),
-            detect_box(int(w * 0.3), int(w * 0.7)),
-        ]
-        best_crop = None
-        best_area = 0
-        for box in candidate_boxes:
-            if box and (box[2] - box[0] >= 50) and (box[3] - box[1] >= 50):
-                area = (box[2] - box[0]) * (box[3] - box[1])
-                if area > best_area:
-                    best_area = area
-                    best_crop = pil_img.crop(box)
-
-        if best_crop:
-            out = io.BytesIO()
-            best_crop.save(out, format="PNG")
-            return out.getvalue()
+            page_images = [_image_all_frames(cv_bytes)[0]
+                           if _image_frame_count(cv_bytes) > 0
+                           else Image.open(io.BytesIO(cv_bytes)).convert("RGB")]
     except Exception as e:
         print(f"Error in image profile extraction: {e}")
+        return None
+
+    best_overall = None
+    best_overall_area = 0
+    for pil_img in page_images:
+        try:
+            pil_img = pil_img.convert("RGB")
+            w, h = pil_img.size
+            arr = np.array(pil_img)
+            # Ignore the outer letterhead/scan border when searching for the photo
+            search_h = int(h * 0.38)
+
+            def detect_box(x_start, x_end):
+                x_start = max(0, min(int(x_start), w - 1))
+                x_end = max(x_start + 1, min(int(x_end), w))
+                row_stds = [arr[y, x_start:x_end].std() for y in range(search_h)]
+                in_photo = False
+                best_run = (0, 0)
+                cur_start = 0
+                for y, s in enumerate(row_stds):
+                    if s > 30:
+                        if not in_photo:
+                            in_photo = True
+                            cur_start = y
+                    else:
+                        if in_photo:
+                            in_photo = False
+                            if (y - cur_start) > (best_run[1] - best_run[0]):
+                                best_run = (cur_start, y)
+                if in_photo and (search_h - cur_start) > (best_run[1] - best_run[0]):
+                    best_run = (cur_start, search_h)
+                y1, y2 = best_run
+                if y2 - y1 < 50:
+                    return None
+                photo_slice = arr[y1:y2, x_start:x_end]
+                col_stds = [photo_slice[:, x].std() for x in range(x_end - x_start)]
+                x_in = False
+                x_run = (0, 0)
+                cx_start = 0
+                for x, s in enumerate(col_stds):
+                    if s > 20:
+                        if not x_in:
+                            x_in = True
+                            cx_start = x
+                    else:
+                        if x_in:
+                            x_in = False
+                            if (x - cx_start) > (x_run[1] - x_run[0]):
+                                x_run = (cx_start, x)
+                if x_in and (len(col_stds) - cx_start) > (x_run[1] - x_run[0]):
+                    x_run = (cx_start, len(col_stds))
+                return (x_start + x_run[0], y1, x_start + x_run[1], y2)
+
+            # Check Top-Left (English CV), Top-Right (Arabic CV), and Top-Center
+            candidate_boxes = [
+                detect_box(0, int(w * 0.45)),
+                detect_box(int(w * 0.55), w),
+                detect_box(int(w * 0.3), int(w * 0.7)),
+            ]
+            for box in candidate_boxes:
+                if box and (box[2] - box[0] >= 50) and (box[3] - box[1] >= 50):
+                    bw = box[2] - box[0]
+                    bh = box[3] - box[1]
+                    aspect = bw / float(bh)
+                    # A portrait / square-ish photo, never a full-width text band
+                    if not (0.45 <= aspect <= 2.2):
+                        continue
+                    area = bw * bh
+                    if area > best_overall_area:
+                        best_overall_area = area
+                        best_overall = pil_img.crop(box)
+        except Exception as e:
+            print(f"Error detecting profile photo region: {e}")
+            continue
+
+    if best_overall:
+        out = io.BytesIO()
+        best_overall.save(out, format="PNG")
+        return out.getvalue()
 
     return None
 
@@ -1093,6 +1160,102 @@ MANUAL_TRANSLATION_MAP = {
     'salesman': 'بائع',
     'waiter': 'مقدم طعام',
     'hospitality': 'الضيافة',
+
+    # Section headings & common CV terms (offline fallback)
+    'work experiences': 'الخبرات المهنية وسجل العمل',
+    'education qualification': 'المؤهلات العلمية والدراسية',
+    'education qualifications': 'المؤهلات العلمية والدراسية',
+    'educational qualification': 'المؤهلات العلمية والدراسية',
+    'educational qualifications': 'المؤهلات العلمية والدراسية',
+    'additional qualification': 'مؤهلات إضافية',
+    'additional qualifications': 'مؤهلات إضافية',
+    'personal skills': 'المهارات الشخصية',
+    'strengths': 'نقاط القوة',
+    'srengths': 'نقاط القوة',
+    'strength': 'نقاط القوة',
+    'languages known': 'اللغات المتقنة',
+    'language': 'اللغة',
+    'speaking': 'التحدث',
+    'personal profile': 'الملف الشخصي',
+    'hobbies': 'الهوايات والاهتمامات',
+    'hobby': 'الهواية',
+    'declaration': 'الإقرار',
+    'objective': 'الهدف الوظيفي',
+    'responsibilities': 'المسؤوليات',
+    'experience certificate': 'شهادة خبرة',
+    'marksheet': 'كشف الدرجات',
+    'marks sheet': 'كشف الدرجات',
+    'subjects': 'المواد',
+    'max. marks': 'الدرجة العظمى',
+    'marks obtained': 'الدرجات الحاصلة عليها',
+    'nationality': 'الجنسية',
+    'indian': 'هندي',
+    'india': 'الهند',
+    'kashmir': 'كشمير',
+    'kashimr india': 'كشمير، الهند',
+    'present address': 'العنوان الحالي',
+    'english': 'الإنجليزية',
+    'hindi': 'الهندية',
+    'arabic': 'العربية',
+    'cricket': 'الكريكيت',
+    'fishing': 'صيد الأسماك',
+    'fishiing': 'صيد الأسماك',
+    'driving': 'القيادة',
+    'diriving': 'القيادة',
+    'outdoor refreshment': 'الترفيه في الهواء الطلق',
+    # Common CV phrases / OCR corrections (offline fallback)
+    'working as a barista &incharge in java time': 'العمل كباريستا ومسؤول في مقهى جافا تايم',
+    'may duties for': 'مهامي الموكلة إليّ من',
+    'total stratification of my superior': 'الرضا التام لمسؤولي',
+    'total satisfaction of my superior': 'الرضا التام لمسؤولي',
+    'contact number': 'رقم التواصل',
+    'phone number': 'رقم الهاتف',
+    'email address': 'البريد الإلكتروني',
+    'permanent address': 'العنوان الدائم',
+    'father name': 'اسم الأب',
+    'mother name': 'اسم الأم',
+    'name of father': 'اسم الأب',
+    'name of mother': 'اسم الأم',
+    'name of spouse': 'اسم الزوج / الزوجة',
+    'legal guardian': 'الوصي القانوني',
+    'surname': 'اسم العائلة',
+    'given name': 'الاسم الأول',
+    'given names': 'الأسماء الأولى',
+    'sex': 'الجنس',
+    'type': 'النوع',
+    'country code': 'رمز الدولة',
+    'passport no': 'رقم الجواز',
+    'passport number': 'رقم الجواز',
+    'old passport no': 'رقم الجواز القديم',
+    'old passport': 'الجواز القديم',
+    'file no': 'رقم الملف',
+    'signature': 'التوقيع',
+    'note': 'ملاحظة',
+    'marks': 'الدرجات',
+    'max marks': 'الدرجة العظمى',
+    'legend of grades': 'دليل التقديرات',
+    'head office': 'المكتب الرئيسي',
+    'controller of examiner': 'مراقب الامتحانات',
+    'professional computer institute': 'معهد الحاسوب المهني',
+    'vocational computer education society': 'جمعية تعليم الحاسوب المهنية',
+    'national computer literacy programme': 'البرنامج الوطني لمحو الأمية الحاسوبية',
+    'a non-profit human resource development organisation registered': 'منظمة تنمية الموارد البشرية غير الربحية المسجلة',
+    'place of birth': 'مكان الميلاد',
+    'place of issue': 'مكان الإصدار',
+    'date of issue': 'تاريخ الإصدار',
+    'date of expiry': 'تاريخ الانتهاء',
+    # Passport page labels (bilingual scanned passports)
+    'republic of india': 'جمهورية الهند',
+    'country code / passport no': 'رمز الدولة / رقم الجواز',
+    'given name(s)': 'الاسم الأول',
+    'nationality / sex': 'الجنسية / الجنس',
+    'name of father / legal guardian': 'اسم الأب / الوصي القانوني',
+    'old passport no. with date and place of issue': 'رقم الجواز القديم مع تاريخ ومكان الإصدار',
+    'date': 'التاريخ',
+    # OCR fragments from scanned marksheets
+    '(regd. under trust act. 1977 ja': 'مسجل بموجب قانون الائتمان لعام 1977',
+    '(regd. under trust act. 1977': 'مسجل بموجب قانون الائتمان لعام 1977',
+    'regd. under trust act. 1977': 'مسجل بموجب قانون الائتمان لعام 1977',
 }
 
 
@@ -1164,6 +1327,25 @@ def _online_translation_ok(source: str, result) -> bool:
     return True
 
 
+_ABBREV_TRANSLATION_FIXES = (
+    (re.compile(r'\bRegd\b\.?', re.IGNORECASE), 'مسجل'),
+    (re.compile(r'\bGovt\b\.?', re.IGNORECASE), 'حكومة'),
+    (re.compile(r'&\s*XAMINER\b', re.IGNORECASE), 'الممتحن'),
+    (re.compile(r'\b(?:CONTROLLE|CONTROLLER)\b', re.IGNORECASE), 'المراقب'),
+)
+
+
+def _polish_translation(text):
+    """Clean leftover English OCR abbreviations from an Arabic translation."""
+    s = str(text or '')
+    for pattern, replacement in _ABBREV_TRANSLATION_FIXES:
+        s = pattern.sub(replacement, s)
+    s = re.sub(r'\(\s+', '(', s)
+    s = re.sub(r'\s+\)', ')', s)
+    s = re.sub(r'\s{2,}', ' ', s).strip()
+    return s
+
+
 def _manual_fallback_translate(clean: str) -> str:
     """Last-resort term-by-term replacement using MANUAL_TRANSLATION_MAP (offline)."""
     processed = clean
@@ -1198,6 +1380,12 @@ def translate_lines_to_arabic(lines: list) -> list:
             results[i] = MANUAL_TRANSLATION_MAP[key]
         elif not _has_latin_letters(clean):
             results[i] = clean
+        elif (sum(1 for c in clean if '\u0600' <= c <= '\u06FF') >= 4 and
+              sum(1 for c in clean if '\u0600' <= c <= '\u06FF') >
+              sum(1 for c in clean if 'a' <= c.lower() <= 'z') * 1.5):
+            # Already Arabic-dominant (e.g. Arabic OCR with a stray Latin
+            # token): keep as-is instead of sending Arabic→Arabic.
+            results[i] = clean
         elif clean in _TRANSLATION_CACHE:
             results[i] = _TRANSLATION_CACHE[clean]
         else:
@@ -1208,55 +1396,86 @@ def translate_lines_to_arabic(lines: list) -> list:
     if pending_idx:
         pending_texts = [inputs[i].strip() for i in pending_idx]
         service = _get_translation_service()
-        translated = None
+        translated_map = {}
         if service is not None:
-            try:
-                translated = service.translate_batch_fast(pending_texts)
-            except Exception:
-                translated = None
+            # Auto-detect treats a whole bulk request as Arabic when even a few
+            # OCR lines contain Arabic script, returns the chunk unchanged and
+            # leaves the English lines untranslated. Keep the bulk batch
+            # pure-Latin and translate Arabic/Latin mixed lines separately.
+            arabic_idx = [
+                pos for pos, txt in enumerate(pending_texts)
+                if any('\u0600' <= c <= '\u06FF' for c in txt)
+            ]
+            arabic_set = set(arabic_idx)
+            latin_idx = [pos for pos in range(len(pending_texts)) if pos not in arabic_set]
 
-        still_pending = []
-        if translated:
-            for pos, idx in enumerate(pending_idx):
-                res = translated[pos] if pos < len(translated) else ""
-                if _online_translation_ok(inputs[idx], res):
-                    text_ar = str(res).strip()
-                    results[idx] = text_ar
-                    _TRANSLATION_CACHE[inputs[idx].strip()] = text_ar
-                    online_ok += 1
-                else:
-                    still_pending.append(idx)
-        else:
-            still_pending = list(pending_idx)
-
-        if still_pending and translated is None and service is not None:
-            # Batch call itself blew up: retry line-by-line (all providers,
-            # inside _translate_piece; batch_fast already retries per-item
-            # when it returns results, so this avoids a redundant 3rd pass).
-            try:
-                import time as _time
-                _time.sleep(1)
-            except Exception:
-                pass
-            retry_pending = []
-            for idx in still_pending:
-                res = None
+            def _call_single(pos):
+                text = pending_texts[pos]
                 try:
-                    res = service._translate_piece(inputs[idx].strip())
+                    res = service._translate_piece(text)
                 except Exception:
                     res = None
-                if _online_translation_ok(inputs[idx], res):
-                    text_ar = str(res).strip()
-                    results[idx] = text_ar
-                    _TRANSLATION_CACHE[inputs[idx].strip()] = text_ar
-                    online_ok += 1
-                else:
-                    retry_pending.append(idx)
-            still_pending = retry_pending
+                if _online_translation_ok(text, res):
+                    return res
+                # Mixed Arabic/Latin lines (bilingual certificates/tables)
+                # make auto-detect return the source unchanged; force the
+                # English side as source so the English words get translated.
+                for _fn in (service._call_clients5, service._call_gtx):
+                    try:
+                        res_en = _fn(text, "en", "ar")
+                    except Exception:
+                        res_en = None
+                    if _online_translation_ok(text, res_en):
+                        return res_en
+                return res
 
-        for idx in still_pending:
-            results[idx] = _manual_fallback_translate(inputs[idx].strip())
-            failed += 1
+            if latin_idx:
+                latin_texts = [pending_texts[pos] for pos in latin_idx]
+                batch_res = None
+                try:
+                    batch_res = service.translate_batch_fast(latin_texts)
+                except Exception:
+                    batch_res = None
+                if batch_res:
+                    for j, pos in enumerate(latin_idx):
+                        res = batch_res[j] if j < len(batch_res) else None
+                        if _online_translation_ok(latin_texts[j], res):
+                            translated_map[pos] = str(res).strip()
+
+            retry_positions = [pos for pos in range(len(pending_texts)) if pos not in translated_map]
+            if retry_positions and (translated_map or not latin_idx):
+                # Retry leftovers individually when a provider is demonstrably
+                # reachable (or when only mixed lines exist, via one probe):
+                # protects off-line servers from dozens of 12s provider
+                # timeouts, while recovering lines dropped by a bad batch.
+                from concurrent.futures import ThreadPoolExecutor
+                ordered = [pos for pos in arabic_idx if pos in retry_positions]
+                ordered += [pos for pos in retry_positions if pos not in arabic_set]
+                if not translated_map:
+                    probe = ordered[0]
+                    res = _call_single(probe)
+                    if _online_translation_ok(pending_texts[probe], res):
+                        translated_map[probe] = str(res).strip()
+                        ordered = ordered[1:]
+                    else:
+                        ordered = []
+                if ordered:
+                    with ThreadPoolExecutor(max_workers=min(4, len(ordered))) as pool:
+                        for pos, res in zip(ordered, pool.map(_call_single, ordered)):
+                            if _online_translation_ok(pending_texts[pos], res):
+                                translated_map[pos] = str(res).strip()
+
+        for pos, idx in enumerate(pending_idx):
+            if pos in translated_map:
+                text_ar = _polish_translation(translated_map[pos])
+                results[idx] = text_ar
+                _TRANSLATION_CACHE[inputs[idx].strip()] = text_ar
+                online_ok += 1
+            else:
+                fallback = _polish_translation(_manual_fallback_translate(inputs[idx].strip()))
+                results[idx] = fallback
+                if _has_latin_letters(fallback):
+                    failed += 1
 
     _LAST_TRANSLATION_STATS = {"total": len(pending_idx), "online_ok": online_ok, "failed": failed}
     return [r if r is not None else "" for r in results]
@@ -1286,196 +1505,418 @@ def translate_or_format_to_arabic(lines: list) -> list:
     return translate_lines_to_arabic([l for l in lines if str(l).strip()])
 
 
+_CV_PLACEHOLDER_RE = re.compile(r'\[\s*(?:PHONE|EMAIL)\s*REMOVED\s*\]', re.IGNORECASE)
+_CV_JUNK_PATTERNS = [
+    r'ocr\.space', r'get your own.*api', r'testing only',
+    r'not for production', r'freekey', r'^\s*https?://\S+\s*$',
+    r'^\s*[-_=]{3,}\s*$',
+]
+_CV_SECTION_TITLES = {
+    'general': 'معلومات عامة',
+    'summary': 'النبذة التعريفية والملخص المهني',
+    'experience': 'الخبرات المهنية وسجل العمل',
+    'skills': 'المهارات والقدرات الأساسية',
+    'strengths': 'نقاط القوة',
+    'education': 'المؤهلات العلمية والدراسية',
+    'additional': 'مؤهلات إضافية',
+    'certifications': 'الشهادات والدورات التدريبية',
+    'languages': 'اللغات المتقنة',
+    'personal': 'البيانات الشخصية',
+    'hobbies': 'الهوايات والاهتمامات',
+    'declaration': 'الإقرار',
+    'certificate': 'شهادة خبرة',
+    'marksheet': 'كشف الدرجات',
+    'diploma': 'دبلوم الحاسب الآلي',
+    'passport': 'جواز السفر',
+}
+_CV_SECTION_ALIASES = {
+    # Summary
+    'objective': 'summary', 'objectives': 'summary', 'career objective': 'summary',
+    'career objectives': 'summary', 'profile summary': 'summary', 'professional summary': 'summary',
+    'summary': 'summary', 'profile': 'summary', 'about me': 'summary', 'personal statement': 'summary',
+    'executive summary': 'summary', 'النبذة': 'summary', 'الملخص': 'summary',
+    'الملخص المهني': 'summary', 'الهدف الوظيفي': 'summary',
+    # Experience
+    'work experience': 'experience', 'work experiences': 'experience', 'experience': 'experience',
+    'experiences': 'experience', 'employment history': 'experience', 'work history': 'experience',
+    'professional experience': 'experience', 'career history': 'experience', 'employment': 'experience',
+    'الخبرات': 'experience', 'الخبرات المهنية': 'experience', 'سجل العمل': 'experience', 'الخبرة': 'experience',
+    # Education
+    'education': 'education', 'education qualification': 'education', 'education qualifications': 'education',
+    'educational qualification': 'education', 'educational qualifications': 'education',
+    'academic background': 'education', 'academic qualification': 'education',
+    'academic qualifications': 'education', 'qualification': 'education', 'qualifications': 'education',
+    'educational level': 'education', 'المؤهلات': 'education', 'المؤهلات العلمية': 'education',
+    'التعليم': 'education',
+    # Skills
+    'skills': 'skills', 'skill': 'skills', 'personal skills': 'skills', 'core skills': 'skills',
+    'key skills': 'skills', 'technical skills': 'skills', 'soft skills': 'skills',
+    'competencies': 'skills', 'abilities': 'skills', 'capabilities': 'skills',
+    'المهارات': 'skills', 'المهارات الشخصية': 'skills', 'القدرات': 'skills',
+    # Strengths
+    'strengths': 'strengths', 'srengths': 'strengths', 'strength': 'strengths',
+    'personal strengths': 'strengths', 'نقاط القوة': 'strengths',
+    # Additional qualifications / certifications
+    'additional qualification': 'additional', 'additional qualifications': 'additional',
+    'مؤهلات إضافية': 'additional', 'certifications': 'certifications', 'certification': 'certifications',
+    'certificates': 'certifications', 'courses': 'certifications', 'training': 'certifications',
+    'training courses': 'certifications', 'professional certifications': 'certifications',
+    'الدورات': 'certifications', 'الشهادات': 'certifications',
+    # Languages
+    'languages': 'languages', 'languages known': 'languages', 'language known': 'languages',
+    'language skills': 'languages', 'اللغات': 'languages', 'اللغات المتقنة': 'languages',
+    # Personal profile / info
+    'personal profile': 'personal', 'personal information': 'personal', 'personal details': 'personal',
+    'personal data': 'personal', 'personal info': 'personal', 'information': 'personal',
+    'البيانات الشخصية': 'personal', 'الملف الشخصي': 'personal',
+    # Hobbies
+    'hobbies': 'hobbies', 'hobby': 'hobbies', 'interests': 'hobbies', 'hobbies and interests': 'hobbies',
+    'hobbies & interests': 'hobbies', 'extracurricular activities': 'hobbies', 'الهوايات': 'hobbies',
+    # Declaration / references
+    'declaration': 'declaration', 'references': 'declaration', 'reference': 'declaration',
+    'self declaration': 'declaration', 'الإقرار': 'declaration', 'إقرار': 'declaration',
+    # Documents & certificates found on extra CV pages
+    'experience certificate': 'certificate', 'experience certificates': 'certificate',
+    'marksheet': 'marksheet', 'marks sheet': 'marksheet', 'transcript': 'marksheet',
+    'academic transcript': 'marksheet', 'subjects': 'marksheet',
+    'passport': 'passport', 'passport details': 'passport',
+    'republic of india': 'passport', 'a national computer literacy programme': 'diploma',
+    'it education': 'diploma', 'it programme vce ngo': 'diploma',
+    'شهادة خبرة': 'certificate', 'كشف الدرجات': 'marksheet', 'جواز السفر': 'passport',
+    # Arabic CV headings
+    'الهدف الوظيفي': 'summary', 'الملخص المهني': 'summary', 'نبذة عني': 'summary',
+    'الخبرة العملية': 'experience', 'الخبرات العملية': 'experience',
+    'المؤهلات الأكاديمية': 'education', 'التعليم والمؤهلات': 'education',
+    'المهارات الشخصية': 'skills', 'المهارات العملية': 'skills',
+    'معلومات شخصية': 'personal', 'البيانات الشخصية': 'personal', 'البيانات الأساسية': 'personal',
+    'الهوايات': 'hobbies', 'الاهتمامات': 'hobbies',
+    'المراجع': 'declaration', 'الشهادات': 'certifications', 'الدورات التدريبية': 'certifications',
+    'المؤهلات الإضافية': 'additional', 'الدبلوم': 'diploma',
+    'نقاط القوة': 'strengths', 'اللغات': 'languages',
+}
+_CV_FORBIDDEN_NAME_WORDS = {
+    'curriculum', 'vitae', 'resume', 'cv', 'quality', 'assurance', 'core', 'skills', 'skill',
+    'high', 'school', 'work', 'experience', 'experiences', 'education', 'profile', 'summary',
+    'information', 'duties', 'responsibilities', 'applicant', 'objective', 'declaration',
+    'hobbies', 'languages', 'language', 'personal', 'additional', 'marksheet', 'passport',
+    'certificate', 'strengths', 'srengths', 'mobile', 'email', 'phone',
+}
+
+
+_CV_PASSPORT_LABEL_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"Old\s+Passport\s+No\.?(?:\s+with\s+Date\s+and\s+Place\s+of\s+issue)?"
+    r"|Name\s+of\s+Father(?:\s*/\s*Legal\s+Guardian)?"
+    r"|Name\s+of\s+(?:Mother|Spouse)"
+    r"|Country\s+Code|Passport\s+(?:No\.?|Number)|Passport\s+Details?"
+    r"|Given\s+Names?(?:\(s\))?|Place\s+of\s+(?:Birth|Issue)|Date\s+of\s+(?:Birth|Issue|Expiry)"
+    r"|Republic\s+of\s+India|Legal\s+Guardian|Surname|Nationality|Sex|File\s+No\.?|Signature"
+    r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _clean_passport_label_line(s):
+    """Strip OCR garbage around bilingual passport label rows.
+
+    Scanned passports carry Hindi/Arabic OCR noise around English labels
+    (e.g. ``‘ory weal ant eit / Place of issue``). Rebuilding the known label
+    keeps the row translatable instead of passing gibberish to the translator.
+    """
+    raw = str(s or '')
+    matches = list(_CV_PASSPORT_LABEL_RE.finditer(raw))
+    if not matches:
+        return raw
+    has_arabic = any('\u0600' <= ch <= '\u06FF' for ch in raw)
+    prefix = raw[:matches[0].start()]
+    slash_prefix = '/' in prefix
+    garbled_prefix = bool(prefix.strip()) and not re.search(r"[a-z]", prefix)
+    residual = _CV_PASSPORT_LABEL_RE.sub('', raw)
+    residual_meaningful = bool(re.search(r"[A-Za-z]{2,}|\d", residual))
+    if not (has_arabic or slash_prefix or garbled_prefix) and residual_meaningful:
+        # A real label/value pair ("Date of Birth : 02/06/1996") — leave alone.
+        return raw
+    labels = []
+    for m in matches:
+        label = re.sub(r'\s+', ' ', m.group(0)).strip()
+        if label and label.lower() not in [x.lower() for x in labels]:
+            labels.append(label)
+    return ' / '.join(labels) if labels else raw
+
+
+def _normalize_cv_heading(line):
+    s = _CV_PLACEHOLDER_RE.sub('', str(line or '')).strip()
+    s = re.sub(r'^[>\u2022\u25cf\u25aa\u25ab\u27a2\u27a4\u2013\u2014\u2012\u2013\-•*\s]+', '', s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    s = s.strip(' :;.,-_|')
+    return s.lower()
+
+
+def _clean_cv_line(line):
+    raw = str(line or '')
+    had_placeholder = bool(_CV_PLACEHOLDER_RE.search(raw))
+    s = _CV_PLACEHOLDER_RE.sub(' ', raw)
+    s = re.sub(r'^[>\u2022\u25cf\u25aa\u25ab\u27a2\u27a4\u2013\u2014\-•*\s]+', '', s)
+    # OCR often reads capital "I" as a standalone pipe "|" ("where | can", "| certify")
+    s = re.sub(r'(?<!\S)\|(?!\S)', 'I', s)
+    # Empty parentheses left behind by removed phone/email placeholders
+    s = re.sub(r'\(\s*\)', ' ', s)
+    # Common OCR digit/letter confusion in date labels ("Dare :04/07/2020")
+    s = re.sub(r'^Dare\s*:?\s*(?=\d)', 'Date : ', s, flags=re.IGNORECASE)
+    # OCR misread of "COMP.FUNDAMENTALS" on computer marksheets
+    s = re.sub(r'^OMP\.FUNDAMENTALS\b', 'COMP.FUNDAMENTALS', s, flags=re.IGNORECASE)
+    # Marksheet footer OCR fixes ("CONTROLLE", "&XAMINER")
+    s = re.sub(r'\bCONTROLLE\b', 'CONTROLLER', s, flags=re.IGNORECASE)
+    s = re.sub(r'&\s*XAMINER\b', 'EXAMINER', s, flags=re.IGNORECASE)
+    # Bilingual passport value row: "= IND اا N5729217" -> "India - N5729217"
+    s = re.sub(r'^=\s*IND\b.*?\b([A-Z]\d{6,})\b.*$', r'India - \1', s)
+    s = _clean_passport_label_line(s)
+    # Strip bidi control marks left by OCR so punctuation/pipe cleanup works.
+    s = re.sub(r'[\u200e\u200f\u202a-\u202e\u2066-\u2069]', '', s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    s = s.strip(' |')
+    if had_placeholder and sum(1 for c in s if c.isalnum()) < 3:
+        return ''
+    if had_placeholder:
+        words = re.findall(r"[A-Za-z\u0600-\u06FF']+", s)
+        contact_words = {
+            'mobile', 'no', 'phone', 'tel', 'telephone', 'email', 'e', 'mail',
+            'contact', 'fax', 'cell', 'whatsapp', 'number',
+        }
+        if all(w.lower() in contact_words for w in words):
+            return ''
+    return s
+
+
+def _cv_line_is_junk(s):
+    if not s or not str(s).strip():
+        return True
+    s = str(s).strip()
+    low = s.lower()
+    if any(re.search(p, s, re.IGNORECASE) for p in _CV_JUNK_PATTERNS):
+        return True
+    # Passport machine-readable zone lines are never useful CV content
+    if '<<<' in s or (s.count('<') >= 4 and len(s) >= 20):
+        return True
+    # Leftover OCR noise symbols / angle brackets from damaged scans
+    if re.search(r"[\\^~`€£¥¤¢©®™«»\uFFFD<>\[\]]", s):
+        return True
+    if re.match(r'^(?:https?://|www\.)\S+$', low):
+        return True
+    alnum = sum(1 for c in s if c.isalnum())
+    if alnum < 2:
+        return True
+    # Tiny lowercase/mixed-case letter fragments ("eS", "bd") are OCR noise;
+    # keep short uppercase abbreviations ("IT", "HR") and numeric marks ("83").
+    if len(s) <= 2 and s.isalpha() and not s.isupper():
+        return True
+    visible = sum(1 for c in s if not c.isspace())
+    if visible and (alnum / float(visible)) < 0.35:
+        return True
+    return False
+
+
+def _detect_cv_section(line):
+    norm = _normalize_cv_heading(line)
+    if not norm:
+        return None
+    if norm in ('curriculum vitae', 'curriculum vitae (cv)', 'resume', 'cv', 'resume/cv', 'السيرة الذاتية'):
+        return ('__skip__', '')
+    key = _CV_SECTION_ALIASES.get(norm)
+    if key is None and norm.endswith('s') and len(norm) > 3:
+        key = _CV_SECTION_ALIASES.get(norm[:-1])
+    if key is None and ('republic of india' in norm or norm.startswith('passport')):
+        key = 'passport'
+    if key is not None:
+        return (key, _CV_SECTION_TITLES.get(key, ''))
+    raw = str(line).strip()
+    words = norm.split()
+    if raw.endswith(':') and 1 <= len(words) <= 5 and len(raw) <= 48:
+        # Custom "Heading:" lines must look like real headings: letters only
+        # (plus & / - . '), no digits/quotes/odd OCR punctuation. This prevents
+        # passport/OCR lines like `gt, "5701/2016 :` from splitting sections.
+        if any(ch.isdigit() for ch in norm):
+            return None
+        if not re.fullmatch(r"[A-Za-z\u0600-\u06FF &/\-.'()]+", norm):
+            return None
+        if not any(len(re.sub(r"[^A-Za-z\u0600-\u06FF]", "", w)) >= 3 for w in words):
+            return None
+        title = raw.rstrip(':').strip()
+        return ('custom', title)
+    return None
+
+
+def _is_plausible_name_line(line):
+    if not line or any(ch.isdigit() for ch in line):
+        return False
+    if len(line) > 70:
+        return False
+    s = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', line.strip(), flags=re.IGNORECASE).strip()
+    words = s.split()
+    if not (1 <= len(words) <= 5):
+        return False
+    if not all(re.fullmatch(r"[A-Za-z\u0600-\u06FF][A-Za-z\u0600-\u06FF.'\-]*", w) for w in words):
+        return False
+    low = _normalize_cv_heading(s)
+    if low in _CV_SECTION_ALIASES or low in ('curriculum vitae', 'resume', 'cv'):
+        return False
+    if any(w.lower().strip(".'-") in _CV_FORBIDDEN_NAME_WORDS for w in words):
+        return False
+    return True
+
+
+def _same_cv_text(a, b):
+    na = re.sub(r'\s+', ' ', str(a or '')).strip().lower()
+    nb = re.sub(r'\s+', ' ', str(b or '')).strip().lower()
+    return bool(na) and na == nb
+
+
 def parse_and_structure_cv(raw_lines):
     """
-    Parse extracted CV lines into clean, logically-ordered semantic sections:
-    Candidate Identity, Personal Badges, Profile Summary, Work Experience, Skills, Education.
+    Parse extracted CV lines into clean, logically-ordered Arabic sections.
+
+    Works for arbitrary CV layouts/documents (including multi-page scanned CVs):
+    every non-junk line is kept and routed to the current recognised section
+    (or an auto-created/general section) instead of being dropped when a heading
+    is not in the old fixed five-section list.
     """
-    junk_patterns = [
-        r'ocr\.space', r'get your own.*api', r'testing only',
-        r'not for production', r'freekey', r'^\s*https?://\S+\s*$',
-        r'^\s*[-_]{3,}\s*$'
-    ]
     cleaned = []
-    for l in raw_lines:
-        s = l.strip()
-        if not s:
-            continue
-        if any(re.search(p, s, re.IGNORECASE) for p in junk_patterns):
+    for raw in (raw_lines or []):
+        s = _clean_cv_line(raw)
+        if _cv_line_is_junk(s):
             continue
         cleaned.append(s)
 
-    # Detect candidate name
+    # ── Detect candidate name (first plausible name near the top) ───────────
     cand_name = ''
-    forbidden_names = {'QUALITY', 'ASSURANCE', 'CORE', 'SKILLS', 'HIGH', 'SCHOOL', 'WORK', 'EXPERIENCE', 'EDUCATION', 'PROFILE', 'SUMMARY', 'INFORMATION', 'DUTIES', 'RESPONSIBILITIES', 'APPLICANT'}
-    for i, l in enumerate(cleaned):
-        s = l.strip()
-        if s.upper() == 'APPLICANT' and i > 0:
-            cand_name = cleaned[i-1].strip()
+    for l in cleaned[:15]:
+        if _detect_cv_section(l) is not None:
+            continue
+        if _is_plausible_name_line(l):
+            cand_name = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', l.strip(), flags=re.IGNORECASE).strip()
             break
-        if '@' in s or '[EMAIL' in s:
-            if i > 0 and len(cleaned[i-1].strip().split()) in [2, 3, 4]:
-                cand_name = cleaned[i-1].strip()
-                break
 
-    if not cand_name:
-        for l in cleaned:
-            words = l.strip().split()
-            if 2 <= len(words) <= 4 and l.isupper():
-                if not any(w in forbidden_names for w in words):
-                    cand_name = l.strip()
-                    break
+    # ── Build ordered sections, keeping every line ───────────────────────────
+    sections = []
+    by_key = {}
+    current_key = None
 
-    if not cand_name:
-        cand_name = "كارين روز ل. بالما"
+    def _ensure_section(key, title):
+        nonlocal current_key
+        if key not in by_key:
+            idx = len(sections)
+            sections.append({'key': key, 'title': title or _CV_SECTION_TITLES.get(key, ''),
+                             'items': [], 'custom_title': key == 'custom'})
+            by_key[key] = idx
+        else:
+            idx = by_key[key]
+            if not sections[idx].get('title') and title:
+                sections[idx]['title'] = title
+        current_key = key
+        return sections[idx]
 
-    # Semantic buckets
-    summary_lines = []
-    experience_lines = []
-    skills_lines = []
-    education_lines = []
-    badge_items = []
+    def _current_section():
+        if current_key is not None:
+            return sections[by_key[current_key]]
+        return _ensure_section('general', _CV_SECTION_TITLES['general'])
 
-    cur_sec = None
-
-    def is_section_header(line_str):
-        words = line_str.strip().split()
-        if len(words) > 4:
-            return None
-        s_clean = line_str.strip().lower().rstrip('.:;,-_')
-        if s_clean in ['profile summary', 'summary', 'profile', 'professional summary', 'objective', 'about me', 'النبذة', 'الملخص']:
-            return 'summary'
-        if s_clean in ['work experience', 'experience', 'employment history', 'work history', 'professional experience', 'الخبرات', 'سجل العمل']:
-            return 'experience'
-        if s_clean in ['core skills', 'skills', 'technical skills', 'key skills', 'competencies', 'المهارات', 'القدرات']:
-            return 'skills'
-        if s_clean in ['education', 'academic background', 'educational level', 'qualifications', 'academic qualifications', 'high school', 'المؤهلات', 'التعليم']:
-            return 'education'
-        if s_clean in ['information', 'personal information', 'personal details', 'personal data', 'البيانات الشخصية']:
-            return 'info'
-        return None
-
-    for line in cleaned:
-        s = line.strip()
-        if not s or s == cand_name:
+    for l in cleaned:
+        if cand_name and _same_cv_text(l, cand_name):
             continue
-
-        sec_type = is_section_header(s)
-        if sec_type:
-            cur_sec = sec_type
-            continue
-
-        s_low = s.lower().rstrip('.:;,')
-
-        # Info lines become badge items (translated in one batch below)
-        if cur_sec == 'info' or any(k in s_low for k in ['date of birth', 'dob', 'marital status', 'nationality', 'languages:']):
-            if not any(ign in s_low for kw in ['[phone', '[email', 'phone', 'email'] for ign in [kw]):
-                badge_items.append(s)
-            continue
-
-        # Route to active section
-        if cur_sec == 'summary':
-            summary_lines.append(s)
-        elif cur_sec == 'experience':
-            experience_lines.append(s)
-        elif cur_sec == 'skills':
-            skills_lines.append(s)
-        elif cur_sec == 'education':
-            education_lines.append(s)
-
-    # Reconstruct fragmented sentences in each bucket
-    def merge_fragments(b_lines):
-        merged = []
-        for s in b_lines:
-            if not merged:
-                merged.append(s)
+        det = _detect_cv_section(l)
+        if det is not None:
+            key, title = det
+            if key == '__skip__':
+                current_key = None
                 continue
-            prev = merged[-1]
-            is_prev_header = prev.isupper() or prev.endswith(':') or 'Duties' in prev
-            is_curr_header = s.isupper() or s.endswith(':') or 'Duties' in s
-            is_curr_bullet = s.startswith(('•', '-', '*', '–', '—'))
+            _ensure_section(key, title)
+            continue
+        item = _clean_cv_line(l)
+        if not item or _cv_line_is_junk(item):
+            continue
+        _current_section()['items'].append(item)
 
-            if not is_prev_header and not is_curr_header and not is_curr_bullet and len(prev) < 400 and not prev.endswith(('.', '!', '?', ':')):
-                merged[-1] = prev + ' ' + s
-            else:
-                merged.append(s)
-        return merged
+    # ── Translate EVERY content line + custom headings in ONE batch ──────────
+    custom_sections = [sec for sec in sections
+                       if sec.get('custom_title') or not (sec.get('title') or '').strip()]
+    payload = []
+    title_pos = {}
+    for sec in custom_sections:
+        title_pos[id(sec)] = len(payload)
+        payload.append(sec.get('title') or '')
+    item_pos = []
+    for sec in sections:
+        positions = []
+        for item in sec['items']:
+            positions.append(len(payload))
+            payload.append(item)
+        item_pos.append(positions)
 
-    def merge_summary(b_lines):
-        if not b_lines:
-            return []
-        joined = ' '.join(b_lines)
-        sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', joined) if s.strip()]
-        return sents if sents else merge_fragments(b_lines)
+    translated = translate_lines_to_arabic(payload) if payload else []
 
-    summary_merged = merge_summary(summary_lines)
-    exp_merged = merge_fragments(experience_lines)
-    skills_merged = skills_lines
-    edu_merged = merge_fragments(education_lines)
+    for sec in custom_sections:
+        idx = title_pos[id(sec)]
+        if idx < len(translated):
+            tr_title = _clean_render_text(str(translated[idx] or '')).strip()
+            if tr_title:
+                sec['title'] = tr_title
+        if not (sec.get('title') or '').strip():
+            sec['title'] = _CV_SECTION_TITLES.get(sec['key'], 'معلومات عامة')
 
-    # Build final structured document. Translate every bucket in ONE batch
-    # (badges + summary + experience + skills + education) so the whole CV
-    # costs a handful of provider requests instead of one request per line.
-    exp_kept = [l for l in exp_merged if 'duties' not in l.lower() and 'مهام ومسؤوليات' not in l.lower()]
-    skills_kept = [l for l in skills_lines if len(l.strip()) > 2]
-    badge_kept = badge_items[:4]
+    for sec, positions in zip(sections, item_pos):
+        tr_items = []
+        for idx in positions:
+            if idx >= len(translated):
+                continue
+            tr = _clean_render_text(str(translated[idx] or '')).strip()
+            if not tr:
+                continue
+            if not tr_items or tr_items[-1] != tr:
+                tr_items.append(tr)
+        sec['items'] = tr_items
 
-    _all_to_translate = badge_kept + summary_merged + exp_kept + skills_kept + edu_merged
-    _all_translated = translate_lines_to_arabic(_all_to_translate) if _all_to_translate else []
-    _off = 0
+    # Remove sections that ended up with no content
+    sections = [sec for sec in sections if sec['items']]
 
-    def _take(n):
-        nonlocal _off
-        part = _all_translated[_off:_off + n]
-        _off += n
-        return part
-
-    trans_badges = _take(len(badge_kept))
-    trans_sum = _take(len(summary_merged))
-    trans_exp_all = _take(len(exp_kept))
-    trans_skills = _take(len(skills_kept))
-    trans_edu = _take(len(edu_merged))
+    # ── Header badges: personal info (shown at top; avoid duplicating in body) ─
+    badge_items = []
+    personal_sec = None
+    for sec in sections:
+        if sec['key'] == 'personal' and sec['items']:
+            personal_sec = sec
+            break
+    if personal_sec is not None:
+        badge_items = personal_sec['items'][:3]
+        if len(personal_sec['items']) <= 3:
+            sections = [sec for sec in sections if sec is not personal_sec]
+    if not badge_items:
+        badge_pat = re.compile(
+            r'^(?:تاريخ الميلاد|الجنسية|الحالة الاجتماعية|العنوان|العنوان الحالي|اللغات|رقم الهوية|رقم الجواز)'
+        )
+        for sec in sections:
+            kept = []
+            for it in sec['items']:
+                if len(badge_items) < 3 and badge_pat.match(str(it or '').strip()):
+                    badge_items.append(it)
+                else:
+                    kept.append(it)
+            sec['items'] = kept
+        sections = [sec for sec in sections if sec['items']]
+    badge_str = "  |  ".join(str(b).strip() for b in badge_items if str(b).strip())
 
     doc_sections = []
-
-    # 1. Summary Section
-    if summary_merged:
-        doc_sections.append(('النبذة التعريفية والملخص المهني', trans_sum))
-
-    # 2. Experience Section
-    if exp_kept:
-        trans_exp = [t for t in trans_exp_all if 'مهام ومسؤوليات' not in t.lower()]
-        doc_sections.append(('الخبرات المهنية وسجل العمل', trans_exp))
-
-    # 3. Skills Section
-    if skills_kept:
-        # Group skills into compact bullet lines
-        grouped_skills = []
-        for i in range(0, len(trans_skills), 4):
-            chunk = trans_skills[i:i+4]
-            grouped_skills.append("  •  ".join(chunk))
-        doc_sections.append(('المهارات والقدرات الأساسية', grouped_skills))
-
-    # 4. Education Section
-    if edu_merged:
-        doc_sections.append(('المؤهلات العلمية والدراسية', trans_edu))
-
-    # Format badges
-    clean_badges = []
-    if trans_badges:
-        clean_badges = trans_badges
-    else:
-        # Default placeholder if no specific personal info was listed
-        clean_badges.append("الحالة: جاهز للعمل")
-        clean_badges.append("اللغات: الإنجليزية")
-    badge_str = "  |  ".join(clean_badges)
+    for sec in sections:
+        title = _clean_render_text(str(sec.get('title') or '')).strip() or 'معلومات عامة'
+        items = [it for it in sec['items'] if str(it).strip()]
+        if items:
+            doc_sections.append((title, items))
 
     # Candidate Name: Keep strictly as extracted in English per user request (no alteration)
     display_name = cand_name.strip() if cand_name else "APPLICANT"
 
     # Dynamic Job Title detection based on content
     display_title = ""
-    summary_and_exp_text = " ".join(summary_lines + experience_lines).lower()
+    summary_and_exp_text = " ".join(str(x) for x in (raw_lines or [])).lower()
     if any(k in summary_and_exp_text for k in ['barista', 'tea boy', 'coffee', 'cafe', 'قهوة', 'باريستا']):
         display_title = "المسمى الوظيفي: باريستا / صانع قهوة ومشروبات / خدمات ضيافة"
     elif any(k in summary_and_exp_text for k in ['domestic helper', 'housemaid', 'housekeeper', 'cleaning', 'عاملة منزلية']):
@@ -1496,11 +1937,11 @@ def extract_cv_text_lines(cv_bytes, is_pdf=False):
     """
     Extract raw text lines from a CV (PDF or Image) — ALL pages/frames.
 
-    PDF: every page is processed in order. Pages with a text layer use it;
-    scanned/image pages (no text) are rendered to an image and OCR'd
-    page-by-page, so a multi-page scanned CV yields text from every page
-    (previously only the first page was OCR'd / returned).
-    Image: every frame (e.g. multi-page TIFF) is OCR'd.
+    PDF: every page is processed in order. Pages with a text layer use it.
+    Scanned/image pages are OCR'd from their embedded raster image(s) at native
+    resolution first (rendered letter-size pages shrink/blur the embedded scan
+    and make Tesseract return empty output), falling back to a 200-DPI page
+    render. Image files: every frame (e.g. multi-page TIFF) is OCR'd.
     """
     lines = []
 
@@ -1518,27 +1959,93 @@ def extract_cv_text_lines(cv_bytes, is_pdf=False):
         except Exception as e:
             print(f"Error OCR-ing CV page: {e}")
 
+    def _ocr_pdf_page(doc, page, page_idx):
+        before = len(lines)
+        try:
+            page_text = page.get_text() or ""
+        except Exception:
+            page_text = ""
+        page_lines = [s.strip() for s in page_text.splitlines() if s.strip()]
+        if len(page_text.strip()) >= 25:
+            # Real text layer on this page — use it as-is.
+            lines.extend(page_lines)
+            return
+
+        # Scanned/image page with no text layer → OCR embedded image(s) directly.
+        try:
+            page_rect = page.rect
+            page_area = float(page_rect.width * page_rect.height) or 1.0
+        except Exception:
+            page_area = 1.0
+
+        candidates = []
+        try:
+            img_infos = page.get_images(full=True)
+        except Exception:
+            img_infos = []
+        for info in img_infos:
+            try:
+                xref = info[0]
+                w = int(info[2])
+                h = int(info[3])
+            except Exception:
+                continue
+            if w < 150 or h < 150:
+                continue
+            try:
+                rects = page.get_image_rects(xref)
+                disp_area = max(
+                    (max(0.0, r.width) * max(0.0, r.height) for r in rects),
+                    default=0.0,
+                )
+            except Exception:
+                disp_area = 0.0
+            if disp_area and disp_area < page_area * 0.06:
+                # tiny logo/icon, not a scanned document
+                continue
+            candidates.append((w * h, xref))
+        candidates.sort(reverse=True)
+
+        for _area, xref in candidates[:3]:
+            try:
+                img_obj = doc.extract_image(xref)
+                raw_img = img_obj.get("image") if img_obj else None
+            except Exception:
+                raw_img = None
+            if raw_img:
+                _ocr_image_bytes(raw_img, f"cv_page_{page_idx + 1}.png")
+
+        if len(lines) > before:
+            # De-duplicate lines produced by overlapping embedded images on the page
+            seen = set()
+            uniq = []
+            for s in lines[before:]:
+                if s not in seen:
+                    seen.add(s)
+                    uniq.append(s)
+            lines[before:] = uniq
+            return
+
+        # Fallback: render the page at higher DPI and OCR it.
+        try:
+            mat = fitz.Matrix(200 / 72, 200 / 72)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            pimg = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            buf = io.BytesIO()
+            pimg.save(buf, format="PNG")
+            _ocr_image_bytes(buf.getvalue(), f"cv_page_{page_idx + 1}.png")
+        except Exception as e:
+            print(f"Error rendering scanned CV page {page_idx + 1}: {e}")
+
+        if len(lines) == before and page_lines:
+            lines.extend(page_lines)
+
     if is_pdf and FITZ_AVAILABLE:
         doc = None
         try:
             doc = fitz.open(stream=cv_bytes, filetype="pdf")
-            mat = fitz.Matrix(150 / 72, 150 / 72)
             for page_idx, page in enumerate(doc):
-                page_text = page.get_text() or ""
-                page_lines = [s.strip() for s in page_text.splitlines() if s.strip()]
-                if len(page_lines) >= 3 or page_text.strip():
-                    # Real text layer on this page (even if short) — use it as-is.
-                    lines.extend(page_lines)
-                else:
-                    # Scanned/image page with no text layer → OCR THIS page.
-                    pix = page.get_pixmap(matrix=mat, alpha=False)
-                    pimg = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    buf = io.BytesIO()
-                    pimg.save(buf, format="PNG")
-                    before = len(lines)
-                    _ocr_image_bytes(buf.getvalue(), f"cv_page_{page_idx + 1}.png")
-                    if len(lines) == before:
-                        lines.extend(page_lines)
+                _ocr_pdf_page(doc, page, page_idx)
         except Exception as e:
             print(f"Error extracting PDF text: {e}")
         finally:
@@ -1664,7 +2171,20 @@ def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, fo
     if profile_img_bytes:
         try:
             pimg = Image.open(io.BytesIO(profile_img_bytes)).convert("RGB")
-            pimg = pimg.resize((photo_w, photo_h), Image.LANCZOS)
+            # Preserve the photo's aspect ratio: scale to fit inside the
+            # 145x165 frame (contain) and center on a neutral canvas instead of
+            # stretching the face to the frame's exact dimensions.
+            src_w, src_h = pimg.size
+            if src_w > 0 and src_h > 0:
+                scale = min(photo_w / float(src_w), photo_h / float(src_h))
+                new_w = max(1, int(round(src_w * scale)))
+                new_h = max(1, int(round(src_h * scale)))
+                pimg = pimg.resize((new_w, new_h), Image.LANCZOS)
+                photo_canvas = Image.new("RGB", (photo_w, photo_h), (246, 247, 249))
+                photo_canvas.paste(pimg, ((photo_w - new_w) // 2, (photo_h - new_h) // 2))
+                pimg = photo_canvas
+            else:
+                pimg = pimg.resize((photo_w, photo_h), Image.LANCZOS)
             mask = Image.new("L", (photo_w, photo_h), 0)
             mask_draw = ImageDraw.Draw(mask)
             mask_draw.rounded_rectangle([(0, 0), (photo_w, photo_h)], radius=12, fill=255)
@@ -2530,55 +3050,273 @@ def _get_pytesseract():
     except Exception:
         return None
 
+_TESSERACT_LANGS_CACHE = None
+
+
+def _get_tesseract_langs(pyt):
+    """Return installed Tesseract language codes (cached)."""
+    global _TESSERACT_LANGS_CACHE
+    if _TESSERACT_LANGS_CACHE is None:
+        try:
+            _TESSERACT_LANGS_CACHE = set(pyt.get_languages(config=''))
+        except Exception:
+            _TESSERACT_LANGS_CACHE = set()
+    return _TESSERACT_LANGS_CACHE
+
+
+def _crop_ocr_whitespace(img):
+    """Crop wide white scan borders around an embedded document photo to help OCR."""
+    try:
+        arr = np.array(img.convert("L"))
+        mask = arr < 240
+        rows = np.where(mask.any(axis=1))[0]
+        cols = np.where(mask.any(axis=0))[0]
+        if len(rows) == 0 or len(cols) == 0:
+            return img
+        y0, y1 = int(rows[0]), int(rows[-1]) + 1
+        x0, x1 = int(cols[0]), int(cols[-1]) + 1
+        if (y1 - y0) < img.height * 0.92 or (x1 - x0) < img.width * 0.92:
+            pad = 14
+            x0 = max(0, x0 - pad)
+            y0 = max(0, y0 - pad)
+            x1 = min(img.width, x1 + pad)
+            y1 = min(img.height, y1 + pad)
+            if (x1 - x0) >= 60 and (y1 - y0) >= 60:
+                return img.crop((x0, y0, x1, y1))
+    except Exception:
+        pass
+    return img
+
+
+_OCR_COMMON_WORDS = frozenset("""
+a an the and or but if in on at to for of from by with without as is are was were be been
+being has have had do does did will would shall should can could may might must not no yes
+this that these those it its he she they we you i me him her them us my your his their our
+who whom which what when where why how all any each every both few many much more most other
+some such only own same so than too very just also then there here into over under about after
+before during between through above below up down out off again further once per via etc
+name full first last father mother spouse guardian legal surname given date birth dob
+nationality sex gender male female country code type passport number id issue issued expiry
+place address present permanent phone mobile email contact objective summary profile personal
+information details work experience experiences employment history career professional education
+educational qualification qualifications academic background additional skills skill core key
+technical soft strengths strength abilities languages language known speaking reading writing
+hobbies hobby interests interest declaration references reference certificate certificates
+certification certifications training courses course marksheet marks sheet subjects subject max
+maximum obtained grade grades legend note total year years month months day days computer
+literacy programme program institute society vocational national profit human resource
+development organisation organization registered regd govt government act trust vide head
+office controller examiner college road exchange chawani kachi jammu kashmir india indian
+riyadh saudi arabia tel fax box page certify that mr mrs ms employed company cleared nothing
+dues whatever request upon liability certified above true correct best knowledge given chance
+service assure execute duties superior honest good communication creative self motivated track
+record able team hard working willingness learn ability deal people diplomatically positive
+attitude time management handling cash customer quality safety hygiene cleaning basic advanced
+word excel power point internet java html tally net asp programming application fundamentals
+diploma barista incharge coffee espresso drinks making sales invoice returns vouchers replenish
+empty area display help achieve store targets maintain recorders related prepare board results
+marksheet subject examination exam certificate certified institute college school university
+degree bachelor master science arts commerce computer information technology software hardware
+network database accounting finance marketing management office administration receptionist
+""".split())
+
+
+def _ocr_clean_noise_symbols(text):
+    """Remove OCR-noise tokens containing symbols that never belong in normal CV text."""
+    out = re.sub(r"\S*[\\^~`€£¥¤¢©®™«»\[\]{}<>]\S*", " ", str(text or ""))
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def _ocr_line_is_plausible(line_text, avg_conf):
+    """Confidence + lexical sanity check used to drop Tesseract gibberish lines.
+
+    Low-confidence OCR of Arabic with an English-only model produces nonsense
+    Latin words with average confidence below ~55. Real low-confidence lines
+    still contain common/domain words or look like plausible word forms.
+    High-confidence Arabic-script lines are kept; low-confidence mixed lines
+    are kept only when they still show a recognisable English label.
+    """
+    s = str(line_text or "").strip()
+    if not s:
+        return False
+    alnum = sum(1 for c in s if c.isalnum())
+    if alnum < 2:
+        return False
+    arabic_n = sum(1 for c in s if '\u0600' <= c <= '\u06FF')
+    if arabic_n >= 2:
+        if avg_conf >= 48:
+            return True
+        # Low-confidence Arabic output is often gibberish; keep it only when
+        # the same line also carries a recognisable English label (bilingual
+        # passport / certificate labels). Require a real word (3+ chars), not
+        # short function words like "is"/"AM" that survive in random noise.
+        tokens = re.findall(r"[A-Za-z]+", s)
+        return any(len(t) >= 3 and t.lower() in _OCR_COMMON_WORDS for t in tokens)
+    tokens = re.findall(r"[A-Za-z]+", s)
+    if not tokens:
+        return any(c.isdigit() for c in s) and avg_conf >= 25
+    if avg_conf >= 55:
+        return True
+    if avg_conf < 22:
+        return False
+    if re.search(r"[\\^~`€£¥¤¢©®™«»\[\]{}<>|]", s):
+        return False
+    low = [t.lower() for t in tokens]
+    suspicious = 0
+    for tok in tokens:
+        lt = tok.lower()
+        if (len(lt) >= 3 and not re.search(r"[aeiouy]", lt)) or \
+                re.search(r"[bcdfghjklmnpqrstvwxz]{4,}", lt):
+            suspicious += 1
+    if suspicious / float(len(tokens)) >= 0.5:
+        return False
+    known = 0
+    for lt in low:
+        if len(lt) < 2:
+            continue
+        if lt in _OCR_COMMON_WORDS:
+            known += 1
+        elif len(lt) >= 6 and re.search(r"(?:ing|tion|sion|ment|ness|ity|ous|ive|able|ible|ly)$", lt):
+            known += 1
+    digits = sum(1 for c in s if c.isdigit())
+    if digits >= 4 and len(tokens) <= 3:
+        return True
+    if len(tokens) <= 3:
+        if known >= 1 and (known / float(len(tokens)) >= 0.5 or avg_conf >= 45):
+            return True
+        return all(len(t) >= 3 for t in tokens) and suspicious == 0 and known >= 1
+    return known >= 2 or (known / float(len(tokens))) >= 0.34
+
+
 def _ocr_pytesseract(img_bytes):
-    """Tier 1: Local PyTesseract OCR with Arabic language support."""
+    """Tier 1: Local PyTesseract OCR with Arabic language support.
+
+    Tries the installed Arabic/English language set, crops blank scan borders,
+    and falls back to PSM 6/11 when the default page-segmentation finds no text
+    (photos/inserted documents inside a PDF page otherwise return empty OCR).
+    Low-confidence gibberish lines are dropped using Tesseract confidences.
+    """
     pyt = _get_pytesseract()
     if not pyt:
         return None
     try:
         img = _load_image_clean(img_bytes)
-        # Try Arabic+English first, then Arabic only, then English fallback
-        ocr_lang = None
-        for lang_candidate in ['ara+eng', 'ara', 'eng']:
-            try:
-                data = pyt.image_to_data(img, output_type=pyt.Output.DICT, lang=lang_candidate)
-                text = pyt.image_to_string(img, lang=lang_candidate)
-                if text and text.strip():
-                    ocr_lang = lang_candidate
-                    break
-            except Exception:
-                continue
-        if ocr_lang is None:
-            return None
-        words = []
-        # Group words by (block, par, line) so we can reconstruct full line text
-        line_groups = {}
-        for i in range(len(data.get('text', []))):
-            t_word = data['text'][i].strip()
-            if not t_word:
-                continue
-            block = data['block_num'][i]
-            par = data['par_num'][i]
-            line_num = data['line_num'][i]
-            key = (block, par, line_num)
-            if key not in line_groups:
-                line_groups[key] = []
-            line_groups[key].append({
-                'text': t_word,
-                'left': int(data['left'][i]),
-                'top': int(data['top'][i]),
-                'width': int(data['width'][i]),
-                'height': int(data['height'][i]),
-            })
-        # Flatten with full line text attached to each word
-        for key, wlist in line_groups.items():
-            line_text = ' '.join(w['text'] for w in wlist)
-            for w in wlist:
-                w['line'] = line_text
-                words.append(w)
-        return {'text': text, 'words': words}
     except Exception:
         return None
+
+    work_img = _crop_ocr_whitespace(img)
+    langs = _get_tesseract_langs(pyt)
+    if 'ara' in langs and 'eng' in langs:
+        # English-first keeps Latin text/certificates crisp while Arabic script
+        # is still recognised by the Arabic model on the same page.
+        lang_candidates = ['eng+ara', 'eng', 'ara']
+    elif 'ara' in langs:
+        lang_candidates = ['ara', 'eng']
+    else:
+        lang_candidates = ['eng']
+
+    best = None  # (data, text, score)
+    best_score = -1
+
+    def _alnum_count(text):
+        return sum(1 for c in (text or "") if c.isalnum() or '\u0600' <= c <= '\u06FF')
+
+    for lang in lang_candidates:
+        for psm in (3, 6, 11):
+            try:
+                config = f"--psm {psm}"
+                data = pyt.image_to_data(work_img, output_type=pyt.Output.DICT, lang=lang, config=config)
+                text = pyt.image_to_string(work_img, lang=lang, config=config) or ""
+            except Exception:
+                continue
+            alnum = _alnum_count(text)
+            words_n = len([w for w in text.split() if any(ch.isalnum() for ch in w)])
+            score = alnum + words_n * 2
+            if score > best_score:
+                best_score = score
+                best = (data, text)
+            if psm == 3 and alnum >= 80 and words_n >= 10:
+                break
+            if psm == 6 and alnum >= 40:
+                break
+        if best is not None and _alnum_count(best[1]) >= 80:
+            break
+
+    if best is None or not (best[1] or "").strip():
+        return None
+    data, text = best
+
+    words = []
+    # Group words by (block, par, line) so we can reconstruct full line text
+    # and use per-line confidence to discard OCR gibberish.
+    line_groups = {}
+    line_order = []
+    n_items = len(data.get('text', []))
+    for i in range(n_items):
+        t_word = (data['text'][i] or '').strip()
+        if not t_word:
+            continue
+        block = data['block_num'][i]
+        par = data['par_num'][i]
+        line_num = data['line_num'][i]
+        key = (block, par, line_num)
+        if key not in line_groups:
+            line_groups[key] = []
+            line_order.append(key)
+        try:
+            conf_val = float(data['conf'][i])
+        except Exception:
+            conf_val = -1.0
+        line_groups[key].append({
+            'text': t_word,
+            'left': int(data['left'][i]),
+            'top': int(data['top'][i]),
+            'width': int(data['width'][i]),
+            'height': int(data['height'][i]),
+            'conf': conf_val,
+        })
+
+    kept_lines = []
+    for key in line_order:
+        wlist = line_groups[key]
+        raw_line = ' '.join(w['text'] for w in wlist)
+        cleaned_line = _ocr_clean_noise_symbols(raw_line)
+        if not cleaned_line:
+            continue
+        confs = [w['conf'] for w in wlist if w.get('conf', -1) >= 0]
+        avg_conf = (sum(confs) / float(len(confs))) if confs else 0.0
+        if not _ocr_line_is_plausible(cleaned_line, avg_conf):
+            continue
+        # Keep cleaned symbol-free words; attach full line text for overlays
+        clean_parts = cleaned_line.split()
+        # If stripping noise tokens changed the line, rebuild its word entries
+        # proportionally from the cleaned text (coordinates fall back to the
+        # first/last word span of the original line).
+        if len(clean_parts) == len(wlist):
+            kept_wlist = wlist
+        else:
+            kept_wlist = []
+            base_left = min(w['left'] for w in wlist)
+            base_top = min(w['top'] for w in wlist)
+            for part in clean_parts:
+                kept_wlist.append({
+                    'text': part,
+                    'left': base_left,
+                    'top': base_top,
+                    'width': max(w['width'] for w in wlist),
+                    'height': max(w['height'] for w in wlist),
+                    'conf': avg_conf,
+                })
+        for w in kept_wlist:
+            w['line'] = cleaned_line
+            words.append(w)
+        kept_lines.append(cleaned_line)
+
+    final_text = "\n".join(kept_lines).strip()
+    if not final_text:
+        return None
+    return {'text': final_text, 'words': words}
 
 def _ocr_space(img_bytes, filename="cv_img.jpg"):
     """Tier 2: OCR.space Free High-Accuracy API with Word Bounding Boxes."""
