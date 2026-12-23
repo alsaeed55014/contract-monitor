@@ -2405,13 +2405,54 @@ def _is_doc_binary(data):
     return data[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
 
 
+def _reportlab_arabic_font_name():
+    """Register an Arabic-capable TTF for ReportLab and return its font name.
+
+    Helvetica (Type1) has no Arabic glyphs — Arabic text renders as black
+    squares — so prefer the bundled Arial (Arabic + Latin), then system fonts.
+    Returns None when no Arabic-capable font file exists on this machine.
+    """
+    try:
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+    except Exception:
+        return None
+    if "CvArabic" in pdfmetrics.getRegisteredFontNames():
+        return "CvArabic"
+    fonts_dir = os.path.join(BASE_DIR, "fonts")
+    win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    candidates = [
+        os.path.join(fonts_dir, "arial.ttf"),
+        os.path.join(fonts_dir, "NotoSansArabic-Regular.ttf"),
+        os.path.join(win_fonts, "arial.ttf"),
+        os.path.join(win_fonts, "tahoma.ttf"),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    ]
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        try:
+            pdfmetrics.registerFont(TTFont("CvArabic", path))
+            return "CvArabic"
+        except Exception:
+            continue
+    return None
+
+
 def text_to_pdf_bytes(text, title="CV"):
     """Render plain text into a clean A4 PDF using reportlab."""
     try:
+        from xml.sax.saxutils import escape as _xml_escape
+
         buffer = io.BytesIO()
         styles = getSampleStyleSheet()
         style = styles["Normal"]
-        style.fontName = "Helvetica"
+        has_ar = any("\u0600" <= c <= "\u06FF" or "\u0750" <= c <= "\u077F" for c in text)
+        if has_ar:
+            _ar_font = _reportlab_arabic_font_name()
+            if _ar_font:
+                style.fontName = _ar_font
         style.fontSize = 11
         style.leading = 16
         doc = SimpleDocTemplate(
@@ -2423,7 +2464,10 @@ def text_to_pdf_bytes(text, title="CV"):
         story = []
         for line in text.split("\n"):
             if line.strip():
-                story.append(Paragraph(line, style))
+                # Shape Arabic (presentation forms + BiDi) so it renders connected
+                # RTL; escape afterwards so &, <, > survive ReportLab's XML parser.
+                _line = prepare_arabic_text(line) if has_ar else line
+                story.append(Paragraph(_xml_escape(_line), style))
             story.append(Spacer(1, 6))
         doc.build(story)
         buffer.seek(0)

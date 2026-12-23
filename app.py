@@ -3929,26 +3929,48 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                 _ar_rx = _rx2.compile(r'[\u0600-\u06FF]')
                 _emoji_rx = _rx2.compile('[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]')
                 _proj = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fonts')
-                _ar = os.path.join(_proj, 'NotoSansArabic-Regular.ttf')
-                _ar_b = os.path.join(_proj, 'NotoSansArabic-Bold.ttf')
-                try:
-                    pdfmetrics.registerFont(TTFont('ArabicRegular', _ar))
-                    pdfmetrics.registerFont(TTFont('ArabicBold', _ar_b))
-                    _f_reg, _f_bold = 'ArabicRegular', 'ArabicBold'
-                except Exception:
-                    _f_reg, _f_bold = 'Helvetica', 'Helvetica-Bold'
-                _lat = os.path.join(_proj, 'arial.ttf')
-                _lat_b = os.path.join(_proj, 'arialbd.ttf')
-                if not (os.path.exists(_lat) and os.path.exists(_lat_b)):
-                    _win_dir = os.environ.get('WINDIR', r'C:\Windows')
-                    _lat = os.path.join(_win_dir, 'Fonts', 'arial.ttf')
-                    _lat_b = os.path.join(_win_dir, 'Fonts', 'arialbd.ttf')
-                try:
-                    pdfmetrics.registerFont(TTFont('LatinRegular', _lat))
-                    pdfmetrics.registerFont(TTFont('LatinBold', _lat_b))
-                    _l_reg, _l_bold = 'LatinRegular', 'LatinBold'
-                except Exception:
-                    _l_reg, _l_bold = 'Helvetica', 'Helvetica-Bold'
+                _win_fonts = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
+                # Arabic-capable fonts only: Helvetica (Type1) has no Arabic glyphs and
+                # renders every Arabic character as a black square. NotoSansArabic is
+                # NOT bundled in fonts/, so fall back to the bundled Arial (Arabic +
+                # Latin, tracked in git), then Windows/Linux system fonts.
+                _ar_pairs = [
+                    (os.path.join(_proj, 'NotoSansArabic-Regular.ttf'), os.path.join(_proj, 'NotoSansArabic-Bold.ttf')),
+                    (os.path.join(_proj, 'arial.ttf'), os.path.join(_proj, 'arialbd.ttf')),
+                    (os.path.join(_win_fonts, 'arial.ttf'), os.path.join(_win_fonts, 'arialbd.ttf')),
+                    (os.path.join(_win_fonts, 'tahoma.ttf'), os.path.join(_win_fonts, 'tahomabd.ttf')),
+                    ('/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf', '/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf'),
+                    ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'),
+                ]
+
+                def _reg_font(_name, _path):
+                    if _name in pdfmetrics.getRegisteredFontNames():
+                        return True
+                    if not _path or not os.path.exists(_path):
+                        return False
+                    try:
+                        pdfmetrics.registerFont(TTFont(_name, _path))
+                        return True
+                    except Exception:
+                        return False
+
+                _f_reg, _f_bold = 'Helvetica', 'Helvetica-Bold'
+                for _rp, _bp in _ar_pairs:
+                    _okr, _okb = _reg_font('ArabicRegular', _rp), _reg_font('ArabicBold', _bp)
+                    if _okr or _okb:
+                        _f_reg = 'ArabicRegular' if _okr else 'ArabicBold'
+                        _f_bold = 'ArabicBold' if _okb else 'ArabicRegular'
+                        break
+                _l_reg, _l_bold = 'Helvetica', 'Helvetica-Bold'
+                for _rp, _bp in _ar_pairs[1:3]:  # bundled / Windows Arial for Latin
+                    _okr, _okb = _reg_font('LatinRegular', _rp), _reg_font('LatinBold', _bp)
+                    if _okr or _okb:
+                        _l_reg = 'LatinRegular' if _okr else 'LatinBold'
+                        _l_bold = 'LatinBold' if _okb else 'LatinRegular'
+                        break
+                if _l_reg == 'Helvetica' and _f_reg != 'Helvetica':
+                    # No separate Latin font found; the fonts above also cover Latin.
+                    _l_reg, _l_bold = _f_reg, _f_bold
 
                 def _sh(_t):
                     _t = _emoji_rx.sub('', str(_t))
