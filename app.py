@@ -7317,11 +7317,10 @@ def __apply_pinned_columns(df_or_style, cfg=None):
                 pass
 
         # Exact fit: content + minimal cell padding, no extra blank on the sides.
-        # Max raised so long headers (AR ~34 chars, EN originals) never truncate;
-        # horizontal scroll is preserved for wide tables.
-        fit_px = int(max_px + 14)
+        # Sized to the actual text width (rows/header) so columns don't look wider than content.
+        fit_px = int(max_px + 8)
         # Clamp to avoid one long column (e.g. skills) blowing up the layout
-        fit_px = max(50, min(fit_px, 460))
+        fit_px = max(38, min(fit_px, 460))
 
         if col in cfg:
             existing = cfg[col]
@@ -9502,7 +9501,7 @@ def render_employee_reports_content():
                 if _col not in df.columns or df.empty:
                     continue
                 _max_px = max((_est_px(v) for v in df[_col].astype(str)), default=0)
-                _target = int(min(_cap, _max_px + 28))
+                _target = int(min(_cap, _max_px + 8))
                 _cur = 0
                 try:
                     _cur = int(cfg[_col].get("width") or 0)
