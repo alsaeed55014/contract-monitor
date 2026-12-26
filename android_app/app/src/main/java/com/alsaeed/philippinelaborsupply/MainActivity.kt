@@ -79,6 +79,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateBannerSubtitle: TextView
     private lateinit var btnUpdateAction: AppCompatButton
     private lateinit var btnUpdateDismiss: TextView
+    private lateinit var scrollControls: LinearLayout
+    private lateinit var btnScrollTop: TextView
+    private lateinit var btnScrollBottom: TextView
 
     private var pendingApkDownloadUrl: String? = null
 
@@ -219,12 +222,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildLaunchUrl(): String {
-        val baseParams = "embed=true&embed_options=dark_theme&embed_options=hide_loading_screen&mobile_app=1"
         val token = SessionStore.getToken(this)
         return if (!token.isNullOrBlank()) {
-            "${BuildConfig.APP_URL}/?$baseParams&mt=${Uri.encode(token)}"
+            "${BuildConfig.APP_URL}/?mobile_app=1&mt=${Uri.encode(token)}"
         } else {
-            "${BuildConfig.APP_URL}/?$baseParams"
+            "${BuildConfig.APP_URL}/?mobile_app=1"
         }
     }
 
@@ -268,6 +270,17 @@ class MainActivity : AppCompatActivity() {
         updateBannerSubtitle = findViewById(R.id.updateBannerSubtitle)
         btnUpdateAction = findViewById(R.id.btnUpdateAction)
         btnUpdateDismiss = findViewById(R.id.btnUpdateDismiss)
+        scrollControls = findViewById(R.id.scrollControls)
+        btnScrollTop = findViewById(R.id.btnScrollTop)
+        btnScrollBottom = findViewById(R.id.btnScrollBottom)
+
+        btnScrollTop.setOnClickListener {
+            scrollWebPage(toBottom = false)
+        }
+
+        btnScrollBottom.setOnClickListener {
+            scrollWebPage(toBottom = true)
+        }
 
         btnUpdateDismiss.setOnClickListener {
             SessionStore.setPendingWebUpdateSummary(this, null)
@@ -314,6 +327,8 @@ class MainActivity : AppCompatActivity() {
         swipeRefresh.setProgressBackgroundColorSchemeColor(
             ContextCompat.getColor(this, R.color.surface_card)
         )
+        // Require an intentional downward pull at the very top so normal scrolling is 100% smooth
+        swipeRefresh.setDistanceToTriggerSync(320)
 
         // Only allow pull-to-refresh when both WebView and Streamlit inner scroll container are at the very top
         swipeRefresh.setOnChildScrollUpCallback { _, _ ->
@@ -562,10 +577,14 @@ class MainActivity : AppCompatActivity() {
             offlineMessage.setText(R.string.error_description)
         }
         offlineOverlay.visibility = View.VISIBLE
+        scrollControls.visibility = View.GONE
     }
 
     private fun hideOfflineScreen() {
         offlineOverlay.visibility = View.GONE
+        if (isSplashDismissed) {
+            scrollControls.visibility = View.VISIBLE
+        }
     }
 
     private fun showWebUpdateBanner(summary: String) {
@@ -602,8 +621,69 @@ class MainActivity : AppCompatActivity() {
             .withEndAction {
                 splashOverlay.visibility = View.GONE
                 splashOverlay.alpha = 1f
+                if (offlineOverlay.visibility != View.VISIBLE) {
+                    scrollControls.visibility = View.VISIBLE
+                }
             }
             .start()
+    }
+
+    private fun scrollWebPage(toBottom: Boolean) {
+        val directionFlag = if (toBottom) "true" else "false"
+        val js = """
+            (function() {
+                try {
+                    var toBottom = $directionFlag;
+                    var docs = [document];
+                    var frames = document.querySelectorAll('iframe');
+                    for (var i = 0; i < frames.length; i++) {
+                        try {
+                            if (frames[i].contentDocument) docs.push(frames[i].contentDocument);
+                        } catch (e) {}
+                    }
+                    var selectors = [
+                        '[data-testid="stMain"]',
+                        'section.stMain',
+                        '[data-testid="stAppViewContainer"]',
+                        'section.main',
+                        '.main'
+                    ];
+                    var bestEl = null;
+                    var bestScrollable = 0;
+                    for (var dIdx = 0; dIdx < docs.length; dIdx++) {
+                        var d = docs[dIdx];
+                        // If sidebar is currently open, scroll the sidebar itself
+                        var sb = d.querySelector('section[data-testid="stSidebar"][aria-expanded="true"] [data-testid="stSidebarContent"]');
+                        if (sb && sb.scrollHeight > sb.clientHeight + 20) {
+                            bestEl = sb;
+                            bestScrollable = sb.scrollHeight - sb.clientHeight;
+                            break;
+                        }
+                        for (var sIdx = 0; sIdx < selectors.length; sIdx++) {
+                            var el = d.querySelector(selectors[sIdx]);
+                            if (el) {
+                                var diff = el.scrollHeight - el.clientHeight;
+                                if (diff > bestScrollable) {
+                                    bestScrollable = diff;
+                                    bestEl = el;
+                                }
+                            }
+                        }
+                    }
+                    if (bestEl && bestScrollable > 10) {
+                        var targetY = toBottom ? bestEl.scrollHeight : 0;
+                        bestEl.scrollTo({ top: targetY, behavior: 'smooth' });
+                    } else {
+                        for (var dIdx2 = 0; dIdx2 < docs.length; dIdx2++) {
+                            var win = docs[dIdx2].defaultView || window;
+                            var h = (docs[dIdx2].documentElement && docs[dIdx2].documentElement.scrollHeight) || 99999;
+                            win.scrollTo({ top: toBottom ? h : 0, behavior: 'smooth' });
+                        }
+                    }
+                } catch (e) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun handleLocalSessionRevoked(reason: String, reloadWebView: Boolean) {
@@ -615,7 +695,7 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, msgRes, Toast.LENGTH_LONG).show()
 
         if (reloadWebView) {
-            webView.loadUrl("${BuildConfig.APP_URL}/?embed=true&embed_options=dark_theme&embed_options=hide_loading_screen&mobile_app=1")
+            webView.loadUrl("${BuildConfig.APP_URL}/?mobile_app=1")
         }
     }
 
@@ -652,19 +732,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Inject CSS + lightweight scroll/download/ready bridge into BOTH outer shell
-    // and Streamlit Cloud's same-origin inner iframe so the app looks 100% native.
+    // Inject CSS + real-time scroll/download/ready bridge into BOTH outer shell
+    // and Streamlit Cloud's same-origin inner iframe while keeping the Sidebar Toggle 100% visible.
     private fun injectNativeAppEnhancements() {
         val js = """
             (function() {
                 try {
                     var cssText = [
-                        'html, body { background-color: #000000 !important; overscroll-behavior-y: contain; }',
-                        'footer, #MainMenu, [data-testid="stToolbar"], [data-testid="stDecoration"],',
+                        'html, body { background-color: #000000 !important; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }',
+                        'footer, #MainMenu, [data-testid="stToolbarActions"], [data-testid="stMainMenu"],',
+                        '[data-testid="stAppDeployButton"], [data-testid="stDecoration"],',
                         '[data-testid="stStatusWidget"], [data-testid="manage-app-button"], .stDeployButton,',
                         '[class*="viewerBadge"], [class*="_profileContainer"], [class*="StatusWidget"],',
                         'a[href*="streamlit.io/cloud"] { display: none !important; visibility: hidden !important; }',
-                        'header[data-testid="stHeader"] { background: transparent !important; }'
+                        'header[data-testid="stHeader"] { background: transparent !important; height: auto !important; min-height: 0 !important; overflow: visible !important; pointer-events: none !important; }',
+                        '[data-testid="stToolbar"] { display: flex !important; visibility: visible !important; background: transparent !important; pointer-events: none !important; }',
+                        '[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"], [data-testid="stSidebarCollapseButton"], button[aria-label*="sidebar" i] { display: flex !important; visibility: visible !important; opacity: 1 !important; pointer-events: auto !important; }',
+                        '[data-testid="stMain"], section.stMain, [data-testid="stAppViewContainer"], section.main, [data-testid="stSidebarContent"] { -webkit-overflow-scrolling: touch !important; touch-action: pan-y pan-x !important; }'
                     ].join('\n');
 
                     function getDocs() {
@@ -681,6 +765,35 @@ class MainActivity : AppCompatActivity() {
                         return docs;
                     }
 
+                    function computeAtTop() {
+                        var docs = getDocs();
+                        for (var i = 0; i < docs.length; i++) {
+                            var d = docs[i];
+                            // Disable pull-to-refresh whenever sidebar is open so sidebar scrolls freely
+                            if (d.querySelector('section[data-testid="stSidebar"][aria-expanded="true"]')) {
+                                return false;
+                            }
+                            var w = d.defaultView || window;
+                            var winTop = (w && w.scrollY) || (d.documentElement && d.documentElement.scrollTop) || 0;
+                            if (winTop > 2) return false;
+                            var sels = ['[data-testid="stMain"]', 'section.stMain', '[data-testid="stAppViewContainer"]', 'section.main', '[data-testid="stSidebarContent"]'];
+                            for (var j = 0; j < sels.length; j++) {
+                                var el = d.querySelector(sels[j]);
+                                if (el && el.scrollTop > 2) return false;
+                            }
+                        }
+                        return true;
+                    }
+
+                    function reportScrollNow() {
+                        try {
+                            var atTop = computeAtTop();
+                            if (window.AndroidBridge && window.AndroidBridge.updateScrollTop) {
+                                window.AndroidBridge.updateScrollTop(atTop);
+                            }
+                        } catch (e) {}
+                    }
+
                     function applyCssToAllDocs() {
                         var docs = getDocs();
                         for (var i = 0; i < docs.length; i++) {
@@ -690,6 +803,12 @@ class MainActivity : AppCompatActivity() {
                                 style.id = 'pls-native-style';
                                 style.innerHTML = cssText;
                                 d.head.appendChild(style);
+                            }
+                            if (d && !d.__plsScrollDocHooked) {
+                                d.__plsScrollDocHooked = true;
+                                d.addEventListener('scroll', reportScrollNow, true);
+                                d.addEventListener('touchstart', reportScrollNow, { passive: true, capture: true });
+                                d.addEventListener('touchmove', reportScrollNow, { passive: true, capture: true });
                             }
                             if (d && !d.__plsDownloadHooked) {
                                 d.__plsDownloadHooked = true;
@@ -710,32 +829,11 @@ class MainActivity : AppCompatActivity() {
 
                     if (!window.__plsScrollHooked) {
                         window.__plsScrollHooked = true;
-                        var reportScroll = function() {
+                        window.addEventListener('scroll', reportScrollNow, true);
+                        setInterval(function() {
                             applyCssToAllDocs();
-                            var atTop = true;
-                            var docs = getDocs();
-                            for (var i = 0; i < docs.length; i++) {
-                                var d = docs[i];
-                                var w = d.defaultView || window;
-                                var winTop = (w && w.scrollY) || (d.documentElement && d.documentElement.scrollTop) || 0;
-                                var c1 = d.querySelector('[data-testid="stAppViewContainer"]');
-                                var c2 = d.querySelector('section.main');
-                                var c3 = d.querySelector('[data-testid="stSidebarContent"]');
-                                var t1 = c1 ? c1.scrollTop : 0;
-                                var t2 = c2 ? c2.scrollTop : 0;
-                                var t3 = c3 ? c3.scrollTop : 0;
-                                if (winTop > 2 || t1 > 2 || t2 > 2 || t3 > 2) {
-                                    atTop = false;
-                                    break;
-                                }
-                            }
-                            if (window.AndroidBridge && window.AndroidBridge.updateScrollTop) {
-                                window.AndroidBridge.updateScrollTop(atTop);
-                            }
-                        };
-                        document.addEventListener('scroll', reportScroll, true);
-                        window.addEventListener('scroll', reportScroll, true);
-                        setInterval(reportScroll, 500);
+                            reportScrollNow();
+                        }, 400);
                     }
 
                     if (!window.__plsReadyWatch) {

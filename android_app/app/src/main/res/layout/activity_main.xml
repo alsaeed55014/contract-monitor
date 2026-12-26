@@ -109,6 +109,50 @@
 
     </LinearLayout>
 
+    <!-- Sleek Floating Luxury Gold Quick-Scroll Controls (Top / Bottom) for effortless mobile navigation -->
+    <LinearLayout
+        android:id="@+id/scrollControls"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_marginStart="12dp"
+        android:layout_marginBottom="22dp"
+        android:alpha="0.88"
+        android:elevation="8dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/btnScrollTop"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:background="@drawable/bg_scroll_fab"
+            android:clickable="true"
+            android:contentDescription="@string/cd_scroll_top"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="▲"
+            android:textColor="@color/luxury_gold_light"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnScrollBottom"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_scroll_fab"
+            android:clickable="true"
+            android:contentDescription="@string/cd_scroll_bottom"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="▼"
+            android:textColor="@color/luxury_gold_light"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+    </LinearLayout>
+
     <!-- Luxury Branded Splash Overlay (matches web app radial #001F3F -> #000000 & #D4AF37 Gold) -->
     <LinearLayout
         android:id="@+id/splashOverlay"

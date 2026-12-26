@@ -1516,50 +1516,94 @@ def get_css(lang='ar'):
                 display: none !important;
             }}
 
-            /* 13) STYLED NEON RED SIDEBAR TOGGLE (Updated to Red) */
-            /* This target works for BOTH "Open" and "Close" states */
-            button[data-testid="stSidebarCollapse"],
-            button[aria-label*="sidebar"],
-            .st-emotion-cache-not-found button[kind="headerNoPadding"] {{
+            /* 13) STYLED LUXURY GOLD SIDEBAR TOGGLE (Visible in BOTH Open & Closed states on Streamlit 1.54+) */
+            header[data-testid="stHeader"] {{
+                background: transparent !important;
+                height: auto !important;
+                min-height: 0 !important;
+                overflow: visible !important;
+                pointer-events: none !important;
+                z-index: 999999 !important;
+            }}
+
+            [data-testid="stToolbar"] {{
                 display: flex !important;
                 visibility: visible !important;
+                background: transparent !important;
+                pointer-events: none !important;
+            }}
+
+            [data-testid="stExpandSidebarButton"],
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="stSidebarCollapseButton"],
+            button[data-testid="stExpandSidebarButton"],
+            button[data-testid="stSidebarCollapse"],
+            button[aria-label*="sidebar" i],
+            [data-testid="stSidebarCollapsedControl"] button,
+            [data-testid="stSidebarCollapseButton"] button {{
+                display: flex !important;
+                visibility: visible !important;
+                opacity: 1 !important;
+                pointer-events: auto !important;
+            }}
+
+            button[data-testid="stExpandSidebarButton"],
+            [data-testid="stExpandSidebarButton"] button,
+            [data-testid="stSidebarCollapsedControl"] button,
+            [data-testid="stSidebarCollapseButton"] button,
+            button[data-testid="stSidebarCollapse"],
+            button[aria-label*="sidebar" i] {{
                 position: fixed !important;
-                top: 10px !important;
-                {toggle_side}: 15px !important;
+                top: 12px !important;
+                {toggle_side}: 14px !important;
                 {toggle_opposite}: auto !important;
                 z-index: 9999999 !important;
-                background-color: #FF0000 !important; /* Neon Red */
-                border: 2px solid #8B0000 !important;
-                border-radius: 50% !important;
-                box-shadow: 0 0 15px #FF0000, 0 0 30px rgba(255, 0, 0, 0.4) !important;
                 width: 44px !important;
                 height: 44px !important;
+                min-width: 44px !important;
+                min-height: 44px !important;
+                border-radius: 12px !important;
+                background: linear-gradient(135deg, rgba(10, 22, 40, 0.94), rgba(0, 0, 0, 0.94)) !important;
+                border: 1.8px solid #D4AF37 !important;
+                box-shadow: 0 4px 16px rgba(212, 175, 55, 0.45) !important;
+                color: #F2D57E !important;
+                align-items: center !important;
+                justify-content: center !important;
+                padding: 0 !important;
+            }}
+
+            /* Ensure expanded sidebar sits cleanly above page content on mobile */
+            section[data-testid="stSidebar"][aria-expanded="true"] {{
+                z-index: 9999990 !important;
+            }}
+
+            button[data-testid="stExpandSidebarButton"] svg,
+            button[data-testid="stExpandSidebarButton"] span,
+            [data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"],
+            [data-testid="stSidebarCollapseButton"] svg,
+            [data-testid="stSidebarCollapseButton"] span,
+            [data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+            [data-testid="stSidebarCollapsedControl"] svg,
+            button[data-testid="stSidebarCollapse"] svg,
+            button[aria-label*="sidebar" i] svg {{
+                fill: #F2D57E !important;
+                color: #F2D57E !important;
+                stroke: #F2D57E !important;
+                font-size: 26px !important;
                 opacity: 1 !important;
+                width: auto !important;
+                height: auto !important;
             }}
 
-            /* Ensure the icon inside is White and clearly visible */
-            button[aria-label*="sidebar"] svg,
-            button[data-testid="stSidebarCollapse"] svg {{
-                fill: #FFFFFF !important;
-                color: #FFFFFF !important;
-                width: 26px !important;
-                height: 26px !important;
-                stroke: #FFFFFF !important;
-                stroke-width: 0.5px;
-            }}
-
-            /* Pulse animation for Neon White effect */
-            button[aria-label*="sidebar"],
-            button[data-testid="stSidebarCollapseButton"],
-            button[data-testid="stSidebarCollapse"] {{
-                animation: neon-white-pulse 2s infinite alternate !important;
-                background: rgba(255, 255, 255, 0.1) !important;
-                border: 1px solid #FFFFFF !important;
-            }}
-
-            @keyframes neon-white-pulse {{
-                0% {{ box-shadow: 0 0 8px #FFFFFF, 0 0 15px rgba(255, 255, 255, 0.3); }}
-                100% {{ box-shadow: 0 0 15px #FFFFFF, 0 0 30px rgba(255, 255, 255, 0.6); }}
+            /* Smooth native touch scrolling across Streamlit 1.54 containers */
+            [data-testid="stMain"],
+            section.stMain,
+            [data-testid="stAppViewContainer"],
+            section.main,
+            [data-testid="stSidebarContent"] {{
+                -webkit-overflow-scrolling: touch !important;
+                scroll-behavior: smooth !important;
+                touch-action: pan-y pan-x !important;
             }}
 
             /* 14) Log Message Cards */
@@ -2841,7 +2885,10 @@ if st.session_state.get('_is_mobile_app'):
     st.markdown(
         """
         <style>
-            [data-testid="stToolbar"],
+            /* Hide ONLY Streamlit chrome/badges while keeping stToolbar & stExpandSidebarButton visible! */
+            [data-testid="stToolbarActions"],
+            [data-testid="stMainMenu"],
+            [data-testid="stAppDeployButton"],
             [data-testid="stStatusWidget"],
             [data-testid="stDecoration"],
             [data-testid="manage-app-button"],
@@ -2852,6 +2899,24 @@ if st.session_state.get('_is_mobile_app'):
             [class*="_profileContainer"] {
                 display: none !important;
                 visibility: hidden !important;
+            }
+            header[data-testid="stHeader"] {
+                background: transparent !important;
+                height: auto !important;
+                min-height: 0 !important;
+                overflow: visible !important;
+                pointer-events: none !important;
+            }
+            [data-testid="stToolbar"] {
+                display: flex !important;
+                visibility: visible !important;
+                background: transparent !important;
+                pointer-events: none !important;
+            }
+            ::-webkit-scrollbar { width: 10px !important; height: 10px !important; }
+            ::-webkit-scrollbar-thumb {
+                background: linear-gradient(180deg, #B8860B, #F2D57E) !important;
+                border-radius: 10px !important;
             }
         </style>
         """,

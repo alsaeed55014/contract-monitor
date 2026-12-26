@@ -62,4 +62,6 @@
     <string name="apk_update_banner_title">📲 يتوفر إصدار جديد للتطبيق (%1$s)</string>
     <string name="apk_update_banner_sub">اضغط لتنزيل وتثبيت النسخة الأحدث</string>
     <string name="apk_update_banner_btn">تنزيل</string>
+    <string name="cd_scroll_top">الانتقال لأعلى الصفحة</string>
+    <string name="cd_scroll_bottom">الانتقال لأسفل الصفحة</string>
 </resources>
