@@ -97,6 +97,7 @@ CV_STATE_KEYS = [
     'cv_detected_phones', 'cv_detected_emails', 'cv_ocr_done', 'cv_ocr_arabic_failed',
     'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
     'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
+    'cv_original_pdf', 'cv_original_ocr', 'cv_clean_txt_prev', 'cv_manual_custom_input',
 ]
 
 
@@ -1091,6 +1092,123 @@ def _detect_face_skin_box(pil_img):
         return None
 
 
+def _trim_photo_crop_margins(pil_img, box, face_box):
+    """Tighten a face-centered photo crop by stripping outer page background
+    and detached 1-6px scan-shadow frame edges while never clipping the face.
+    """
+    try:
+        x0, y0, x1, y1 = [int(v) for v in box]
+        fx1, fy1, fx2, fy2 = [int(v) for v in face_box]
+        w, h = pil_img.size
+        if x1 - x0 < 36 or y1 - y0 < 36:
+            return (x0, y0, x1, y1)
+        arr = np.array(pil_img.convert("RGB")).astype(np.float32)
+
+        # Estimate the surrounding page/sidebar background color just outside the box
+        samples = []
+        if x0 >= 4:
+            samples.append(arr[y0:y1, max(0, x0 - 6):x0].reshape(-1, 3))
+        if x1 + 4 <= w:
+            samples.append(arr[y0:y1, x1:min(w, x1 + 6)].reshape(-1, 3))
+        if y0 >= 4:
+            samples.append(arr[max(0, y0 - 6):y0, x0:x1].reshape(-1, 3))
+        if y1 + 4 <= h:
+            samples.append(arr[y1:min(h, y1 + 6), x0:x1].reshape(-1, 3))
+        if samples:
+            bg = np.median(np.vstack(samples), axis=0)
+        else:
+            bg = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+
+        sub = arr[y0:y1, x0:x1]
+        diff = np.sqrt(((sub - bg) ** 2).sum(axis=2))
+        fg = diff > 28.0
+        col_frac = fg.mean(axis=0)
+        row_frac = fg.mean(axis=1)
+
+        bw = x1 - x0
+        bh = y1 - y0
+        # Find the main connected foreground span covering the face horizontally
+        face_rel_l = max(0, min(bw - 1, fx1 - x0))
+        face_rel_r = max(0, min(bw - 1, fx2 - x0))
+        face_rel_t = max(0, min(bh - 1, fy1 - y0))
+        face_rel_b = max(0, min(bh - 1, fy2 - y0))
+
+        # Trim pure outer background first
+        lx = 0
+        while lx < face_rel_l and col_frac[lx] < 0.08:
+            lx += 1
+        rx = bw - 1
+        while rx > face_rel_r and col_frac[rx] < 0.08:
+            rx -= 1
+        ty = 0
+        while ty < face_rel_t and row_frac[ty] < 0.08:
+            ty += 1
+        by = bh - 1
+        while by > face_rel_b and row_frac[by] < 0.08:
+            by -= 1
+
+        # Strip detached thin outer scan-border/shadow line (1..7px strip
+        # separated from the portrait body by a background gap of >= 2px).
+        def _strip_outer_edge_left(cur_l, limit_l):
+            if limit_l - cur_l < 16:
+                return cur_l
+            max_scan = min(limit_l - 4, cur_l + max(14, int(bw * 0.14)))
+            for p in range(cur_l + 1, max_scan):
+                if col_frac[p] < 0.14:
+                    q = p
+                    while q < limit_l and col_frac[q] < 0.16:
+                        q += 1
+                    if q < limit_l and col_frac[q] >= 0.18:
+                        return q
+            return cur_l
+
+        def _strip_outer_edge_right(cur_r, limit_r):
+            if cur_r - limit_r < 16:
+                return cur_r
+            min_scan = max(limit_r + 4, cur_r - max(14, int(bw * 0.14)))
+            for p in range(cur_r - 1, min_scan, -1):
+                if col_frac[p] < 0.14:
+                    q = p
+                    while q > limit_r and col_frac[q] < 0.16:
+                        q -= 1
+                    if q > limit_r and col_frac[q] >= 0.18:
+                        return q
+            return cur_r
+
+        def _strip_outer_edge_bottom(cur_b, limit_b):
+            if cur_b - limit_b < 16:
+                return cur_b
+            min_scan = max(limit_b + 4, cur_b - max(12, int(bh * 0.10)))
+            for p in range(cur_b - 1, min_scan, -1):
+                if row_frac[p] < 0.14:
+                    q = p
+                    while q > limit_b and row_frac[q] < 0.16:
+                        q -= 1
+                    if q > limit_b and row_frac[q] >= 0.18:
+                        return q
+            return cur_b
+
+        lx = _strip_outer_edge_left(lx, face_rel_l)
+        rx = _strip_outer_edge_right(rx, face_rel_r)
+        by = _strip_outer_edge_bottom(by, face_rel_b)
+
+        pad_x = max(3, int(round((rx - lx) * 0.025)))
+        pad_top = max(4, int(round((by - ty) * 0.03)))
+        pad_bot = max(2, int(round((by - ty) * 0.015)))
+
+        nx0 = max(x0, x0 + lx - pad_x)
+        nx1 = min(x1, x0 + rx + 1 + pad_x)
+        ny0 = max(y0, y0 + ty - pad_top)
+        ny1 = min(y1, y0 + by + 1 + pad_bot)
+
+        # Ensure trimmed box is still a valid portrait/square photo covering the face
+        if (nx1 - nx0) >= max(40, fx2 - fx1 + 10) and (ny1 - ny0) >= max(40, fy2 - fy1 + 10):
+            return (int(nx0), int(ny0), int(nx1), int(ny1))
+    except Exception:
+        pass
+    return (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+
+
 def _photo_box_around_face(pil_img, face_info):
     """Expand a detected face into the rectangular CV photo surrounding it."""
     try:
@@ -1141,7 +1259,7 @@ def _photo_box_around_face(pil_img, face_info):
             bottom = min(h, top + target_h)
         if bottom - top < 30:
             return None
-        return (x_left, int(top), x_right, int(bottom))
+        return _trim_photo_crop_margins(pil_img, (x_left, int(top), x_right, int(bottom)), face_box)
     except Exception:
         return None
 
@@ -2784,41 +2902,89 @@ def parse_cv_for_template(raw_lines):
     }
 
 
-def parse_cv_for_source_design(raw_lines):
-    """Parse CV lines preserving the source document's own section order.
+_SRC_SECTION_ALIASES = {
+    'educational background': 'education',
+    'education background': 'education',
+    'academic background': 'education',
+    'academic history': 'education',
+    'schooling': 'education',
+    'work background': 'experience',
+    'employment background': 'experience',
+    'career objective': 'objective',
+    'career objectives': 'objective',
+    'job objective': 'objective',
+    'professional profile': 'summary',
+    'personal background': 'personal',
+    'personal particulars': 'personal',
+    'bio data': 'personal',
+    'biodata': 'personal',
+    'technical skills': 'skills',
+    'special skills': 'skills',
+    'character references': 'declaration',
+    'character reference': 'declaration',
+}
 
-    This is a source-layout-aware variant of :func:`parse_cv_for_template`.
-    Differences (default parser left untouched):
-      - Sections are returned in the order they appear in the source, not
-        reordered into sidebar/main columns.
-      - Recognizes 'Educational Background' as an education section and
-        'Tertiary'/'Secondary'/'Primary' as education sub-headings, so they
-        render as headings instead of falling into ``general``/personal.
-      - Header/address/contact lines below the name are kept as a header
-        block (contact lines are still dropped for privacy).
-    Returns: {'name': str, 'sections': [{'key','title','entries':[(text,bullet,date)]}]}
+_EDU_SUBLEVEL_HEADINGS = frozenset({
+    'tertiary', 'secondary', 'primary', 'elementary', 'vocational',
+    'postgraduate', 'post-graduate', 'graduate', 'undergraduate',
+    'college', 'university', 'high school', 'senior high school',
+    'junior high school', 'middle school', 'preparatory',
+    'التعليم العالي', 'الجامعي', 'التعليم الجامعي', 'الثانوي', 'ثانوي',
+    'المرحلة الثانوية', 'المتوسط', 'المرحلة المتوسطة', 'الابتدائي',
+    'الابتدائية', 'المرحلة الابتدائية',
+})
+
+
+def _detect_source_cv_section(line):
+    """Detect a section heading for source-layout parsing without altering parse_cv_for_template."""
+    norm = _normalize_cv_heading(line)
+    if not norm:
+        return None
+    if norm in _SRC_SECTION_ALIASES:
+        key = _SRC_SECTION_ALIASES[norm]
+        return (key, _CV_SECTION_TITLES.get(key, ''))
+    return _detect_cv_section(line)
+
+
+def _is_edu_sublevel_line(text: str) -> bool:
+    norm = _normalize_cv_heading(text)
+    return bool(norm) and norm in _EDU_SUBLEVEL_HEADINGS
+
+
+def _split_kv_line_ar(line: str):
+    """Split an already-translated Arabic line into (label, value) if it is a 'Label : Value' row."""
+    s = str(line or '').strip()
+    if not s:
+        return None
+    m = re.match(r'^([^:：]{2,36}?)\s*[:：]\s*(.+)$', s)
+    if not m:
+        return None
+    label = m.group(1).strip().rstrip('-–—').strip()
+    val = m.group(2).strip()
+    if not label or not val:
+        return None
+    # Reject sentences/URLs where the left side has too many words
+    if len(label.split()) > 5:
+        return None
+    return label, val
+
+
+def parse_cv_for_source_design(raw_lines, design=None):
+    """Parse CV lines preserving the source document's own section order and hierarchy.
+
+    - Candidate name stays strictly untranslated.
+    - Subtitle / address lines immediately below the name (before the first section
+      heading) are preserved in ``header_lines`` and translated cleanly.
+    - The CONTACT section is dropped completely for privacy.
+    - Education sub-headings (Tertiary / Secondary / Primary / etc.) stay grouped
+      inside the Education section as indented sub-blocks instead of being merged
+      or losing their headings.
+    - Distinct custom sections are never merged into one another.
+    - Tab-separated dates are preserved and translated.
+    - Uses the exact same ``translate_lines_to_arabic`` batch pipeline as before.
     """
-    # Extended aliases local to this source-layout path (default parser untouched).
-    _SRC_ALIASES = {
-        'educational background': 'education',
-        'education background': 'education',
-        'academic background': 'education',
-        'tertiary': 'edu_level',
-        'secondary': 'edu_level',
-        'primary': 'edu_level',
-        'contact': 'contact', 'contacts': 'contact', 'contact info': 'contact',
-        'contact information': 'contact', 'contact details': 'contact',
-        'التواصل': 'contact', 'بيانات التواصل': 'contact', 'معلومات التواصل': 'contact',
-        'الاتصال': 'contact', 'معلومات الاتصال': 'contact',
-    }
-    _SRC_TITLES = {
-        'education': 'التعليم والمؤهلات',
-        'edu_level': '',
-        'contact': '__drop__',
-    }
-
-    # 1. Pre-clean raw lines (same cleaning as parse_cv_for_template).
-    raw_entries = []
+    # 1. Pre-clean raw lines while preserving bullet flag and tab-separated dates
+    raw_entries = []  # [(clean_text, had_bullet, date_str)]
     for raw in (raw_lines or []):
         raw_s = str(raw or '').strip()
         if not raw_s:
@@ -2845,99 +3011,339 @@ def parse_cv_for_source_design(raw_lines):
 
     raw_entries = _merge_multiline_headings(raw_entries)
 
-    # 2. Detect candidate name.
+    # 2. Detect candidate name BEFORE body sections
     cand_name = ''
-    for text, had_bullet, date_str in raw_entries[:30]:
+    name_idx = -1
+    for idx, (text, had_bullet, date_str) in enumerate(raw_entries[:30]):
         if date_str or had_bullet:
             continue
-        if _detect_cv_section(text) is not None:
+        if _detect_source_cv_section(text) is not None:
             break
         if _is_plausible_name_line(text):
             cand_name = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', text.strip(), flags=re.IGNORECASE).strip()
+            name_idx = idx
             break
     if not cand_name:
-        for text, had_bullet, date_str in raw_entries[:30]:
+        for idx, (text, had_bullet, date_str) in enumerate(raw_entries[:30]):
             if date_str or had_bullet:
                 continue
             if re.match(r'^(?:full\s+)?name\s*[:\-]\s*\S', text, re.IGNORECASE):
                 cand = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', text.strip(), flags=re.IGNORECASE).strip()
                 if _is_plausible_name_line(cand):
                     cand_name = cand
+                    name_idx = idx
                     break
+    if not cand_name:
+        cur_sec = None
+        for idx, (text, had_bullet, date_str) in enumerate(raw_entries[:25]):
+            det = _detect_source_cv_section(text)
+            if det is not None:
+                cur_sec = det[0]
+                continue
+            if cur_sec in ('contact', 'skills', 'achievements', 'certifications', 'experience', 'education', 'objective', 'summary'):
+                continue
+            if not had_bullet and not date_str and _is_plausible_name_line(text):
+                cand_name = text.strip()
+                name_idx = idx
+                break
 
-    # 3. Walk entries in source order, building ordered sections.
+    # 3. Walk entries in EXACT source order: capture header lines before first section,
+    #    drop CONTACT completely, and build ordered sections without collapsing distinct sections.
+    header_raw = []
     sections = []
-    current = None  # current section dict
+    by_key = {}
+    current_sec = None
+    in_contact = False
+    seen_any_section = False
 
-    def _ensure(key, title):
-        nonlocal current
+    def _start_section(key, title, raw_heading_text=''):
+        nonlocal current_sec, in_contact, seen_any_section
+        seen_any_section = True
         if key == 'contact':
-            current = None
+            in_contact = True
+            current_sec = None
             return None
-        for sec in sections:
-            if sec['key'] == key:
-                current = sec
-                if not sec.get('title') and title:
-                    sec['title'] = title
-                return sec
-        sec = {'key': key, 'title': title or '', 'entries': []}
+        in_contact = False
+        # Never merge distinct custom sections; merge standard keys only if already created
+        if key != 'custom' and key in by_key:
+            sec = sections[by_key[key]]
+            if not sec.get('title') and title:
+                sec['title'] = title
+            current_sec = sec
+            return sec
+        sec = {
+            'key': key,
+            'title': title or _CV_SECTION_TITLES.get(key, ''),
+            'raw_heading': raw_heading_text or title,
+            'entries': [],
+            'custom_title': (key == 'custom'),
+        }
+        if key != 'custom':
+            by_key[key] = len(sections)
         sections.append(sec)
-        current = sec
+        current_sec = sec
         return sec
 
-    def _current():
-        if current is None:
-            return None
-        return current
-
-    for text, had_bullet, date_str in raw_entries:
+    for idx, (text, had_bullet, date_str) in enumerate(raw_entries):
         if cand_name and not date_str and _same_cv_text(text, cand_name):
             continue
         if not date_str:
-            norm = _normalize_cv_heading(text)
-            key = None
-            if norm:
-                key = _SRC_ALIASES.get(norm)
-                if key is None:
-                    det = _detect_cv_section(text)
-                    if det is not None and det[0] != '__skip__':
-                        key = det[0]
-            if key == '__skip__':
-                current = None
+            det = _detect_source_cv_section(text)
+            if det is not None:
+                key, title = det
+                if key == '__skip__':
+                    in_contact = False
+                    current_sec = None
+                    continue
+                _start_section(key, title, raw_heading_text=text)
                 continue
-            if key is not None:
-                title = text if key in ('edu_level', 'custom') else (_SRC_TITLES.get(key, ''))
-                _ensure(key, title)
+        if in_contact:
+            continue
+        if current_sec is None:
+            # Before any section heading: keep short subtitle/address lines under the name
+            if not seen_any_section and not had_bullet and not date_str and len(header_raw) < 4 and len(text) <= 90:
+                header_raw.append(text)
                 continue
-        sec = _current()
-        if sec is None:
-            continue  # inside dropped CONTACT section
-        sec['entries'].append((text, had_bullet, date_str))
-
-    # Translate titles + entry text to Arabic (batch, like parse_cv_for_template).
-    # The candidate name stays strictly untranslated.
-    payload = []
-    refs = []
-    for si, sec in enumerate(sections):
-        t = sec.get('title') or ''
-        if t:
-            refs.append((si, 'title'))
-            payload.append(t)
-        for ei, (text, _b, _d) in enumerate(sec['entries']):
-            refs.append((si, 'entry', ei))
-            payload.append(text)
-    translated = translate_lines_to_arabic(payload) if payload else []
-    for ref, tr in zip(refs, translated):
-        tr = _clean_render_text(str(tr or '')).strip()
-        si = ref[0]
-        if ref[1] == 'title':
-            sections[si]['title'] = tr
+            sec = _start_section('general', _CV_SECTION_TITLES['general'], raw_heading_text='')
+            sec['entries'].append((text, had_bullet, date_str))
         else:
-            ei = ref[2]
-            text, _b, _d = sections[si]['entries'][ei]
-            sections[si]['entries'][ei] = (tr, _b, _d)
+            current_sec['entries'].append((text, had_bullet, date_str))
 
-    return {'name': cand_name.strip() if cand_name else 'APPLICANT', 'sections': sections}
+    # 4. Structure each section BEFORE translation, then batch-translate everything ONCE
+    payload = []
+
+    def _queue(s: str) -> int:
+        i = len(payload)
+        payload.append(s)
+        return i
+
+    header_idxs = [_queue(h) for h in header_raw]
+
+    structured = []
+    for sec in sections:
+        if not sec['entries']:
+            continue
+        key = sec['key']
+        title_idx = _queue(sec['title']) if (sec.get('custom_title') or not (sec.get('title') or '').strip()) else None
+
+        if key in ('objective', 'summary'):
+            paras = _merge_paragraph_lines(sec['entries'])
+            para_idxs = [_queue(p) for p in paras]
+            structured.append({
+                'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                'raw_heading': sec.get('raw_heading', ''), 'raw_samples': [t for t, _, _ in sec['entries'][:6]],
+                'kind': 'paragraph', 'para_idxs': para_idxs,
+            })
+        elif key == 'experience':
+            jobs = _parse_experience_entries(sec['entries'])
+            job_specs = []
+            for j in jobs:
+                job_specs.append({
+                    'role_idx': _queue(j['role']) if j['role'] else None,
+                    'company_idx': _queue(j['company']) if j['company'] else None,
+                    'date_idxs': [_queue(dt) for dt in j['dates']],
+                    'duty_specs': [(_queue(dt_txt), is_bul) for dt_txt, is_bul in j['duties']],
+                })
+            structured.append({
+                'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                'raw_heading': sec.get('raw_heading', ''), 'raw_samples': [t for t, _, _ in sec['entries'][:6]],
+                'kind': 'experience', 'jobs': job_specs,
+            })
+        elif key == 'education':
+            # Check for sub-level headings like Tertiary / Secondary / Primary
+            has_sublevels = any((not b and not d and _is_edu_sublevel_line(t)) for t, b, d in sec['entries'])
+            if has_sublevels:
+                groups = []
+                cur_g = None
+                for t, _b, d in sec['entries']:
+                    if not d and _is_edu_sublevel_line(t):
+                        cur_g = {'heading_idx': _queue(t), 'line_idxs': []}
+                        groups.append(cur_g)
+                    else:
+                        if cur_g is None:
+                            cur_g = {'heading_idx': None, 'line_idxs': []}
+                            groups.append(cur_g)
+                        combined = f"{t} {d}".strip() if d else t
+                        if combined:
+                            cur_g['line_idxs'].append(_queue(combined))
+                structured.append({
+                    'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                    'raw_heading': sec.get('raw_heading', ''), 'raw_samples': [t for t, _, _ in sec['entries'][:6]],
+                    'kind': 'edu_sublevels', 'groups': groups,
+                })
+            else:
+                edu_entries = _parse_education_entries(sec['entries'])
+                edu_specs = []
+                for ed in edu_entries:
+                    edu_specs.append({
+                        'line_idxs': [_queue(ln) for ln in ed['lines']],
+                        'year_idx': _queue(ed['year']) if ed['year'] else None,
+                    })
+                structured.append({
+                    'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                    'raw_heading': sec.get('raw_heading', ''), 'raw_samples': [t for t, _, _ in sec['entries'][:6]],
+                    'kind': 'education', 'items': edu_specs,
+                })
+        elif key in ('achievements', 'certifications', 'additional'):
+            cards = _parse_award_cards(sec['entries'])
+            card_specs = []
+            for c in cards:
+                card_specs.append({
+                    'title_idxs': [_queue(t_ln) for t_ln in c['titles']],
+                    'meta_idxs': [_queue(m_ln) for m_ln in c['meta']],
+                })
+            structured.append({
+                'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                'raw_heading': sec.get('raw_heading', ''), 'raw_samples': [t for t, _, _ in sec['entries'][:6]],
+                'kind': 'cards', 'cards': card_specs,
+            })
+        else:
+            entry_specs = []
+            for t, had_bul, d in sec['entries']:
+                combined = f"{t} {d}".strip() if d else t
+                if combined:
+                    entry_specs.append((_queue(combined), had_bul))
+            structured.append({
+                'key': key, 'title': sec['title'], 'title_idx': title_idx,
+                'raw_heading': sec.get('raw_heading', ''), 'raw_samples': [t for t, _, _ in sec['entries'][:6]],
+                'kind': 'list', 'entry_specs': entry_specs,
+            })
+
+    translated = translate_lines_to_arabic(payload) if payload else []
+
+    def _tr(idx):
+        if idx is None or idx >= len(translated):
+            return ''
+        return _clean_render_text(str(translated[idx] or '')).strip()
+
+    header_lines_ar = [h for h in (_tr(i) for i in header_idxs) if h]
+
+    # 5. Assemble translated sections in exact source order
+    built_sections = []
+    line_cols = (getattr(design, 'line_columns', None) or {}) if design is not None else {}
+
+    def _detect_section_column(st_sec):
+        """Determine whether this section lived in the sidebar or main column in a 2-col source CV."""
+        if not line_cols:
+            return 'sidebar' if st_sec['key'] in _SIDEBAR_SECTION_KEYS else 'main'
+        votes = {'sidebar': 0, 'main': 0}
+        candidates = [st_sec.get('raw_heading', '')] + list(st_sec.get('raw_samples', []))
+        for c in candidates:
+            nc = _normalize_cv_heading(c)
+            if not nc:
+                continue
+            col = line_cols.get(nc)
+            if col in votes:
+                votes[col] += 2 if c == st_sec.get('raw_heading', '') else 1
+        if votes['sidebar'] > votes['main']:
+            return 'sidebar'
+        if votes['main'] > votes['sidebar']:
+            return 'main'
+        return 'sidebar' if st_sec['key'] in _SIDEBAR_SECTION_KEYS else 'main'
+
+    for st_sec in structured:
+        key = st_sec['key']
+        title = _tr(st_sec['title_idx']) if st_sec['title_idx'] is not None else st_sec['title']
+        title = _clean_render_text(title).strip() or _CV_SECTION_TITLES.get(key, 'معلومات عامة')
+        kind = st_sec['kind']
+        built = None
+
+        if kind == 'paragraph':
+            paras = [p for p in (_tr(i) for i in st_sec['para_idxs']) if p]
+            if paras:
+                built = {'key': key, 'title': title, 'kind': 'paragraph', 'paragraphs': paras}
+        elif kind == 'experience':
+            jobs = []
+            for j in st_sec['jobs']:
+                role = _tr(j['role_idx'])
+                company = _tr(j['company_idx'])
+                dates = [d for d in (_tr(i) for i in j['date_idxs']) if d]
+                duties = []
+                for di, is_bul in j['duty_specs']:
+                    txt = _tr(di)
+                    if txt and (not duties or duties[-1][0] != txt):
+                        duties.append((txt, is_bul))
+                if role or company or dates or duties:
+                    jobs.append({'role': role, 'company': company, 'dates': dates, 'duties': duties})
+            if jobs:
+                built = {'key': key, 'title': title, 'kind': 'experience', 'jobs': jobs}
+        elif kind == 'edu_sublevels':
+            groups = []
+            for g in st_sec['groups']:
+                hd = _tr(g['heading_idx']) if g['heading_idx'] is not None else ''
+                lns = [ln for ln in (_tr(i) for i in g['line_idxs']) if ln]
+                if hd or lns:
+                    groups.append({'heading': hd, 'lines': lns})
+            if groups:
+                built = {'key': key, 'title': title, 'kind': 'edu_sublevels', 'groups': groups}
+        elif kind == 'education':
+            edu_items = []
+            for ed in st_sec['items']:
+                lines_ar = [ln for ln in (_tr(i) for i in ed['line_idxs']) if ln]
+                year_ar = _tr(ed['year_idx'])
+                if lines_ar or year_ar:
+                    edu_items.append({'lines': lines_ar, 'year': year_ar})
+            if edu_items:
+                built = {'key': key, 'title': title, 'kind': 'education', 'items': edu_items}
+        elif kind == 'cards':
+            cards = []
+            for c in st_sec['cards']:
+                t_lines = [ln for ln in (_tr(i) for i in c['title_idxs']) if ln]
+                m_lines = [ln for ln in (_tr(i) for i in c['meta_idxs']) if ln]
+                if t_lines or m_lines:
+                    cards.append({'titles': t_lines, 'meta': m_lines})
+            if cards:
+                built = {'key': key, 'title': title, 'kind': 'cards', 'cards': cards}
+        else:
+            raw_items = []
+            any_bullet = False
+            for i, had_bul in st_sec['entry_specs']:
+                txt = _tr(i)
+                if txt and (not raw_items or raw_items[-1][0] != txt):
+                    raw_items.append((txt, had_bul))
+                    if had_bul:
+                        any_bullet = True
+            if raw_items:
+                # Detect key : value table rows (e.g. Personal Information)
+                kv_rows = []
+                kv_hits = 0
+                for txt, _hb in raw_items:
+                    sp = _split_kv_line_ar(txt)
+                    if sp is not None:
+                        kv_rows.append(('kv', sp[0], sp[1]))
+                        kv_hits += 1
+                    else:
+                        kv_rows.append(('plain', txt, ''))
+                if kv_hits >= 3 and key in ('personal', 'general', 'custom', 'passport'):
+                    built = {'key': key, 'title': title, 'kind': 'kv_table', 'rows': kv_rows}
+                else:
+                    built = {
+                        'key': key, 'title': title, 'kind': 'list',
+                        'items': [t for t, _hb in raw_items],
+                        'has_bullets': any_bullet or key in ('skills', 'strengths', 'languages', 'hobbies'),
+                    }
+
+        if built is not None:
+            built['column'] = _detect_section_column(st_sec)
+            built_sections.append(built)
+
+    sidebar_sections = [s for s in built_sections if s.get('column') == 'sidebar']
+    main_sections = [s for s in built_sections if s.get('column') != 'sidebar']
+    # Guard: if all sections landed in one column of a detected 2-column layout,
+    # fall back to standard sidebar routing so neither column is completely empty.
+    if design is not None and getattr(design, 'layout', '') == 'two_column':
+        if not sidebar_sections or not main_sections:
+            sidebar_sections = [s for s in built_sections if s['key'] in _SIDEBAR_SECTION_KEYS]
+            main_sections = [s for s in built_sections if s['key'] not in _SIDEBAR_SECTION_KEYS]
+
+    display_name = cand_name.strip() if cand_name else 'APPLICANT'
+    return {
+        'name': display_name,
+        'header_lines': header_lines_ar,
+        'sections': built_sections,
+        'sidebar': sidebar_sections,
+        'main': main_sections,
+    }
 
 
 def parse_and_structure_cv(raw_lines):
@@ -3302,25 +3708,43 @@ from dataclasses import dataclass, field
 class SourceCvDesign:
     """Primitives describing the source CV's own visual design/layout.
 
-    Extracted from the source CV pixels (image) or first-page geometry (PDF),
-    so the Arabic extraction can be rendered on the letterhead using the
-    source CV's design instead of the fixed two-column cream-sidebar template.
+    Extracted fresh from the CURRENT uploaded CV's pixels/geometry so every CV
+    renders on the letterhead using its own layout, colors, photo shape, and
+    heading style instead of reusing a fixed template from a previous CV.
     """
-    layout: str = 'single_column'          # 'single_column' | 'two_column'
-    sidebar_side: str | None = None        # 'left' | 'right' | None
+    layout: str = 'single_column'                 # 'single_column' | 'two_column'
+    sidebar_side: str | None = None               # 'left' | 'right' | None (in source CV)
     sidebar_color: tuple[int, int, int] | None = None
-    text_align: str = 'left'               # 'left' | 'right' | 'center'
-    body_left_x: int | None = None         # body text left edge in source px
-    body_right_x: int | None = None        # body text right edge in source px
-    src_w: int = 0                         # source page width in px
-    src_h: int = 0                         # source page height in px
-    top_band: dict | None = None           # {'color':(r,g,b),'y0','y1','x0','x1'}
-    tapered_strip: dict | None = None      # {'y0','y1','lefts':[..],'rights':[..]}
-    photo_box: tuple[int, int, int, int] | None = None   # (x0,y0,x1,y1)
-    photo_frame: tuple[int, int, int, int] | None = None # rect around photo
-    name_box: tuple[int, int, int, int] | None = None    # candidate name region
-    paper_base: bool = True                # source is on white/paper background
-    has_design: bool = False               # True when a distinct non-plain design exists
+    sidebar_width_ratio: float = 0.305
+    top_accent_bar: dict | None = None            # {'color':(r,g,b),'height_ratio','x0_ratio','x1_ratio','y0','y1'}
+    top_banner: dict | None = None                # {'color':(r,g,b),'height_ratio','text_color','y0','y1'}
+    heading_style: str = 'rule_below'             # 'bar' | 'underline' | 'rule_below' | 'plain_bold'
+    heading_color: tuple[int, int, int] = (35, 35, 35)
+    heading_bar_color: tuple[int, int, int] | None = None
+    heading_text_color: tuple[int, int, int] = (255, 255, 255)
+    text_align: str = 'left'                      # 'left' | 'right' | 'center'
+    body_left_x: int | None = None
+    body_right_x: int | None = None
+    body_indent: bool = False
+    body_margin_ratio: float = 0.06
+    src_w: int = 0
+    src_h: int = 0
+    top_band: dict | None = None                  # compat alias for top_accent_bar
+    tapered_strip: dict | None = None
+    photo_box: tuple[int, int, int, int] | None = None
+    photo_frame: tuple[int, int, int, int] | None = None
+    photo_shape: str = 'rect'                     # 'rect' | 'circle'
+    photo_has_frame: bool = False
+    photo_placement: str = 'stacked_top'          # 'stacked_top' | 'side_by_side' | 'in_sidebar'
+    photo_cx_ratio: float = 0.5
+    photo_w_ratio: float = 0.16
+    photo_h_ratio: float = 0.16
+    name_box: tuple[int, int, int, int] | None = None
+    name_scale: float = 1.35                      # relative to body font size
+    name_color: tuple[int, int, int] = (40, 40, 40)
+    line_columns: dict = field(default_factory=dict)
+    paper_base: bool = True
+    has_design: bool = True
 
 
 def _is_chromatic(rgb, tol=22):
@@ -3328,122 +3752,784 @@ def _is_chromatic(rgb, tol=22):
     return max(r, g, b) - min(r, g, b) > tol
 
 
-def _is_near_white(rgb, thr=30):
+def _is_near_white(rgb, thr=26):
     r, g, b = rgb
     return abs(r - 255) <= thr and abs(g - 255) <= thr and abs(b - 255) <= thr
 
 
-def _analyze_source_design_from_image(pil_img: Image.Image) -> SourceCvDesign:
-    """Analyze a rendered source CV page image and return its design primitives."""
-    arr = np.array(pil_img.convert("RGB")).astype(np.int16)
-    h, w = arr.shape[:2]
-    design = SourceCvDesign(src_w=w, src_h=h)
+def _rgb_luminance(rgb) -> float:
+    return 0.299 * float(rgb[0]) + 0.587 * float(rgb[1]) + 0.114 * float(rgb[2])
 
-    # ── Top full-width accent band ──────────────────────────────────────
-    top_band = None
-    y = 0
-    band_limit = min(h, 45)
-    while y < band_limit:
-        row = arr[y]
-        nonwhite = np.array([not _is_near_white(c) for c in row])
-        chroma = np.array([_is_chromatic(c) for c in row])
-        if nonwhite.mean() > 0.55 and chroma.mean() > 0.55:
-            start = y
-            while y < min(h, band_limit + 15) and np.array([not _is_near_white(c) for c in arr[y]]).mean() > 0.35:
-                y += 1
-            xs = np.where(nonwhite)[0]
-            if len(xs):
-                top_band = {
-                    'color': tuple(int(v) for v in np.median(row[xs], axis=0)),
-                    'y0': start, 'y1': y - 1, 'x0': int(xs.min()), 'x1': int(xs.max()),
-                }
-                design.top_band = top_band
+
+def _rgb_dist(c1, c2) -> float:
+    return float(((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2) ** 0.5)
+
+
+def _contrast_text_color(bg_rgb):
+    return (255, 255, 255) if _rgb_luminance(bg_rgb) < 148.0 else (40, 40, 40)
+
+
+def _quantized_mode_rgb(pixels: np.ndarray, step: int = 8):
+    """Return (median_rgb_of_dominant_color_bin, fraction_within_tol) for an Nx3 RGB array."""
+    if pixels is None or len(pixels) == 0:
+        return (255, 255, 255), 0.0
+    pts = pixels.reshape(-1, 3).astype(np.int32)
+    q = (pts // step)
+    keys = (q[:, 0] << 16) | (q[:, 1] << 8) | q[:, 2]
+    uniq, counts = np.unique(keys, return_counts=True)
+    win_key = int(uniq[int(np.argmax(counts))])
+    in_bin = pts[keys == win_key]
+    med = np.median(in_bin, axis=0)
+    d = np.sqrt(((pts - med) ** 2).sum(axis=1))
+    frac = float((d <= 24.0).mean())
+    return (int(round(med[0])), int(round(med[1])), int(round(med[2]))), frac
+
+
+def _detect_colored_sidebar(arr: np.ndarray):
+    """Detect a real vertical colored sidebar panel (left or right) in the source CV.
+
+    Returns dict {'side', 'color', 'width_ratio', 'x0', 'x1'} or None.
+    Requires a genuine step edge against the contrasting main column so gradual
+    scanner shading on white paper is never mistaken for a sidebar.
+    """
+    h, w = arr.shape[:2]
+    if w < 120 or h < 160:
+        return None
+    y0 = int(h * 0.18)
+    y1 = int(h * 0.88)
+    step_x = max(2, w // 220)
+    step_y = max(2, (y1 - y0) // 160)
+    sub = arr[y0:y1:step_y, ::step_x, :]
+    n_cols = sub.shape[1]
+    if n_cols < 20:
+        return None
+
+    col_bg = []
+    col_cons = []
+    for ci in range(n_cols):
+        rgb, frac = _quantized_mode_rgb(sub[:, ci, :], step=8)
+        col_bg.append(rgb)
+        col_cons.append(frac)
+
+    def _scan_side(from_left: bool):
+        indices = list(range(n_cols)) if from_left else list(range(n_cols - 1, -1, -1))
+        # Skip up to 6% outer white/scan margin
+        max_margin = max(2, int(n_cols * 0.07))
+        start_pos = None
+        for pos, ci in enumerate(indices[:max_margin + 2]):
+            if col_cons[ci] >= 0.52 and (_rgb_dist(col_bg[ci], (255, 255, 255)) >= 18.0 or
+                                         max(abs(col_bg[ci][k] - 255) for k in range(3)) >= 14):
+                start_pos = pos
                 break
+        if start_pos is None:
+            return None
+        seed = col_bg[indices[start_pos]]
+        run = []
+        for pos in range(start_pos, min(n_cols, int(n_cols * 0.48))):
+            ci = indices[pos]
+            if col_cons[ci] >= 0.45 and _rgb_dist(col_bg[ci], seed) <= 26.0:
+                run.append(ci)
+            elif len(run) >= 3:
+                break
+            else:
+                return None
+        width_ratio = len(run) / float(n_cols)
+        if not (0.17 <= width_ratio <= 0.45):
+            return None
+
+        # Compute sidebar color and opposite main column color
+        sb_cols = sorted(run)
+        sb_x0 = sb_cols[0] * step_x
+        sb_x1 = min(w, (sb_cols[-1] + 1) * step_x)
+        sb_pixels = sub[:, sb_cols, :].reshape(-1, 3)
+        sb_rgb, sb_frac = _quantized_mode_rgb(sb_pixels, step=8)
+        if sb_frac < 0.50:
+            return None
+
+        if from_left:
+            main_start = min(n_cols - 1, sb_cols[-1] + 3)
+            main_end = max(main_start + 1, n_cols - max(2, int(n_cols * 0.05)))
+        else:
+            main_start = max(0, int(n_cols * 0.05))
+            main_end = max(main_start + 1, sb_cols[0] - 3)
+        if (main_end - main_start) < int(n_cols * 0.42):
+            return None
+        main_pixels = sub[:, main_start:main_end, :].reshape(-1, 3)
+        main_rgb, main_frac = _quantized_mode_rgb(main_pixels, step=8)
+        if main_frac < 0.50:
+            return None
+
+        color_diff = _rgb_dist(sb_rgb, main_rgb)
+        max_ch_diff = max(abs(sb_rgb[k] - main_rgb[k]) for k in range(3))
+        if color_diff < 18.0 and max_ch_diff < 14:
+            return None
+
+        # Verify a genuine color step across the sidebar boundary (rejects smooth shading)
+        edge_ci = sb_cols[-1] if from_left else sb_cols[0]
+        in_ci = max(0, min(n_cols - 1, edge_ci - 2 if from_left else edge_ci + 2))
+        out_ci = max(0, min(n_cols - 1, edge_ci + 3 if from_left else edge_ci - 3))
+        if _rgb_dist(col_bg[in_ci], col_bg[out_ci]) < 15.0:
+            return None
+
+        return {
+            'side': 'left' if from_left else 'right',
+            'color': sb_rgb,
+            'width_ratio': max(0.24, min(0.38, width_ratio)),
+            'x0': sb_x0,
+            'x1': sb_x1,
+        }
+
+    left_sb = _scan_side(True)
+    right_sb = _scan_side(False)
+    if left_sb and right_sb:
+        # Both sides colored equally → likely colored page border/paper, not a single sidebar
+        if _rgb_dist(left_sb['color'], right_sb['color']) < 20.0:
+            return None
+        return left_sb if left_sb['width_ratio'] >= right_sb['width_ratio'] else right_sb
+    return left_sb or right_sb
+
+
+def _detect_top_decoration(arr: np.ndarray, sidebar_info=None):
+    """Detect either a thick top header banner OR a thin top horizontal accent bar."""
+    h, w = arr.shape[:2]
+    if w < 100 or h < 120:
+        return None, None
+    x_lo = int(w * 0.05)
+    x_hi = int(w * 0.95)
+    if sidebar_info:
+        if sidebar_info['side'] == 'left':
+            x_lo = max(x_lo, min(w - 20, sidebar_info['x1'] + 8))
+        else:
+            x_hi = min(x_hi, max(20, sidebar_info['x0'] - 8))
+    if x_hi - x_lo < int(w * 0.35):
+        x_lo, x_hi = int(w * 0.05), int(w * 0.95)
+
+    scan_h = min(h, int(h * 0.30))
+    span_w = max(1, x_hi - x_lo)
+
+    # 1. Check for a thick colored top header banner (covering full width across top)
+    full_x0, full_x1 = int(w * 0.06), int(w * 0.94)
+    banner_rows = []
+    for y in range(0, scan_h, 2):
+        row = arr[y, full_x0:full_x1, :]
+        rgb, frac = _quantized_mode_rgb(row, step=10)
+        is_colored_bg = frac >= 0.55 and (_rgb_dist(rgb, (255, 255, 255)) >= 22.0)
+        banner_rows.append((y, is_colored_bg, rgb))
+
+    # Find first contiguous banner run starting near the top (y <= 8% of h)
+    b_start = None
+    b_end = None
+    b_seed = None
+    for idx, (y, is_bg, rgb) in enumerate(banner_rows):
+        if b_start is None:
+            if y > int(h * 0.08):
+                break
+            if is_bg:
+                b_start = y
+                b_end = y
+                b_seed = rgb
+        else:
+            if is_bg and _rgb_dist(rgb, b_seed) <= 28.0:
+                b_end = y
+            else:
+                break
+    if b_start is not None and b_end is not None:
+        bh = (b_end - b_start) + 2
+        if int(h * 0.065) <= bh <= int(h * 0.28):
+            banner_px = arr[b_start:min(h, b_end + 1), full_x0:full_x1, :]
+            brgb, bfrac = _quantized_mode_rgb(banner_px, step=10)
+            if bfrac >= 0.50 and _rgb_dist(brgb, (255, 255, 255)) >= 22.0:
+                # Confirm body below banner is noticeably lighter/different
+                below_y0 = min(h - 10, b_end + 16)
+                below_y1 = min(h, below_y0 + 80)
+                below_rgb, _ = _quantized_mode_rgb(arr[below_y0:below_y1, x_lo:x_hi, :], step=10)
+                if _rgb_dist(brgb, below_rgb) >= 22.0:
+                    return None, {
+                        'color': brgb,
+                        'height_ratio': bh / float(h),
+                        'text_color': _contrast_text_color(brgb),
+                        'y0': int(b_start),
+                        'y1': int(b_end),
+                    }
+
+    # 2. Check for a thin top accent bar (like a red/blue/gold horizontal rule across top)
+    band_limit = min(h, max(45, int(h * 0.12)))
+    y = 0
+    while y < band_limit:
+        row = arr[y, x_lo:x_hi, :].astype(np.int16)
+        # Non-white pixels and chromatic pixels
+        nonwhite = (np.abs(row[:, 0] - 255) > 28) | (np.abs(row[:, 1] - 255) > 28) | (np.abs(row[:, 2] - 255) > 28)
+        chroma = (row.max(axis=1) - row.min(axis=1)) > 22
+        nw_frac = float(nonwhite.mean())
+        ch_frac = float(chroma.mean())
+        if (nw_frac >= 0.50 and ch_frac >= 0.45) or nw_frac >= 0.78:
+            start = y
+            end = y
+            max_end = min(h, start + max(30, int(h * 0.04)))
+            while end + 1 < max_end:
+                nxt = arr[end + 1, x_lo:x_hi, :].astype(np.int16)
+                n_nw = (np.abs(nxt[:, 0] - 255) > 28) | (np.abs(nxt[:, 1] - 255) > 28) | (np.abs(nxt[:, 2] - 255) > 28)
+                if float(n_nw.mean()) >= 0.40:
+                    end += 1
+                else:
+                    break
+            bh = end - start + 1
+            if 2 <= bh <= max(32, int(h * 0.04)):
+                band_slice = arr[start:end + 1, x_lo:x_hi, :].astype(np.int16)
+                mask = (np.abs(band_slice[:, :, 0] - 255) > 28) | (np.abs(band_slice[:, :, 1] - 255) > 28) | (np.abs(band_slice[:, :, 2] - 255) > 28)
+                pts = band_slice[mask]
+                if len(pts) > 0:
+                    med = np.median(pts, axis=0)
+                    col_any = mask.any(axis=0)
+                    xs = np.where(col_any)[0]
+                    if len(xs) > 0:
+                        bx0 = int(x_lo + xs[0])
+                        bx1 = int(x_lo + xs[-1])
+                        if (bx1 - bx0) >= int(w * 0.42):
+                            return {
+                                'color': (int(round(med[0])), int(round(med[1])), int(round(med[2]))),
+                                'height_ratio': bh / float(h),
+                                'x0_ratio': bx0 / float(w),
+                                'x1_ratio': bx1 / float(w),
+                                'y0': int(start),
+                                'y1': int(end),
+                                'x0': bx0,
+                                'x1': bx1,
+                            }, None
+            y = end + 1
+            continue
         y += 1
 
-    # ── Tapered decorative strip right below the band ───────────────────
-    if top_band is not None:
-        strip_start = top_band['y1'] + 1
-        lefts, rights = [], []
-        for yy in range(strip_start, min(h, strip_start + 35)):
-            row = arr[yy]
-            chroma = np.array([_is_chromatic(c) for c in row])
-            nw = chroma & np.array([not _is_near_white(c) for c in row])
-            if nw.mean() > 0.04:
-                xs = np.where(nw)[0]
-                lefts.append(int(xs.min())); rights.append(int(xs.max()))
-        if len(lefts) >= 2:
-            design.tapered_strip = {
-                'y0': strip_start, 'y1': strip_start + len(lefts) - 1,
-                'left': min(lefts), 'right': max(rights),
-                'lefts': lefts, 'rights': rights,
-            }
+    return None, None
 
-    # ── Face / photo box ────────────────────────────────────────────────
+
+def _collect_page0_line_boxes(cv_bytes, is_pdf: bool, pil_img: Image.Image, page0_ocr_words=None):
+    """Return list of visual text lines with pixel bounding boxes on page 0.
+
+    Each item: {'x0','y0','x1','y1','text','height','is_bold','color'}.
+    Uses native PyMuPDF geometry for digital PDFs (fast, exact), and OCR word
+    boxes for images or scanned PDFs.
+    """
+    w, h = pil_img.size
+    lines = []
+
+    if is_pdf and FITZ_AVAILABLE:
+        doc = None
+        try:
+            doc = fitz.open(stream=cv_bytes, filetype="pdf")
+            if len(doc) > 0:
+                page = doc[0]
+                if len((page.get_text() or "").strip()) >= 25:
+                    sx = w / max(1.0, float(page.rect.width))
+                    sy = h / max(1.0, float(page.rect.height))
+                    td = page.get_text("dict")
+                    for block in td.get("blocks", []):
+                        if block.get("type") != 0:
+                            continue
+                        for ln in block.get("lines", []):
+                            spans = [sp for sp in ln.get("spans", []) if str(sp.get("text", "")).strip()]
+                            if not spans:
+                                continue
+                            txt = re.sub(r"\s+", " ", "".join(str(sp.get("text", "")) for sp in spans)).strip()
+                            if not txt:
+                                continue
+                            bb = ln.get("bbox")
+                            if not bb or len(bb) < 4:
+                                continue
+                            x0 = int(round(float(bb[0]) * sx))
+                            y0 = int(round(float(bb[1]) * sy))
+                            x1 = int(round(float(bb[2]) * sx))
+                            y1 = int(round(float(bb[3]) * sy))
+                            max_sz = max(float(sp.get("size", 10.0) or 10.0) for sp in spans)
+                            is_bold = any(
+                                bool(int(sp.get("flags", 0) or 0) & 16) or ("bold" in str(sp.get("font", "")).lower())
+                                for sp in spans
+                            )
+                            c_int = int(spans[0].get("color", 0) or 0)
+                            col = ((c_int >> 16) & 255, (c_int >> 8) & 255, c_int & 255)
+                            lines.append({
+                                'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+                                'text': txt, 'height': max(6.0, float(max_sz) * sy),
+                                'is_bold': is_bold, 'color': col,
+                            })
+        except Exception:
+            lines = []
+        finally:
+            if doc is not None:
+                doc.close()
+
+    if lines:
+        return lines
+
+    # Image or scanned PDF → group OCR words into clean line boxes
+    words = page0_ocr_words
+    if words is None:
+        try:
+            buf = io.BytesIO()
+            pil_img.convert("RGB").save(buf, format="PNG")
+            ocr = extract_text_and_boxes_from_image(buf.getvalue(), "design_page0.png")
+            words = ocr.get("words", []) if ocr else []
+        except Exception:
+            words = []
+    if not words:
+        return []
+
+    # Group words belonging to the same line string and vertical band
+    grouped = []
+    for wd in words:
+        txt = str(wd.get('text', '')).strip()
+        line_txt = str(wd.get('line', '')).strip()
+        if not txt or not line_txt:
+            continue
+        x0 = int(wd.get('left', 0))
+        y0 = int(wd.get('top', 0))
+        x1 = x0 + max(1, int(wd.get('width', 1)))
+        y1 = y0 + max(1, int(wd.get('height', 1)))
+        if grouped and grouped[-1]['text'] == line_txt and abs(y0 - grouped[-1]['y0']) <= 28:
+            grouped[-1]['words'].append((x0, y0, x1, y1, txt))
+        else:
+            grouped.append({'text': line_txt, 'y0': y0, 'words': [(x0, y0, x1, y1, txt)]})
+
+    for grp in grouped:
+        # Filter out isolated trailing punctuation specks far to the right of real words
+        wds = sorted(grp['words'], key=lambda t: t[0])
+        real_wds = [wd for wd in wds if any(c.isalnum() for c in wd[4])]
+        use_wds = real_wds if real_wds else wds
+        x0 = min(wd[0] for wd in use_wds)
+        y0 = min(wd[1] for wd in use_wds)
+        x1 = max(wd[2] for wd in use_wds)
+        y1 = max(wd[3] for wd in use_wds)
+        lines.append({
+            'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+            'text': grp['text'], 'height': float(max(6, y1 - y0)),
+            'is_bold': False, 'color': None,
+        })
+    return lines
+
+
+def _detect_text_two_column(page_lines, w: int, h: int):
+    """Detect a clean white-background two-column CV from line bounding boxes.
+
+    Strictly rejects single-column key:value tables (e.g. 'Date of birth : Dec 12')
+    and single-column experience blocks with right-aligned dates.
+    Returns (sidebar_side, split_x, width_ratio) or None.
+    """
+    body = [ln for ln in (page_lines or []) if h * 0.16 <= ln['y0'] <= h * 0.92]
+    if len(body) < 10:
+        return None
+
+    best = None  # (gap, split_x, left_lines, right_lines)
+    for pct in range(26, 75, 2):
+        sx = w * (pct / 100.0)
+        left = [ln for ln in body if ln['x1'] <= sx + 4.0]
+        right = [ln for ln in body if ln['x0'] >= sx - 4.0]
+        crossing = [ln for ln in body if ln['x0'] < sx - 4.0 and ln['x1'] > sx + 4.0]
+        if len(crossing) > max(1, int(0.03 * len(body))):
+            continue
+        if len(left) < 4 or len(right) < 4:
+            continue
+        left_span = max(ln['y1'] for ln in left) - min(ln['y0'] for ln in left)
+        right_span = max(ln['y1'] for ln in right) - min(ln['y0'] for ln in right)
+        if left_span < h * 0.24 or right_span < h * 0.24:
+            continue
+        gap = min(ln['x0'] for ln in right) - max(ln['x1'] for ln in left)
+        if gap < max(14.0, w * 0.025):
+            continue
+
+        # Reject date-only right column (single-column CV with right-aligned dates)
+        if sum(1 for ln in right if _is_date_span(ln['text'])) >= len(right) * 0.65:
+            continue
+        if sum(1 for ln in left if _is_date_span(ln['text'])) >= len(left) * 0.65:
+            continue
+
+        # Reject Key : Value table split (same-row aligned colons)
+        kv_pairs = 0
+        for ll in left:
+            for rl in right:
+                if abs(ll['y0'] - rl['y0']) <= 12:
+                    rt = rl['text'].strip()
+                    lt = ll['text'].strip()
+                    if rt.startswith(':') or lt.endswith(':') or (':' in (lt + ' ' + rt) and len(lt.split()) <= 4):
+                        kv_pairs += 1
+                        break
+        if kv_pairs >= max(3, int(min(len(left), len(right)) * 0.35)):
+            continue
+
+        if best is None or gap > best[0]:
+            best = (gap, sx, left, right)
+
+    if best is None:
+        return None
+    _, sx, _, _ = best
+    if sx <= w * 0.50:
+        return 'left', sx, max(0.25, min(0.38, sx / float(w)))
+    return 'right', sx, max(0.25, min(0.38, (w - sx) / float(w)))
+
+
+def _detect_photo_shape_and_frame(pil_img: Image.Image, photo_box, local_bg_rgb):
+    """Determine whether the photo in *photo_box* is circular or rectangular, and framed."""
+    try:
+        x0, y0, x1, y1 = [int(v) for v in photo_box]
+        w, h = pil_img.size
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 28 or bh < 28:
+            return 'rect', False
+        sub = np.array(pil_img.crop((x0, y0, x1, y1)).convert("RGB")).astype(np.float32)
+        bg = np.array(local_bg_rgb, dtype=np.float32)
+        yy, xx = np.ogrid[:bh, :bw]
+        cy, cx = (bh - 1) / 2.0, (bw - 1) / 2.0
+        rad = min(bw, bh) / 2.0
+        dist_r = np.sqrt(((xx - cx) / max(1.0, rad)) ** 2 + ((yy - cy) / max(1.0, rad)) ** 2)
+        diff_bg = np.sqrt(((sub - bg) ** 2).sum(axis=2))
+
+        aspect = bw / float(bh)
+        if 0.78 <= aspect <= 1.28:
+            # Re-center the test circle on the foreground centroid so small crop offsets
+            # never clip a circular photo's bottom-right or bottom-left corner.
+            fg_ys, fg_xs = np.where(diff_bg > 26.0)
+            if len(fg_xs) > 30:
+                cx_f = (float(fg_xs.min()) + float(fg_xs.max())) / 2.0
+                cy_f = (float(fg_ys.min()) + float(fg_ys.max())) / 2.0
+                rad_f = max(14.0, min(float(fg_xs.max() - fg_xs.min()), float(fg_ys.max() - fg_ys.min())) / 2.0)
+                dist_f = np.sqrt(((xx - cx_f) / rad_f) ** 2 + ((yy - cy_f) / rad_f) ** 2)
+            else:
+                dist_f = dist_r
+            h2, w2 = bh // 2, bw // 2
+            corners = [
+                diff_bg[:h2, :w2][dist_f[:h2, :w2] > 1.05],
+                diff_bg[:h2, w2:][dist_f[:h2, w2:] > 1.05],
+                diff_bg[h2:, :w2][dist_f[h2:, :w2] > 1.05],
+                diff_bg[h2:, w2:][dist_f[h2:, w2:] > 1.05],
+            ]
+            inside = diff_bg[dist_f < 0.72]
+            if all(len(c) >= 4 and float(c.mean()) < 38.0 for c in corners) and len(inside) > 20 and float((inside > 36.0).mean()) >= 0.38:
+                return 'circle', False
+
+        # Rectangular portrait: check if a subtle border/frame fits cleanly
+        has_frame = _rgb_luminance(local_bg_rgb) > 220.0
+        return 'rect', has_frame
+    except Exception:
+        return 'rect', False
+
+
+def _detect_heading_style_from_lines(arr: np.ndarray, page_lines, design: SourceCvDesign):
+    """Detect whether source section headings use dark/colored bars, underlines, full rules, or plain bold."""
+    h, w = arr.shape[:2]
+    votes = []  # (style, primary_rgb, text_rgb)
+
+    for ln in (page_lines or []):
+        det = _detect_source_cv_section(ln['text'])
+        if det is None or det[0] in ('__skip__', 'contact'):
+            continue
+        hx0 = max(0, min(w - 2, int(ln['x0'])))
+        hy0 = max(0, min(h - 2, int(ln['y0'])))
+        hx1 = max(hx0 + 2, min(w - 1, int(ln['x1'])))
+        hy1 = max(hy0 + 2, min(h - 1, int(ln['y1'])))
+        hw = hx1 - hx0
+        if hw < 20:
+            continue
+
+        # Local column background color (sidebar color if inside sidebar, else white)
+        in_sb = False
+        if design.layout == 'two_column' and design.sidebar_color is not None:
+            mid_x = (hx0 + hx1) / 2.0
+            if design.sidebar_side == 'left' and mid_x <= w * (design.sidebar_width_ratio + 0.04):
+                in_sb = True
+            elif design.sidebar_side == 'right' and mid_x >= w * (1.0 - design.sidebar_width_ratio - 0.04):
+                in_sb = True
+        col_bg = design.sidebar_color if (in_sb and design.sidebar_color) else (255, 255, 255)
+
+        # 1. Check for solid filled bar behind heading
+        pad_y = max(3, int(round((hy1 - hy0) * 0.25)))
+        by0, by1 = max(0, hy0 - pad_y), min(h, hy1 + pad_y)
+        bx0, bx1 = max(0, hx0 - 12), min(w, hx1 + min(110, int(w * 0.14)))
+        strip = arr[by0:by1, bx0:bx1, :]
+        bar_rgb, bar_frac = _quantized_mode_rgb(strip, step=10)
+        if bar_frac >= 0.45 and _rgb_dist(bar_rgb, col_bg) >= 38.0 and not _is_near_white(bar_rgb, thr=28):
+            votes.append(('bar', bar_rgb, _contrast_text_color(bar_rgb)))
+            continue
+
+        # 2. Check for underline or full-width horizontal rule directly below heading
+        bg_vec = np.array(col_bg, dtype=np.float32)
+        uy0 = max(0, hy1 - 1)
+        # Stop before any text line immediately beneath this heading
+        next_y0 = min(
+            (int(ol['y0']) for ol in (page_lines or [])
+             if ol is not ln and int(ol['y0']) >= hy1 + 3
+             and not (int(ol['x1']) < hx0 - 20 or int(ol['x0']) > hx1 + 20)),
+            default=h,
+        )
+        uy1 = min(h, next_y0 - 2, hy1 + max(16, int(round((hy1 - hy0) * 0.75))))
+        best_frac = 0.0
+        best_row_y = -1
+        for ry in range(uy0, uy1):
+            row_px = arr[ry, hx0:hx1, :].astype(np.float32)
+            d = np.sqrt(((row_px - bg_vec) ** 2).sum(axis=1))
+            frac = float((d >= 45.0).mean())
+            if frac > best_frac:
+                best_frac = frac
+                best_row_y = ry
+        if best_frac >= 0.62 and best_row_y >= 0:
+            # Measure total horizontal extent of that line at best_row_y
+            full_row = arr[best_row_y, :, :].astype(np.float32)
+            row_dark = np.sqrt(((full_row - bg_vec) ** 2).sum(axis=1)) >= 45.0
+            lx = hx0
+            gap = 0
+            while lx > 0 and gap <= 4:
+                lx -= 1
+                gap = 0 if row_dark[lx] else gap + 1
+            rx = hx1
+            gap = 0
+            while rx < w - 1 and gap <= 4:
+                rx += 1
+                gap = 0 if row_dark[rx] else gap + 1
+            line_w = max(hw, rx - lx)
+            line_pts = full_row[hx0:hx1][row_dark[hx0:hx1]]
+            if len(line_pts) > 0:
+                lmed = np.median(line_pts, axis=0)
+                lrgb = (int(round(lmed[0])), int(round(lmed[1])), int(round(lmed[2])))
+            else:
+                lrgb = (35, 35, 35)
+            if line_w <= max(hw * 1.45, hw + 45):
+                votes.append(('underline', lrgb, lrgb))
+            else:
+                votes.append(('rule_below', lrgb, lrgb))
+            continue
+
+        # 3. Plain bold / colored heading (sample ink color from text bbox)
+        ink_col = ln.get('color')
+        if ink_col is None:
+            tbox = arr[hy0:hy1, hx0:hx1, :].astype(np.float32)
+            td = np.sqrt(((tbox - bg_vec) ** 2).sum(axis=2))
+            ink_pts = tbox[td >= 55.0]
+            if len(ink_pts) > 0:
+                imed = np.median(ink_pts, axis=0)
+                ink_col = (int(round(imed[0])), int(round(imed[1])), int(round(imed[2])))
+            else:
+                ink_col = (35, 35, 35)
+        votes.append(('plain_bold', ink_col, ink_col))
+
+    if not votes:
+        return
+
+    counts = {}
+    for st_name, _, _ in votes:
+        counts[st_name] = counts.get(st_name, 0) + 1
+    # Prefer structural styles over plain_bold on tie
+    priority = {'bar': 4, 'underline': 3, 'rule_below': 2, 'plain_bold': 1}
+    winner = max(counts.keys(), key=lambda k: (counts[k], priority.get(k, 0)))
+    win_entries = [v for v in votes if v[0] == winner]
+    med_col = tuple(int(round(float(np.median([v[1][c] for v in win_entries])))) for c in range(3))
+
+    design.heading_style = winner
+    if winner == 'bar':
+        design.heading_bar_color = med_col
+        design.heading_text_color = _contrast_text_color(med_col)
+        design.heading_color = med_col
+    else:
+        # Keep non-bar headings readable (not washed-out light gray)
+        if _rgb_luminance(med_col) > 195.0:
+            med_col = (40, 40, 40)
+        design.heading_color = med_col
+        design.heading_bar_color = None
+
+
+def _analyze_source_design_from_image(pil_img: Image.Image, page_lines=None,
+                                      cv_bytes=None, is_pdf: bool = False) -> SourceCvDesign:
+    """Analyze a rendered source CV page image + text line geometry into SourceCvDesign."""
+    arr = np.array(pil_img.convert("RGB"))
+    h, w = arr.shape[:2]
+    design = SourceCvDesign(src_w=w, src_h=h, has_design=True)
+
+    # 1. Detect colored sidebar (strongest 2-column signal)
+    sb_info = _detect_colored_sidebar(arr)
+    split_x = None
+    if sb_info is not None:
+        design.layout = 'two_column'
+        design.sidebar_side = sb_info['side']
+        design.sidebar_color = sb_info['color']
+        design.sidebar_width_ratio = sb_info['width_ratio']
+        split_x = sb_info['x1'] if sb_info['side'] == 'left' else sb_info['x0']
+
+    # 2. Detect top decoration (either thick top banner OR thin top accent bar)
+    top_accent, top_banner = _detect_top_decoration(arr, sidebar_info=sb_info)
+    design.top_accent_bar = top_accent
+    design.top_band = top_accent
+    design.top_banner = top_banner
+
+    # 3. Collect line bounding boxes (native PDF or OCR) for accurate column/heading/name analysis
+    if page_lines is None:
+        page_lines = _collect_page0_line_boxes(cv_bytes, is_pdf=is_pdf, pil_img=pil_img)
+
+    # 4. If no colored sidebar, check for clean white-background 2-column text layout
+    if sb_info is None and page_lines:
+        txt_col = _detect_text_two_column(page_lines, w, h)
+        if txt_col is not None:
+            design.layout = 'two_column'
+            design.sidebar_side, split_x, design.sidebar_width_ratio = txt_col
+            design.sidebar_color = None
+
+    # Record each source line's column ('sidebar' vs 'main') when 2-column
+    if design.layout == 'two_column' and split_x is not None and page_lines:
+        col_map = {}
+        for ln in page_lines:
+            nc = _normalize_cv_heading(ln['text'])
+            if not nc:
+                continue
+            mid_x = (ln['x0'] + ln['x1']) / 2.0
+            in_sb = (mid_x <= split_x) if design.sidebar_side == 'left' else (mid_x >= split_x)
+            col_map[nc] = 'sidebar' if in_sb else 'main'
+        design.line_columns = col_map
+
+    # 5. Detect profile photo box, shape (rect vs circle), frame, and placement
+    photo_box = None
     try:
         face_info = _detect_face_skin_box(pil_img)
         if face_info:
             box = _photo_box_around_face(pil_img, face_info)
             if box:
-                design.photo_box = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+                photo_box = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
     except Exception:
-        pass
+        photo_box = None
 
-    # rectangular frame around the photo (thin gray L/rect offset from photo)
-    if design.photo_box:
-        px0, py0, px1, py1 = design.photo_box
-        design.photo_frame = (max(0, px0 - 6), max(0, py0 - 6), min(w - 1, px1 + 6), min(h - 1, py1 + 6))
+    # Fallback for PDFs with greyscale/embedded profile photo
+    if photo_box is None and is_pdf and FITZ_AVAILABLE and cv_bytes:
+        doc = None
+        try:
+            doc = fitz.open(stream=cv_bytes, filetype="pdf")
+            if len(doc) > 0:
+                page = doc[0]
+                page_area = float(page.rect.width * page.rect.height) or 1.0
+                sx = w / max(1.0, float(page.rect.width))
+                sy = h / max(1.0, float(page.rect.height))
+                for info in page.get_images(full=True):
+                    xref = info[0]
+                    rects = page.get_image_rects(xref) or []
+                    for r in rects:
+                        area = max(0.0, r.width) * max(0.0, r.height)
+                        if area > page_area * 0.55 or area < page_area * 0.008:
+                            continue
+                        asp = r.width / max(1.0, r.height)
+                        if 0.5 <= asp <= 2.0 and r.y0 < page.rect.height * 0.45:
+                            photo_box = (int(r.x0 * sx), int(r.y0 * sy), int(r.x1 * sx), int(r.y1 * sy))
+                            break
+                    if photo_box is not None:
+                        break
+        except Exception:
+            pass
+        finally:
+            if doc is not None:
+                doc.close()
 
-    # ── Body text extent below header/photo ─────────────────────────────
-    text_top = design.photo_box[3] if design.photo_box else int(h * 0.30)
-    lum = arr.mean(axis=2)
-    dark = lum < 150
-    if design.photo_box:
-        px0, py0, px1, py1 = design.photo_box
-        dark[py0:py1 + 1, px0:px1 + 1] = False
-    dark[:max(300, int(text_top))] = False
-    body_region = dark[int(h * 0.28):, :]
-    cols = np.where(body_region.any(axis=0))[0]
-    if len(cols):
-        design.body_left_x = int(cols.min())
-        design.body_right_x = int(cols.max())
-        if design.body_left_x < w * 0.22:
-            design.text_align = 'left'
-        elif design.body_left_x > w * 0.55:
-            design.text_align = 'right'
+    if photo_box is not None:
+        px0, py0, px1, py1 = photo_box
+        design.photo_box = photo_box
+        design.photo_frame = (max(0, px0 - 4), max(0, py0 - 4), min(w - 1, px1 + 4), min(h - 1, py1 + 4))
+        pcx = (px0 + px1) / 2.0
+        design.photo_cx_ratio = pcx / max(1.0, float(w))
+        design.photo_w_ratio = (px1 - px0) / max(1.0, float(w))
+        design.photo_h_ratio = (py1 - py0) / max(1.0, float(h))
 
-    # ── Two-column gutter detection ─────────────────────────────────────
-    body_dark = dark[int(h * 0.30):int(h * 0.90), :]
-    col_sums = body_dark.sum(axis=0)
-    best_gap = None
-    for x in range(int(w * 0.25), int(w * 0.75)):
-        if col_sums[x] == 0 and col_sums[max(0, x - 3):x + 4].sum() == 0:
-            left_n = int(col_sums[:x].sum()); right_n = int(col_sums[x + 1:].sum())
-            if left_n > 50 and right_n > 50:
-                if best_gap is None or (left_n + right_n) > best_gap[0]:
-                    best_gap = (left_n + right_n, x)
-    if best_gap is not None:
-        design.layout = 'two_column'
-        design.sidebar_side = 'left' if best_gap[1] < w * 0.5 else 'right'
+        # Local background around the photo
+        photo_in_sb = (
+            design.layout == 'two_column' and split_x is not None and
+            ((design.sidebar_side == 'left' and pcx <= split_x + 12) or
+             (design.sidebar_side == 'right' and pcx >= split_x - 12))
+        )
+        photo_in_banner = (design.top_banner is not None and py0 < design.top_banner['y1'])
+        if photo_in_banner:
+            local_bg = design.top_banner['color']
+        elif photo_in_sb and design.sidebar_color is not None:
+            local_bg = design.sidebar_color
+        else:
+            local_bg = (255, 255, 255)
 
-    design.has_design = (
-        design.top_band is not None
-        or design.tapered_strip is not None
-        or design.photo_box is not None
-        or design.layout == 'two_column'
-    )
+        design.photo_shape, design.photo_has_frame = _detect_photo_shape_and_frame(pil_img, photo_box, local_bg)
+        if photo_in_sb:
+            design.photo_placement = 'in_sidebar'
+        else:
+            # Check if text lines sit beside the photo vertically
+            beside = [
+                ln for ln in (page_lines or [])
+                if ln['y1'] > py0 + 8 and ln['y0'] < py1 - 8
+                and (ln['x1'] < px0 - 15 or ln['x0'] > px1 + 15)
+            ]
+            if beside and not (0.34 <= design.photo_cx_ratio <= 0.66):
+                design.photo_placement = 'side_by_side'
+            else:
+                design.photo_placement = 'stacked_top'
+
+    # 6. Detect section heading style (bar / underline / rule_below / plain_bold) & colors
+    _detect_heading_style_from_lines(arr, page_lines, design)
+
+    # 7. Detect candidate name size/color, body margins, and body indentation
+    if page_lines:
+        body_heights = []
+        heading_xs = []
+        body_xs = []
+        name_ln = None
+        for ln in page_lines:
+            det = _detect_source_cv_section(ln['text'])
+            if name_ln is None and det is None and _is_plausible_name_line(ln['text']):
+                name_ln = ln
+                design.name_box = (ln['x0'], ln['y0'], ln['x1'], ln['y1'])
+                # If name sits directly below the photo, reinforce stacked_top placement
+                if photo_box is not None and design.photo_placement != 'in_sidebar':
+                    if ln['y0'] >= photo_box[3] - 14:
+                        design.photo_placement = 'stacked_top'
+                    elif ln['y1'] > photo_box[1] and ln['y0'] < photo_box[3]:
+                        design.photo_placement = 'side_by_side'
+            if det is not None and det[0] not in ('__skip__', 'contact'):
+                heading_xs.append(ln['x0'])
+            elif ln is not name_ln:
+                body_heights.append(ln['height'])
+                body_xs.append((ln['x0'], ln['x1']))
+
+        if body_heights and name_ln is not None:
+            med_body_h = float(np.median(body_heights))
+            ratio = name_ln['height'] / max(8.0, med_body_h)
+            if ratio <= 1.28:
+                design.name_scale = 1.22
+            else:
+                design.name_scale = max(1.30, min(2.55, ratio))
+            if name_ln.get('color') and _rgb_luminance(name_ln['color']) < 200.0:
+                design.name_color = name_ln['color']
+            elif design.heading_style == 'bar' and design.heading_bar_color:
+                design.name_color = (75, 85, 95)
+
+        if body_xs:
+            xs0 = [b[0] for b in body_xs]
+            xs1 = [b[1] for b in body_xs]
+            design.body_left_x = int(np.percentile(xs0, 10))
+            design.body_right_x = int(np.percentile(xs1, 90))
+            if design.layout == 'single_column':
+                left_r = design.body_left_x / max(1.0, float(w))
+                right_r = (w - design.body_right_x) / max(1.0, float(w))
+                margin_r = min(left_r, right_r)
+                design.body_margin_ratio = max(0.03, min(0.11, margin_r * 0.65))
+
+        # Detect whether body lines after headings or sub-levels are indented
+        if heading_xs and body_xs:
+            h_base_x = float(np.median(heading_xs))
+            indented_cnt = sum(1 for x0, _ in body_xs if (x0 - h_base_x) >= 18.0 and (x0 - h_base_x) <= w * 0.12)
+            if indented_cnt >= 3:
+                design.body_indent = True
+
     return design
 
 
-def _analyze_source_design(cv_bytes, is_pdf=False):
-    """Return a SourceCvDesign for the CV's first page (image or PDF)."""
+def _analyze_source_design(cv_bytes, is_pdf=False, page0_ocr_words=None):
+    """Return a SourceCvDesign for the CURRENT uploaded CV's first page (image or PDF)."""
     try:
         if is_pdf and FITZ_AVAILABLE:
             pil_img = _pdf_page_to_image(cv_bytes, dpi=150, page_index=0)
         else:
             frames = _image_all_frames(cv_bytes)
             pil_img = frames[0].convert("RGB") if frames else Image.open(io.BytesIO(cv_bytes)).convert("RGB")
-        return _analyze_source_design_from_image(pil_img)
+        page_lines = _collect_page0_line_boxes(cv_bytes, is_pdf=is_pdf, pil_img=pil_img, page0_ocr_words=page0_ocr_words)
+        return _analyze_source_design_from_image(pil_img, page_lines=page_lines, cv_bytes=cv_bytes, is_pdf=is_pdf)
     except Exception as e:
         print(f"Error analyzing source CV design: {e}")
         return SourceCvDesign()
@@ -3815,71 +4901,497 @@ def _build_column_blocks(sections, col_left: int, col_right: int, fonts: dict,
     return blocks
 
 
+def _draw_rectangular_profile_photo(page_img: Image.Image, profile_img_bytes: bytes,
+                                    x0: int, y0: int, max_w: int, max_h: int,
+                                    has_frame: bool = True, center_in_box: bool = True):
+    """Draw a crisp rectangular portrait preserving its natural aspect ratio.
+
+    Returns ``(rx0, ry0, rx1, ry1)`` of the drawn photo (including frame), or None.
+    """
+    if not profile_img_bytes or max_w < 24 or max_h < 24:
+        return None
+    try:
+        pimg = Image.open(io.BytesIO(profile_img_bytes))
+        try:
+            pimg = ImageOps.exif_transpose(pimg)
+        except Exception:
+            pass
+        pimg = pimg.convert("RGB")
+        sw, sh = pimg.size
+        if sw <= 0 or sh <= 0:
+            return None
+
+        scale = min(max_w / float(sw), max_h / float(sh))
+        dw = max(20, int(round(sw * scale)))
+        dh = max(20, int(round(sh * scale)))
+        pimg = pimg.resize((dw, dh), Image.LANCZOS)
+
+        px = x0 + ((max_w - dw) // 2 if center_in_box else 0)
+        py = y0
+
+        draw = ImageDraw.Draw(page_img)
+        if has_frame:
+            mat = 3
+            # Subtle right/bottom shadow + crisp thin gray frame + clean white mat
+            draw.rectangle([(px - mat + 2, py - mat + 2), (px + dw + mat + 2, py + dh + mat + 2)], fill=(215, 215, 215))
+            draw.rectangle([(px - mat, py - mat), (px + dw + mat, py + dh + mat)], fill=(255, 255, 255), outline=(165, 165, 165), width=1)
+            page_img.paste(pimg, (px, py))
+            return (px - mat, py - mat, px + dw + mat + 2, py + dh + mat + 2)
+        else:
+            page_img.paste(pimg, (px, py))
+            return (px, py, px + dw, py + dh)
+    except Exception as e:
+        print(f"Error drawing rectangular profile photo: {e}")
+        return None
+
+
+def _draw_centered_line(draw: ImageDraw.ImageDraw, cx: int, y: int, text: str, font, fill):
+    """Draw a single horizontally-centered Arabic/bilingual line around *cx*."""
+    prep = prepare_arabic_text(text)
+    if not prep:
+        return 0
+    bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=font)
+    tw = bx1 - bx0
+    th = by1 - by0
+    tx = cx - tw / 2.0 - bx0
+    draw.text((int(round(tx)), int(round(y - by0))), prep, fill=fill, font=font)
+    return max(12, th)
+
+
+def _draw_styled_section_heading(draw: ImageDraw.ImageDraw, x0: int, x1: int, y: int,
+                                 t_lines: list, h_spec: dict, font, style: str,
+                                 heading_color, bar_color, bar_text_color,
+                                 align: str = 'right', pad_x: int = 14, sf: float = 1.0):
+    """Draw a section heading matching the source CV's detected heading style."""
+    line_h = h_spec['line_h']
+    line_gap = h_spec['line_gap']
+    if style == 'bar':
+        bar_h = h_spec['box_h']
+        fill_bg = bar_color or _CV_COLOR_BAR_BG
+        fill_txt = bar_text_color or _CV_COLOR_BAR_TEXT
+        draw.rectangle([(x0, y), (x1, y + bar_h)], fill=fill_bg)
+        total_text_h = len(t_lines) * line_h + max(0, len(t_lines) - 1) * line_gap
+        cur_y = y + (bar_h - total_text_h) / 2.0
+        cx = (x0 + x1) / 2.0
+        for ln in t_lines:
+            prep = prepare_arabic_text(ln)
+            bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=font)
+            tw, th = bx1 - bx0, by1 - by0
+            tx = (cx - tw / 2.0 - bx0) if align == 'center' else ((x1 - pad_x) - tw - bx0)
+            ty = cur_y + (line_h - th) / 2.0 - by0
+            draw.text((int(round(tx)), int(round(ty))), prep, fill=fill_txt, font=font)
+            cur_y += line_h + line_gap
+        return
+
+    cur_y = y
+    last_tx0 = x0
+    last_tx1 = x1
+    last_bottom = y + line_h
+    for ln in t_lines:
+        prep = prepare_arabic_text(ln)
+        bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=font)
+        tw, th = bx1 - bx0, by1 - by0
+        if align == 'center':
+            tx = (x0 + x1) / 2.0 - tw / 2.0 - bx0
+        else:
+            tx = x1 - tw - bx0
+        draw.text((int(round(tx)), int(round(cur_y - by0))), prep, fill=heading_color, font=font)
+        last_tx0 = int(round(tx + bx0))
+        last_tx1 = int(round(tx + bx1))
+        last_bottom = int(round(cur_y + th))
+        cur_y += line_h + line_gap
+
+    if style == 'underline':
+        ul_y = last_bottom + max(3, int(round(4 * sf)))
+        ul_w = max(1, int(round(1.8 * sf)))
+        draw.line([(last_tx0, ul_y), (last_tx1, ul_y)], fill=heading_color, width=ul_w)
+    elif style == 'rule_below':
+        rule_y = last_bottom + max(5, int(round(6 * sf)))
+        rule_w = max(1, int(round(1.5 * sf)))
+        # Soften pure-black full-width rule slightly so it stays refined
+        r_col = heading_color if _is_chromatic(heading_color) else (150, 150, 150)
+        draw.line([(x0, rule_y), (x1, rule_y)], fill=r_col, width=rule_w)
+
+
+def _measure_styled_heading(title: str, font, max_w: int, style: str, pad_x: int, pad_y: int,
+                            sf: float, draw: ImageDraw.ImageDraw):
+    """Measure wrapped heading lines and box height for any detected heading style."""
+    avail_w = max(40, max_w - (2 * pad_x if style == 'bar' else 0))
+    t_lines = wrap_arabic_text(title, font, avail_w, draw) or [title]
+    sample_bbox = draw.textbbox((0, 0), prepare_arabic_text(t_lines[0]), font=font)
+    line_h = max(14, sample_bbox[3] - sample_bbox[1])
+    line_gap = max(4, int(round(line_h * 0.32)))
+    total_text_h = len(t_lines) * line_h + max(0, len(t_lines) - 1) * line_gap
+    if style == 'bar':
+        box_h = total_text_h + 2 * pad_y
+    elif style == 'underline':
+        box_h = total_text_h + max(6, int(round(7 * sf)))
+    elif style == 'rule_below':
+        box_h = total_text_h + max(9, int(round(10 * sf)))
+    else:
+        box_h = total_text_h + max(3, int(round(3 * sf)))
+    return t_lines, {'box_h': box_h, 'line_h': line_h, 'line_gap': line_gap}
+
+
+def _build_adaptive_blocks(sections, col_left: int, col_right: int, fonts: dict,
+                           sf: float, measure_draw: ImageDraw.ImageDraw,
+                           design: SourceCvDesign, is_sidebar: bool = False,
+                           palette: dict | None = None):
+    """Build atomic, pre-measured RTL drawable blocks honoring the source CV's design.
+
+    Never double-applies ``prepare_arabic_text``: always wraps logical Arabic
+    text first via ``wrap_arabic_text`` and shapes each visual line once on draw.
+    Supports: paragraph, kv_table (aligned RTL key : value), edu_sublevels
+    (Tertiary/Secondary/Primary with indented children), education, experience,
+    cards, and list.
+    """
+    pal = palette or {
+        'heading': design.heading_color or (35, 35, 35),
+        'bar_bg': design.heading_bar_color or _CV_COLOR_BAR_BG,
+        'bar_txt': design.heading_text_color or _CV_COLOR_BAR_TEXT,
+        'subhead': (42, 42, 42),
+        'body': (55, 55, 55),
+        'muted': (100, 100, 100),
+    }
+
+    h_style = design.heading_style or 'rule_below'
+    bar_font = fonts['bar_side'] if is_sidebar else fonts['bar']
+    sub_font = fonts['side_bold'] if is_sidebar else fonts['subhead']
+    body_font = fonts['side_body'] if is_sidebar else fonts['body']
+    small_font = fonts['small']
+
+    bar_inset = int(round(14 * sf)) if (is_sidebar and h_style == 'bar') else 0
+    text_pad_x = int(round(15 * sf)) if is_sidebar else int(round(4 * sf))
+    bar_x0 = col_left + bar_inset
+    bar_x1 = col_right - bar_inset
+    text_left = col_left + text_pad_x
+    text_right = col_right - text_pad_x
+    text_w = max(60, text_right - text_left)
+
+    bar_pad_x = int(round(12 * sf)) if is_sidebar else int(round(16 * sf))
+    bar_pad_y = int(round(9 * sf))
+    lh_body = max(17, int(round((24 if is_sidebar else 27) * sf)))
+    lh_sub = max(18, int(round((25 if is_sidebar else 28) * sf)))
+    lh_small = max(15, int(round(22 * sf)))
+    sec_gap = int(round((18 if is_sidebar else 22) * sf))
+    after_hdr_gap = int(round((10 if h_style == 'bar' else 11) * sf))
+    indent_px = int(round(32 * sf)) if (not is_sidebar) else int(round(14 * sf))
+
+    blocks = []
+
+    def _make_hdr_block(title: str, top_gap: int):
+        hx0 = bar_x0 if h_style == 'bar' else text_left
+        hx1 = bar_x1 if h_style == 'bar' else text_right
+        t_lines, h_spec = _measure_styled_heading(
+            title, bar_font, hx1 - hx0, h_style, bar_pad_x, bar_pad_y, sf, measure_draw
+        )
+        total_h = top_gap + h_spec['box_h'] + after_hdr_gap
+        align_mode = 'center' if (is_sidebar and h_style == 'bar') else 'right'
+
+        def _draw(d, y, _tl=t_lines, _hs=h_spec, _x0=hx0, _x1=hx1, _am=align_mode):
+            _draw_styled_section_heading(
+                d, _x0, _x1, y + top_gap, _tl, _hs, bar_font, h_style,
+                pal['heading'], pal['bar_bg'], pal['bar_txt'],
+                align=_am, pad_x=bar_pad_x, sf=sf,
+            )
+        return total_h, _draw
+
+    def _merge_blocks(b1, b2):
+        h1, f1 = b1
+        h2, f2 = b2
+
+        def _draw(d, y):
+            f1(d, y)
+            f2(d, y + h1)
+        return h1 + h2, _draw
+
+    for sec_idx, sec in enumerate(sections):
+        top_gap = 0 if sec_idx == 0 else sec_gap
+        hdr_blk = _make_hdr_block(sec['title'], top_gap)
+        sec_items = []
+        kind = sec['kind']
+
+        if kind == 'paragraph':
+            para_gap = int(round(7 * sf))
+            p_indent = indent_px if (design.body_indent and not is_sidebar) else 0
+            p_right = text_right - p_indent
+            p_w = max(80, p_right - text_left)
+            for p_idx, p in enumerate(sec['paragraphs']):
+                wlines = wrap_arabic_text(p, body_font, p_w, measure_draw)
+                if not wlines:
+                    continue
+                bh = len(wlines) * lh_body + (para_gap if p_idx < len(sec['paragraphs']) - 1 else 0)
+
+                def _draw_para(d, y, _wl=wlines, _pr=p_right, _pw=p_w):
+                    cy = y
+                    for wl in _wl:
+                        _draw_rtl_line(d, _pr, cy, wl, body_font, pal['body'], _pw)
+                        cy += lh_body
+                sec_items.append((bh, _draw_para))
+
+        elif kind == 'kv_table':
+            rows = sec['rows']
+            row_gap = int(round(4 * sf))
+            # Measure consistent label column width so colons align vertically
+            max_lbl_w = 0
+            for rtype, lbl, _val in rows:
+                if rtype == 'kv' and lbl:
+                    bb = measure_draw.textbbox((0, 0), prepare_arabic_text(lbl), font=body_font)
+                    max_lbl_w = max(max_lbl_w, bb[2] - bb[0])
+            min_lbl = int(round(text_w * 0.14))
+            cap_lbl = int(round(text_w * (0.42 if is_sidebar else 0.30)))
+            label_col_w = max(min_lbl, min(cap_lbl, max_lbl_w + int(round(8 * sf))))
+            colon_gap = int(round(12 * sf))
+            colon_x = text_right - label_col_w - colon_gap
+            val_right = colon_x - colon_gap
+            val_max_w = max(70, val_right - text_left)
+
+            for r_idx, (rtype, lbl, val) in enumerate(rows):
+                extra = row_gap if r_idx < len(rows) - 1 else 0
+                if rtype == 'kv':
+                    val_lines = wrap_arabic_text(val, body_font, val_max_w, measure_draw) or [val]
+                    lbl_lines = wrap_arabic_text(lbl, body_font, label_col_w, measure_draw) or [lbl]
+                    n_rows = max(len(val_lines), len(lbl_lines))
+                    bh = n_rows * lh_body + extra
+
+                    def _draw_kv(d, y, _ll=lbl_lines, _vl=val_lines, _cx=colon_x, _vr=val_right, _vw=val_max_w, _lw=label_col_w):
+                        cy_l = y
+                        for ll in _ll:
+                            _draw_rtl_line(d, text_right, cy_l, ll, body_font, pal['body'], _lw)
+                            cy_l += lh_body
+                        cbx0, _cby0, cbx1, _cby1 = d.textbbox((0, 0), ":", font=body_font)
+                        d.text((int(round(_cx - (cbx1 - cbx0) / 2.0 - cbx0)), int(round(y))), ":", fill=pal['body'], font=body_font)
+                        cy_v = y
+                        for vl in _vl:
+                            _draw_rtl_line(d, _vr, cy_v, vl, body_font, pal['body'], _vw)
+                            cy_v += lh_body
+                    sec_items.append((bh, _draw_kv))
+                else:
+                    wlines = wrap_arabic_text(lbl, body_font, text_w, measure_draw)
+                    if not wlines:
+                        continue
+                    bh = len(wlines) * lh_body + extra
+
+                    def _draw_plain(d, y, _wl=wlines):
+                        cy = y
+                        for wl in _wl:
+                            _draw_rtl_line(d, text_right, cy, wl, body_font, pal['body'], text_w)
+                            cy += lh_body
+                    sec_items.append((bh, _draw_plain))
+
+        elif kind == 'edu_sublevels':
+            groups = sec['groups']
+            grp_gap = int(round(14 * sf))
+            child_right = text_right - indent_px
+            child_w = max(80, child_right - text_left)
+            for g_idx, grp in enumerate(groups):
+                g_top = grp_gap if g_idx > 0 else 0
+                hd = grp.get('heading', '')
+                lns = grp.get('lines', [])
+                hd_lines = wrap_arabic_text(hd, sub_font, text_w, measure_draw) if hd else []
+                child_wrapped = [wrap_arabic_text(ln, body_font, child_w, measure_draw) for ln in lns]
+                child_wrapped = [wl for wl in child_wrapped if wl]
+
+                hd_h = g_top + (len(hd_lines) * lh_sub + int(round(3 * sf)) if hd_lines else 0)
+                children_h = sum(len(wl) * lh_body for wl in child_wrapped)
+                total_g_h = hd_h + children_h
+
+                def _draw_edu_grp(d, y, _gt=g_top, _hl=hd_lines, _cw=child_wrapped, _cr=child_right, _cwid=child_w):
+                    cy = y + _gt
+                    for hl in _hl:
+                        _draw_rtl_line(d, text_right, cy, hl, sub_font, pal['subhead'], text_w)
+                        cy += lh_sub
+                    if _hl:
+                        cy += int(round(3 * sf))
+                    for wl_list in _cw:
+                        for wl in wl_list:
+                            _draw_rtl_line(d, _cr, cy, wl, body_font, pal['body'], _cwid)
+                            cy += lh_body
+                if total_g_h > 0:
+                    sec_items.append((total_g_h, _draw_edu_grp))
+
+        elif kind == 'experience':
+            job_gap = int(round(12 * sf))
+            duty_gap = int(round(2 * sf))
+            for j_idx, job in enumerate(sec['jobs']):
+                role = job.get('role', '')
+                company = job.get('company', '')
+                dates = job.get('dates', []) or []
+                duties = job.get('duties', []) or []
+
+                date_col_w = 0
+                if dates:
+                    for dt_s in dates:
+                        bb = measure_draw.textbbox((0, 0), prepare_arabic_text(dt_s), font=small_font)
+                        date_col_w = max(date_col_w, bb[2] - bb[0])
+                    date_col_w = min(date_col_w + int(round(18 * sf)), int(text_w * 0.42))
+
+                role_w = max(80, text_w - date_col_w)
+                role_lines = wrap_arabic_text(role, sub_font, role_w, measure_draw) if role else []
+                comp_lines = wrap_arabic_text(company, body_font, role_w, measure_draw) if company else []
+
+                right_h = len(role_lines) * lh_sub + len(comp_lines) * lh_body
+                left_h = len(dates) * lh_small
+                hdr_h = max(right_h, left_h)
+                if hdr_h > 0:
+                    hdr_h += int(round(4 * sf))
+
+                def _draw_job_hdr(d, y, _rl=role_lines, _cl=comp_lines, _dts=dates, _rw=role_w):
+                    cy_r = y
+                    for rl in _rl:
+                        _draw_rtl_line(d, text_right, cy_r, rl, sub_font, pal['subhead'], _rw)
+                        cy_r += lh_sub
+                    for cl in _cl:
+                        _draw_rtl_line(d, text_right, cy_r, cl, body_font, pal['muted'], _rw)
+                        cy_r += lh_body
+                    cy_l = y + int(round(2 * sf))
+                    for dt_s in _dts:
+                        _draw_ltr_line(d, text_left, cy_l, dt_s, small_font, pal['muted'])
+                        cy_l += lh_small
+
+                duty_blocks = []
+                for d_idx, (d_txt, is_bul) in enumerate(duties):
+                    if is_bul:
+                        disp = re.sub(r'^[•\-\*–—]\s*', '', d_txt).strip()
+                        disp = '• ' + disp if disp else ''
+                    else:
+                        disp = d_txt
+                    wlines = wrap_arabic_text(disp, body_font, text_w, measure_draw)
+                    if not wlines:
+                        continue
+                    extra = job_gap if (d_idx == len(duties) - 1 and j_idx < len(sec['jobs']) - 1) else duty_gap
+                    dh = len(wlines) * lh_body + extra
+
+                    def _draw_duty(d, y, _wl=wlines):
+                        cy = y
+                        for wl in _wl:
+                            _draw_rtl_line(d, text_right, cy, wl, body_font, pal['body'], text_w)
+                            cy += lh_body
+                    duty_blocks.append((dh, _draw_duty))
+
+                if hdr_h > 0 and duty_blocks:
+                    sec_items.append(_merge_blocks((hdr_h, _draw_job_hdr), duty_blocks[0]))
+                    sec_items.extend(duty_blocks[1:])
+                elif hdr_h > 0:
+                    extra = job_gap if j_idx < len(sec['jobs']) - 1 else 0
+                    sec_items.append((hdr_h + extra, _draw_job_hdr))
+                else:
+                    sec_items.extend(duty_blocks)
+
+        elif kind == 'education':
+            edu_items = sec['items']
+            row_gap = int(round(12 * sf))
+            if len(edu_items) >= 2 and not is_sidebar and design.layout == 'two_column':
+                half_gap = int(round(24 * sf))
+                half_w = max(80, (text_w - half_gap) // 2)
+                for pair_i in range(0, len(edu_items), 2):
+                    pair = edu_items[pair_i:pair_i + 2]
+                    measured_pair = []
+                    max_col_h = 0
+                    for ed in pair:
+                        ed_lines = []
+                        for ln in ed.get('lines', []):
+                            ed_lines.append((wrap_arabic_text(ln, sub_font, half_w, measure_draw), sub_font, lh_sub, pal['subhead']))
+                        yr = ed.get('year', '')
+                        if yr:
+                            ed_lines.append((wrap_arabic_text(yr, body_font, half_w, measure_draw), body_font, lh_body, pal['muted']))
+                        ch = sum(len(wl) * lh for wl, _f, lh, _c in ed_lines) + max(0, len(ed_lines) - 1) * int(round(3 * sf))
+                        max_col_h = max(max_col_h, ch)
+                        measured_pair.append(ed_lines)
+                    extra = row_gap if (pair_i + 2 < len(edu_items)) else 0
+
+                    def _draw_edu_pair(d, y, _mp=measured_pair, _hw=half_w, _hg=half_gap):
+                        col_rights = [text_right, text_right - _hw - _hg]
+                        for ci, ed_lines in enumerate(_mp):
+                            rx = col_rights[ci]
+                            cy = y
+                            for wl, f, lh, col in ed_lines:
+                                for ln in wl:
+                                    _draw_rtl_line(d, rx, cy, ln, f, col, _hw)
+                                    cy += lh
+                                cy += int(round(3 * sf))
+                    sec_items.append((max_col_h + extra, _draw_edu_pair))
+            else:
+                for ei, ed in enumerate(edu_items):
+                    ed_lines = []
+                    for li, ln in enumerate(ed.get('lines', [])):
+                        f = sub_font if li == 0 else body_font
+                        lh = lh_sub if li == 0 else lh_body
+                        col = pal['subhead'] if li == 0 else pal['body']
+                        ed_lines.append((wrap_arabic_text(ln, f, text_w, measure_draw), f, lh, col))
+                    if ed.get('year'):
+                        ed_lines.append((wrap_arabic_text(ed['year'], body_font, text_w, measure_draw), body_font, lh_body, pal['muted']))
+                    ch = sum(len(wl) * lh for wl, _f, lh, _c in ed_lines) + (row_gap if ei < len(edu_items) - 1 else 0)
+
+                    def _draw_edu_one(d, y, _el=ed_lines):
+                        cy = y
+                        for wl, f, lh, col in _el:
+                            for ln in wl:
+                                _draw_rtl_line(d, text_right, cy, ln, f, col, text_w)
+                                cy += lh
+                    sec_items.append((ch, _draw_edu_one))
+
+        elif kind == 'cards':
+            card_gap = int(round(13 * sf))
+            for ci, card in enumerate(sec['cards']):
+                rows_spec = []
+                for t_ln in card.get('titles', []):
+                    wl = wrap_arabic_text(t_ln, sub_font, text_w, measure_draw)
+                    if wl:
+                        rows_spec.append((wl, sub_font, lh_sub, pal['subhead']))
+                for m_ln in card.get('meta', []):
+                    wl = wrap_arabic_text(m_ln, body_font, text_w, measure_draw)
+                    if wl:
+                        rows_spec.append((wl, body_font, lh_body, pal['muted']))
+                if not rows_spec:
+                    continue
+                ch = sum(len(wl) * lh for wl, _f, lh, _c in rows_spec) + (card_gap if ci < len(sec['cards']) - 1 else 0)
+
+                def _draw_card(d, y, _rs=rows_spec):
+                    cy = y
+                    for wl, f, lh, col in _rs:
+                        for ln in wl:
+                            _draw_rtl_line(d, text_right, cy, ln, f, col, text_w)
+                            cy += lh
+                sec_items.append((ch, _draw_card))
+
+        else:
+            item_gap = int(round(3 * sf))
+            use_bullets = bool(sec.get('has_bullets', False))
+            for ii, it in enumerate(sec['items']):
+                disp = ('• ' + it) if (use_bullets and not it.startswith(('•', '-', '*'))) else it
+                wlines = wrap_arabic_text(disp, body_font, text_w, measure_draw)
+                if not wlines:
+                    continue
+                bh = len(wlines) * lh_body + (item_gap if ii < len(sec['items']) - 1 else 0)
+
+                def _draw_item(d, y, _wl=wlines):
+                    cy = y
+                    for wl in _wl:
+                        _draw_rtl_line(d, text_right, cy, wl, body_font, pal['body'], text_w)
+                        cy += lh_body
+                sec_items.append((bh, _draw_item))
+
+        if sec_items:
+            blocks.append(_merge_blocks(hdr_blk, sec_items[0]))
+            blocks.extend(sec_items[1:])
+
+    return blocks
+
+
 def _draw_source_design_primitives(draw: ImageDraw.ImageDraw, design: SourceCvDesign,
                                    content_left: int, content_right: int, content_w: int,
                                    content_top: int, content_bottom: int,
                                    profile_img_bytes: bytes | None) -> int:
-    """Draw the source CV's graphic design primitives onto the letterhead page.
-
-    Maps source coordinates (0..src_w, 0..src_h) into the letterhead content
-    area. Draws the accent band, tapered decorative strip and a frame around
-    the profile photo (with the photo placed inside). Returns the y just below
-    the drawn design zone so body text can start underneath it. Never paints
-    the source's white paper rectangle.
-    """
-    src_w = design.src_w or 1
-    src_h = design.src_h or 1
-    sy = (content_bottom - content_top) / float(src_h)
-
-    def sx(x):
-        return content_left + int(round((x / float(src_w)) * content_w))
-
+    """Compatibility helper that draws a top accent bar (if present) and returns the y below it."""
     zone_bottom = content_top
-
-    # ── Top accent band (full width of content area) ────────────────────
-    if design.top_band:
-        tb = design.top_band
-        y0 = content_top + int(round(tb['y0'] * sy))
-        y1 = content_top + int(round(tb['y1'] * sy))
-        draw.rectangle([(content_left, y0), (content_right, y1)], fill=tb['color'])
-        zone_bottom = max(zone_bottom, y1 + int(round(6 * sy)))
-
-    # ── Tapered decorative strip below the band ─────────────────────────
-    if design.tapered_strip:
-        ts = design.tapered_strip
-        strip_color = (238, 218, 168)  # light gold/beige like the source strip
-        for i in range(len(ts['lefts'])):
-            yy = content_top + int(round((ts['y0'] + i) * sy))
-            x0 = sx(ts['lefts'][i])
-            x1 = sx(ts['rights'][i])
-            if x1 > x0:
-                draw.line([(x0, yy), (x1, yy)], fill=strip_color, width=1)
-        zone_bottom = max(zone_bottom, content_top + int(round((ts['y1'] + 1) * sy)))
-
-    # ── Photo frame + profile photo ─────────────────────────────────────
-    photo_rect = None
-    photo_img = None
-    if design.photo_box and profile_img_bytes:
-        px0, py0, px1, py1 = design.photo_box
-        fx0 = sx(px0); fy0 = content_top + int(round(py0 * sy))
-        fx1 = sx(px1); fy1 = content_top + int(round(py1 * sy))
-        if fx1 > fx0 and fy1 > fy0:
-            frame_col = (150, 150, 150)
-            draw.rectangle([(fx0 - 2, fy0 - 2), (fx1 + 2, fy1 + 2)], outline=frame_col, width=1)
-            try:
-                pimg = Image.open(io.BytesIO(profile_img_bytes)).convert("RGB")
-                pimg = pimg.resize((max(1, fx1 - fx0), max(1, fy1 - fy0)), Image.LANCZOS)
-                draw.rectangle([(fx0, fy0), (fx1, fy1)], fill=(255, 255, 255))
-                photo_rect = (fx0, fy0, fx1, fy1)
-                photo_img = pimg
-            except Exception:
-                photo_rect = None
-                photo_img = None
-            zone_bottom = max(zone_bottom, fy1 + int(round(10 * sy)))
-
-    # expose paste targets on the draw object for the caller
-    draw.photo_rect = photo_rect
-    draw.photo_img = photo_img
+    bar = design.top_accent_bar or design.top_band
+    if bar:
+        bh = max(5, min(18, int(round((content_bottom - content_top) * float(bar.get('height_ratio', 0.008))))))
+        draw.rectangle([(content_left, content_top), (content_right, content_top + bh)], fill=bar['color'])
+        zone_bottom = content_top + bh + 16
+    draw.photo_rect = None
+    draw.photo_img = None
     return zone_bottom
 
 
@@ -3887,127 +5399,525 @@ def _render_source_design_on_background_pages(text_lines, bg_bytes, bg_ext, head
                                               profile_img_bytes=None, source_design=None,
                                               left_cm=1.0, right_cm=1.0):
     """
-    Render the Arabic-extracted CV on the letterhead using the source CV's own
-    visual design/layout instead of the fixed cream-sidebar template.
+    Render the Arabic-extracted CV on the company letterhead using the CURRENT
+    source CV's own visual design & layout (single-column OR two-column, top
+    accent bar OR top banner, rectangular OR circular photo, underlined / bar /
+    ruled / plain headings, aligned key-value tables, and indented sub-levels).
 
-    - Draws source accent band / tapered strip / framed photo (photo pasted inside).
-    - Keeps candidate name untranslated; drops the contact section.
-    - Renders translated sections in source order (Arabic right-aligned/RTL).
-    - Paginates over letterhead pages; keeps letterhead header/footer visible;
-      never paints the source's white paper rectangle.
+    - Keeps candidate name strictly untranslated; drops CONTACT for privacy.
+    - Preserves the exact Arabic translation pipeline (``translate_lines_to_arabic``).
+    - Paginates losslessly over as many letterhead pages as needed.
+    - Never paints the source CV's white paper background or reuses another CV's layout.
     Returns: (page_png_bytes_list, pdf_bytes_with_all_pages)
     """
+    if not BIDI_AVAILABLE:
+        try:
+            import streamlit as st
+            st.warning("⚠️ " + ("مكتبات اتجاه النص العربي (arabic_reshaper, python-bidi) غير مثبتة على الخادم. سيظهر النص العربي من اليمين لليسار ولكن قد تبدو الحروف منفصلة." if st.session_state.get('lang') == 'ar' else "Arabic BiDi libraries not installed on server. Arabic text will display right-to-left but letters may appear unconnected."))
+        except Exception:
+            pass
+
+    design = source_design if isinstance(source_design, SourceCvDesign) else SourceCvDesign()
+
     if bg_ext == 'pdf':
         bg_template = _pdf_page_to_image(bg_bytes, dpi=150)
     else:
         bg_template = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
     bg_w, bg_h = bg_template.size
 
+    # Safe content area strictly below letterhead header and above footer
     line_y = _detect_horizontal_line_position(bg_template)
     cm_to_px = max(32.0, bg_w / 21.0)
     content_left = max(int(round(left_cm * cm_to_px)), int(round(bg_w * 0.03)))
     content_right = bg_w - max(int(round(right_cm * cm_to_px)), int(round(bg_w * 0.03)))
     content_w = max(240, content_right - content_left)
-    base_sf = max(0.6, min(2.0, content_w / 1120.0))
+    base_sf = max(0.65, min(2.0, content_w / 1120.0))
 
     content_top = int(header_px)
     if line_y is not None and line_y < int(bg_h * 0.38):
         content_top = max(content_top, int(line_y) + int(round(12 * base_sf)))
     content_top = min(content_top, int(bg_h * 0.42))
     content_top = max(content_top, int(round(20 * base_sf)))
-    content_bottom = bg_h - int(footer_px) - int(round(18 * base_sf))
-    if content_bottom < content_top + int(round(300 * base_sf)):
-        content_bottom = content_top + int(round(300 * base_sf))
 
-    parsed = parse_cv_for_source_design(text_lines)
+    bottom_pad = int(round(18 * base_sf))
+    content_bottom = bg_h - int(footer_px) - bottom_pad
+    if content_bottom < content_top + int(round(320 * base_sf)):
+        content_bottom = max(content_top + int(round(320 * base_sf)), bg_h - int(footer_px) - 8)
+    content_bottom = min(content_bottom, bg_h - 6)
+
+    # Parse CV preserving source section order, header lines, and sub-levels
+    parsed = parse_cv_for_source_design(text_lines, design=design)
     cand_name = parsed['name']
-    sections = parsed['sections']
+    header_lines = parsed.get('header_lines', []) or []
+    all_sections = parsed.get('sections', []) or []
+    sidebar_sections = parsed.get('sidebar', []) or []
+    main_sections = parsed.get('main', []) or []
 
-    fonts = _get_cv_template_fonts(base_sf)
-    heading_font = fonts['bar']
-    body_font = fonts['body']
-    name_font = fonts['name']
+    _tr_failed = (_LAST_TRANSLATION_STATS or {}).get("failed", 0)
+    if _tr_failed:
+        try:
+            import streamlit as st
+            st.warning("⚠️ " + (
+                f"تعذّرت ترجمة {_tr_failed} سطر إلى العربية عبر الإنترنت، فتم إدراجها بالقاموس اليدوي وقد تبقى فيها كلمات إنجليزية. تحقق من اتصال الخادم بالإنترنت ثم أعد الضغط على زر التفريغ."
+                if st.session_state.get('lang') == 'ar' else
+                f"Could not translate {_tr_failed} line(s) to Arabic online; the manual dictionary was used and some English words may remain. Check the server's internet connection and press the extract button again."
+            ))
+        except Exception:
+            pass
 
+    measure_draw = ImageDraw.Draw(bg_template.copy())
+    has_photo = bool(profile_img_bytes)
+
+    def _palette_for_bg(bg_rgb):
+        dark_bg = bg_rgb is not None and _rgb_luminance(bg_rgb) < 145.0
+        if dark_bg:
+            return {
+                'heading': (255, 255, 255),
+                'bar_bg': tuple(min(255, c + 28) for c in bg_rgb),
+                'bar_txt': (255, 255, 255),
+                'subhead': (255, 255, 255),
+                'body': (236, 240, 244),
+                'muted': (205, 212, 220),
+            }
+        return {
+            'heading': design.heading_color or (35, 35, 35),
+            'bar_bg': design.heading_bar_color or _CV_COLOR_BAR_BG,
+            'bar_txt': design.heading_text_color or _CV_COLOR_BAR_TEXT,
+            'subhead': (42, 42, 42),
+            'body': (55, 55, 55),
+            'muted': (102, 102, 102),
+        }
+
+    def _draw_top_banner_block(page_img: Image.Image, draw: ImageDraw.ImageDraw,
+                               fonts_use: dict, sf_use: float) -> int:
+        """Draw a source-detected colored top header banner with photo + name + subtitle."""
+        bn = design.top_banner
+        b_col = bn['color']
+        txt_col = bn.get('text_color') or _contrast_text_color(b_col)
+        sub_col = (232, 236, 242) if _rgb_luminance(b_col) < 148.0 else (85, 85, 85)
+        avail_h = content_bottom - content_top
+        banner_h = max(int(round(125 * sf_use)), min(int(round(230 * sf_use)), int(round(avail_h * float(bn.get('height_ratio', 0.14))))))
+        draw.rectangle([(content_left, content_top), (content_right, content_top + banner_h)], fill=b_col)
+
+        pad_x = int(round(24 * sf_use))
+        photo_slot = 0
+        if has_photo:
+            p_max = max(72, banner_h - int(round(28 * sf_use)))
+            photo_slot = p_max + int(round(22 * sf_use))
+            if design.photo_shape == 'circle':
+                cx = content_left + pad_x + p_max // 2
+                cy = content_top + banner_h // 2
+                _draw_circular_profile_photo(page_img, profile_img_bytes, cx, cy, p_max, max(32, p_max - int(round(10 * sf_use))))
+            else:
+                _draw_rectangular_profile_photo(
+                    page_img, profile_img_bytes,
+                    content_left + pad_x, content_top + (banner_h - p_max) // 2,
+                    p_max, p_max, has_frame=False, center_in_box=True,
+                )
+
+        text_r = content_right - pad_x
+        text_l = content_left + pad_x + photo_slot
+        text_max_w = max(120, text_r - text_l)
+        name_px = int(round(max(24, min(44, 18.5 * design.name_scale)) * sf_use))
+        name_font = _fit_single_line_font(cand_name, fonts_use.get('bold_path'), text_max_w, draw, max_px=name_px, min_px=max(18, int(round(20 * sf_use))))
+        name_lines = wrap_arabic_text(cand_name, name_font, text_max_w, draw) or [cand_name]
+        sub_font = fonts_use['body']
+        sub_lines = []
+        for hl in header_lines:
+            sub_lines.extend(wrap_arabic_text(hl, sub_font, text_max_w, draw) or [hl])
+
+        lh_n = max(24, int(round((name_px + 8) * 1.0)))
+        lh_s = max(18, int(round(24 * sf_use)))
+        total_th = len(name_lines) * lh_n + (int(round(6 * sf_use)) + len(sub_lines) * lh_s if sub_lines else 0)
+        cy = content_top + max(10, (banner_h - total_th) // 2)
+        for nl in name_lines:
+            _draw_rtl_line(draw, text_r, cy, nl, name_font, txt_col, text_max_w)
+            cy += lh_n
+        if sub_lines:
+            cy += int(round(6 * sf_use))
+            for sl in sub_lines:
+                _draw_rtl_line(draw, text_r, cy, sl, sub_font, sub_col, text_max_w)
+                cy += lh_s
+        return content_top + banner_h + int(round(18 * sf_use))
+
+    # ════════════════════════════════════════════════════════════════════════
+    # MODE A: TWO-COLUMN ADAPTIVE LAYOUT (only when CURRENT CV is two-column)
+    # ════════════════════════════════════════════════════════════════════════
+    if design.layout == 'two_column' and sidebar_sections and main_sections:
+        sb_ratio = max(0.25, min(0.38, float(design.sidebar_width_ratio or 0.305)))
+        sidebar_w = int(round(content_w * sb_ratio))
+        col_gap = int(round(content_w * 0.026))
+        sidebar_right = content_right
+        sidebar_left = sidebar_right - sidebar_w
+        main_right = sidebar_left - col_gap
+        main_left = content_left
+        main_w = max(120, main_right - main_left)
+
+        sb_pal = _palette_for_bg(design.sidebar_color)
+        main_pal = _palette_for_bg(None)
+
+        # Estimate page-1 header height
+        top_y_after_decor = content_top
+        if design.top_banner is not None:
+            avail_h = content_bottom - content_top
+            bh = max(int(round(125 * base_sf)), min(int(round(230 * base_sf)), int(round(avail_h * float(design.top_banner.get('height_ratio', 0.14))))))
+            top_y_after_decor = content_top + bh + int(round(18 * base_sf))
+        elif design.top_accent_bar is not None:
+            ab_h = max(5, min(16, int(round((content_bottom - content_top) * float(design.top_accent_bar.get('height_ratio', 0.008))))))
+            top_y_after_decor = content_top + ab_h + int(round(14 * base_sf))
+
+        ring_d = int(round(sidebar_w * 0.66))
+        photo_d = max(24, ring_d - int(round(18 * base_sf)))
+        photo_top = top_y_after_decor + int(round(18 * base_sf))
+        photo_cx = (sidebar_left + sidebar_right) // 2
+        photo_cy = photo_top + ring_d // 2
+
+        if design.top_banner is not None:
+            header_zone_bottom = top_y_after_decor
+        elif has_photo:
+            header_zone_bottom = photo_top + ring_d + int(round(20 * base_sf))
+        else:
+            header_zone_bottom = top_y_after_decor + int(round(92 * base_sf))
+
+        page1_body_h = max(160, content_bottom - header_zone_bottom - int(round(10 * base_sf)))
+
+        chosen_sf = base_sf
+        chosen_fonts = None
+        sb_blocks = []
+        mb_blocks = []
+        for mult in (1.0, 0.93, 0.87, 0.81):
+            trial_sf = base_sf * mult
+            trial_fonts = _get_cv_template_fonts(trial_sf)
+            sb = _build_adaptive_blocks(
+                sidebar_sections, sidebar_left, sidebar_right, trial_fonts,
+                trial_sf, measure_draw, design, is_sidebar=True, palette=sb_pal,
+            )
+            mb = _build_adaptive_blocks(
+                main_sections, main_left, main_right, trial_fonts,
+                trial_sf, measure_draw, design, is_sidebar=False, palette=main_pal,
+            )
+            peak_h = max(sum(h for h, _ in sb), sum(h for h, _ in mb))
+            if mult == 1.0:
+                chosen_sf, chosen_fonts, sb_blocks, mb_blocks = trial_sf, trial_fonts, sb, mb
+                if peak_h <= page1_body_h or peak_h > page1_body_h * 1.38:
+                    break
+            else:
+                if peak_h <= page1_body_h:
+                    chosen_sf, chosen_fonts, sb_blocks, mb_blocks = trial_sf, trial_fonts, sb, mb
+                    break
+                if mult == 0.81 and peak_h <= page1_body_h * 1.08:
+                    chosen_sf, chosen_fonts, sb_blocks, mb_blocks = trial_sf, trial_fonts, sb, mb
+
+        pages = []
+        sb_idx = 0
+        mb_idx = 0
+        page_num = 0
+        max_pages = 20
+
+        while page_num < max_pages and (page_num == 0 or sb_idx < len(sb_blocks) or mb_idx < len(mb_blocks)):
+            page_img = bg_template.copy()
+            draw = ImageDraw.Draw(page_img)
+
+            cols_top = top_y_after_decor if page_num == 0 else content_top
+            if page_num == 0 and design.top_banner is not None:
+                cols_top = _draw_top_banner_block(page_img, draw, chosen_fonts, chosen_sf)
+            elif page_num == 0 and design.top_accent_bar is not None:
+                ab_h = max(5, min(16, int(round((content_bottom - content_top) * float(design.top_accent_bar.get('height_ratio', 0.008))))))
+                draw.rectangle([(content_left, content_top), (content_right, content_top + ab_h)], fill=design.top_accent_bar['color'])
+                cols_top = content_top + ab_h + int(round(14 * chosen_sf))
+
+            # Paint sidebar background ONLY in the source CV's ACTUAL sidebar color;
+            # for white-background two-column CVs draw a clean thin separator line.
+            if design.sidebar_color is not None:
+                draw.rectangle([(sidebar_left, cols_top), (sidebar_right, content_bottom)], fill=design.sidebar_color)
+            else:
+                sep_x = (sidebar_left + main_right) // 2
+                draw.line([(sep_x, cols_top), (sep_x, content_bottom)], fill=(215, 215, 215), width=1)
+
+            if page_num == 0 and design.top_banner is None:
+                photo_drawn = False
+                if has_photo:
+                    if design.photo_shape == 'circle':
+                        photo_drawn = _draw_circular_profile_photo(
+                            page_img, profile_img_bytes, photo_cx, photo_cy, ring_d, photo_d
+                        )
+                    else:
+                        p_box_w = int(round(sidebar_w * 0.72))
+                        p_box_h = int(round(ring_d * 1.05))
+                        res = _draw_rectangular_profile_photo(
+                            page_img, profile_img_bytes,
+                            sidebar_left + (sidebar_w - p_box_w) // 2, photo_top,
+                            p_box_w, p_box_h, has_frame=design.photo_has_frame, center_in_box=True,
+                        )
+                        photo_drawn = res is not None
+
+                cur_hdr_bottom = header_zone_bottom if (photo_drawn or not has_photo) else (cols_top + int(round(92 * chosen_sf)))
+
+                # Candidate Name (UNTRANSLATED) + optional header_lines in main column
+                name_max_px = int(round(max(24, min(46, 19.0 * design.name_scale)) * chosen_sf))
+                name_font = _fit_single_line_font(
+                    cand_name, chosen_fonts.get('bold_path'), max(100, main_w - int(round(8 * chosen_sf))),
+                    draw, max_px=name_max_px, min_px=max(18, int(round(20 * chosen_sf))),
+                )
+                name_lines = wrap_arabic_text(cand_name, name_font, max(100, main_w - int(round(8 * chosen_sf))), draw) or [cand_name]
+                name_line_h = []
+                for nl in name_lines:
+                    bb = draw.textbbox((0, 0), prepare_arabic_text(nl), font=name_font)
+                    name_line_h.append((bb[3] - bb[1], bb[1]))
+                sub_font = chosen_fonts['body']
+                sub_lines = []
+                for hl in header_lines:
+                    sub_lines.extend(wrap_arabic_text(hl, sub_font, max(100, main_w - int(round(8 * chosen_sf))), draw) or [hl])
+                lh_s = max(17, int(round(24 * chosen_sf)))
+                name_gap = int(round(8 * chosen_sf))
+                total_nh = sum(h for h, _ in name_line_h) + max(0, len(name_lines) - 1) * name_gap
+                if sub_lines:
+                    total_nh += int(round(8 * chosen_sf)) + len(sub_lines) * lh_s
+                ny = cols_top + max(8, int(round((cur_hdr_bottom - cols_top - total_nh) / 2.0)))
+                for nl, (nl_h, nl_y0) in zip(name_lines, name_line_h):
+                    prep = prepare_arabic_text(nl)
+                    bx0, by0, bx1, by1 = draw.textbbox((0, 0), prep, font=name_font)
+                    draw.text((int(round(main_right - (bx1 - bx0) - bx0)), int(round(ny - nl_y0))), prep, fill=design.name_color, font=name_font)
+                    ny += nl_h + name_gap
+                if sub_lines:
+                    ny += int(round(4 * chosen_sf))
+                    for sl in sub_lines:
+                        _draw_rtl_line(draw, main_right, ny, sl, sub_font, main_pal['muted'], main_w)
+                        ny += lh_s
+
+                col_start_y = max(cur_hdr_bottom, ny + int(round(10 * chosen_sf)))
+            else:
+                col_start_y = cols_top + int(round(10 * chosen_sf))
+
+            y_sb = col_start_y
+            sb_drawn = 0
+            while sb_idx < len(sb_blocks):
+                bh, bfn = sb_blocks[sb_idx]
+                if sb_drawn > 0 and (y_sb + bh) > content_bottom:
+                    break
+                bfn(draw, y_sb)
+                y_sb += bh
+                sb_idx += 1
+                sb_drawn += 1
+
+            y_mb = col_start_y
+            mb_drawn = 0
+            while mb_idx < len(mb_blocks):
+                bh, bfn = mb_blocks[mb_idx]
+                if mb_drawn > 0 and (y_mb + bh) > content_bottom:
+                    break
+                bfn(draw, y_mb)
+                y_mb += bh
+                mb_idx += 1
+                mb_drawn += 1
+
+            pages.append(page_img)
+            page_num += 1
+            if sb_drawn == 0 and mb_drawn == 0:
+                break
+
+        png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(pages)
+        return png_list, pdf_bytes
+
+    # ════════════════════════════════════════════════════════════════════════
+    # MODE B: SINGLE-COLUMN ADAPTIVE LAYOUT (classic / modern / plain CVs)
+    # ════════════════════════════════════════════════════════════════════════
+    inner_margin = int(round(content_w * max(0.03, min(0.11, float(design.body_margin_ratio or 0.06)))))
+    body_left = content_left + inner_margin
+    body_right = content_right - inner_margin
+    body_w = max(200, body_right - body_left)
+    main_pal = _palette_for_bg(None)
+
+    # Measure Page-1 header zone (top bar/banner + photo + untranslated name + subtitle)
+    def _measure_single_header_h(fonts_use: dict, sf_use: float) -> int:
+        y = content_top
+        if design.top_banner is not None:
+            avail_h = content_bottom - content_top
+            bh = max(int(round(125 * sf_use)), min(int(round(230 * sf_use)), int(round(avail_h * float(design.top_banner.get('height_ratio', 0.14))))))
+            return y + bh + int(round(20 * sf_use))
+
+        if design.top_accent_bar is not None:
+            ab_h = max(5, min(16, int(round((content_bottom - content_top) * float(design.top_accent_bar.get('height_ratio', 0.008))))))
+            y += ab_h + int(round(20 * sf_use))
+
+        name_px = int(round(max(20, min(44, 18.5 * design.name_scale)) * sf_use))
+        name_font = _fit_single_line_font(cand_name, fonts_use.get('bold_path'), body_w, measure_draw, max_px=name_px, min_px=max(16, int(round(18 * sf_use))))
+        name_lines = wrap_arabic_text(cand_name, name_font, body_w, measure_draw) or [cand_name]
+        lh_n = max(22, int(round(name_px * 1.30)))
+        lh_s = max(18, int(round(25 * sf_use)))
+        sub_lines = []
+        for hl in header_lines:
+            sub_lines.extend(wrap_arabic_text(hl, fonts_use['body'], body_w, measure_draw) or [hl])
+        text_block_h = len(name_lines) * lh_n + (int(round(4 * sf_use)) + len(sub_lines) * lh_s if sub_lines else 0)
+
+        if has_photo:
+            target_ph = int(round((content_bottom - content_top) * float(design.photo_h_ratio or 0.15)))
+            target_ph = max(int(round(135 * sf_use)), min(int(round(220 * sf_use)), target_ph))
+            if design.photo_placement == 'side_by_side':
+                y += max(target_ph, text_block_h) + int(round(24 * sf_use))
+            else:
+                # Stacked top (photo above name + address, like classic resume)
+                y += target_ph + int(round(14 * sf_use)) + text_block_h + int(round(24 * sf_use))
+        else:
+            y += text_block_h + int(round(22 * sf_use))
+        return y
+
+    # Auto-fit typography so a 1-page CV that barely overflows stays cleanly on 1 page
+    chosen_sf = base_sf
+    chosen_fonts = None
+    body_blocks = []
+    chosen_body_start_y = content_top
+
+    for mult in (1.0, 0.94, 0.88, 0.82):
+        trial_sf = base_sf * mult
+        trial_fonts = _get_cv_template_fonts(trial_sf)
+        hdr_bottom = _measure_single_header_h(trial_fonts, trial_sf)
+        avail_p1 = max(160, content_bottom - hdr_bottom - int(round(8 * trial_sf)))
+        blks = _build_adaptive_blocks(
+            all_sections, body_left, body_right, trial_fonts,
+            trial_sf, measure_draw, design, is_sidebar=False, palette=main_pal,
+        )
+        total_h = sum(h for h, _ in blks)
+        if mult == 1.0:
+            chosen_sf, chosen_fonts, body_blocks, chosen_body_start_y = trial_sf, trial_fonts, blks, hdr_bottom
+            if total_h <= avail_p1 or total_h > avail_p1 * 1.38:
+                break
+        else:
+            if total_h <= avail_p1:
+                chosen_sf, chosen_fonts, body_blocks, chosen_body_start_y = trial_sf, trial_fonts, blks, hdr_bottom
+                break
+            if mult == 0.82 and total_h <= avail_p1 * 1.08:
+                chosen_sf, chosen_fonts, body_blocks, chosen_body_start_y = trial_sf, trial_fonts, blks, hdr_bottom
+
+    # Render single-column pages with lossless pagination
     pages = []
-    page_idx = 0
-    sec_idx = 0
+    blk_idx = 0
+    page_num = 0
     max_pages = 20
 
-    while page_idx < max_pages and (page_idx == 0 or sec_idx < len(sections)):
+    while page_num < max_pages and (page_num == 0 or blk_idx < len(body_blocks)):
         page_img = bg_template.copy()
         draw = ImageDraw.Draw(page_img)
 
-        cur_y = content_top
+        if page_num == 0:
+            cur_y = content_top
+            if design.top_banner is not None:
+                cur_y = _draw_top_banner_block(page_img, draw, chosen_fonts, chosen_sf)
+            else:
+                if design.top_accent_bar is not None:
+                    ab_h = max(5, min(16, int(round((content_bottom - content_top) * float(design.top_accent_bar.get('height_ratio', 0.008))))))
+                    draw.rectangle([(content_left, cur_y), (content_right, cur_y + ab_h)], fill=design.top_accent_bar['color'])
+                    cur_y += ab_h + int(round(20 * chosen_sf))
 
-        if page_idx == 0 and source_design and source_design.has_design:
-            zone_bottom = _draw_source_design_primitives(
-                draw, design=source_design,
-                content_left=content_left, content_right=content_right,
-                content_w=content_w, content_top=content_top,
-                content_bottom=content_bottom, profile_img_bytes=profile_img_bytes,
-            )
-            photo_rect = getattr(draw, 'photo_rect', None)
-            photo_img = getattr(draw, 'photo_img', None)
-            if photo_rect and photo_img is not None:
-                fx0, fy0, fx1, fy1 = photo_rect
-                page_img.paste(photo_img, (fx0, fy0))
-            cur_y = zone_bottom
+                name_px = int(round(max(20, min(44, 18.5 * design.name_scale)) * chosen_sf))
+                sub_font = chosen_fonts['body']
+                lh_s = max(18, int(round(25 * chosen_sf)))
 
-        # Candidate name (UNTRANSLATED) just below the design zone, bold.
-        if page_idx == 0 and cand_name:
-            prep = prepare_arabic_text(cand_name)
-            if prep:
-                bb = draw.textbbox((0, 0), prep, font=name_font)
-                tw = bb[2] - bb[0]
-                th = bb[3] - bb[1]
-                nx = content_right - tw
-                ny = cur_y if cur_y > content_top else content_top + int(round(10 * base_sf))
-                draw.text((int(nx), int(ny)), prep, fill=(30, 30, 30), font=name_font)
-                cur_y = ny + th + int(round(14 * base_sf))
+                if has_photo:
+                    target_ph = int(round((content_bottom - content_top) * float(design.photo_h_ratio or 0.15)))
+                    target_ph = max(int(round(135 * chosen_sf)), min(int(round(220 * chosen_sf)), target_ph))
+                    target_pw = max(int(round(115 * chosen_sf)), min(int(round(220 * chosen_sf)), int(round(target_ph * 0.92))))
 
-        # Render sections in source order.
-        drawn_any = False
-        lh = max(16, int(round(24 * base_sf)))
-        gap = int(round(14 * base_sf))
-        while sec_idx < len(sections):
-            sec = sections[sec_idx]
-            title = sec.get('title') or _CV_SECTION_TITLES.get(sec['key'], '')
-            if title:
-                tprep = prepare_arabic_text(title)
-                if tprep:
-                    tbb = draw.textbbox((0, 0), tprep, font=heading_font)
-                    th = tbb[3] - tbb[1]
-                    tx = content_right - (tbb[2] - tbb[0])
-                    if cur_y + th > content_bottom:
-                        break
-                    draw.text((int(tx), int(cur_y)), tprep, fill=(40, 40, 40), font=heading_font)
-                    cur_y += th + int(round(8 * base_sf))
-            for text, _bul, _dt in sec['entries']:
-                t = prepare_arabic_text(text)
-                if not t:
-                    continue
-                wlines = wrap_arabic_text(t, body_font, content_w - int(round(10 * base_sf)), draw) or [t]
-                for wl in wlines:
-                    if cur_y + lh > content_bottom:
-                        break
-                    wbb = draw.textbbox((0, 0), wl, font=body_font)
-                    tw = wbb[2] - wbb[0]
-                    tx = content_right - tw
-                    draw.text((int(tx), int(cur_y)), wl, fill=(55, 55, 55), font=body_font)
-                    cur_y += lh
-                if cur_y + lh > content_bottom:
-                    break
-            cur_y += gap
-            sec_idx += 1
-            drawn_any = True
-            if cur_y > content_bottom:
+                    if design.photo_placement == 'side_by_side':
+                        # Photo on LEFT, candidate name + subtitle right-aligned on RIGHT (clean RTL)
+                        if design.photo_shape == 'circle':
+                            d_circ = min(target_pw, target_ph)
+                            _draw_circular_profile_photo(
+                                page_img, profile_img_bytes,
+                                body_left + d_circ // 2, cur_y + d_circ // 2,
+                                d_circ, max(32, d_circ - int(round(12 * chosen_sf))),
+                            )
+                            photo_h_used = d_circ
+                            photo_w_used = d_circ
+                        else:
+                            rect = _draw_rectangular_profile_photo(
+                                page_img, profile_img_bytes,
+                                body_left, cur_y, target_pw, target_ph,
+                                has_frame=design.photo_has_frame, center_in_box=False,
+                            )
+                            photo_w_used = (rect[2] - rect[0]) if rect else target_pw
+                            photo_h_used = (rect[3] - rect[1]) if rect else target_ph
+
+                        text_avail_w = max(140, body_right - (body_left + photo_w_used + int(round(22 * chosen_sf))))
+                        name_font = _fit_single_line_font(cand_name, chosen_fonts.get('bold_path'), text_avail_w, draw, max_px=name_px, min_px=max(16, int(round(18 * chosen_sf))))
+                        name_lines = wrap_arabic_text(cand_name, name_font, text_avail_w, draw) or [cand_name]
+                        lh_n = max(22, int(round(name_px * 1.30)))
+                        sub_lines = []
+                        for hl in header_lines:
+                            sub_lines.extend(wrap_arabic_text(hl, sub_font, text_avail_w, draw) or [hl])
+                        tb_h = len(name_lines) * lh_n + (int(round(6 * chosen_sf)) + len(sub_lines) * lh_s if sub_lines else 0)
+                        ty = cur_y + max(4, (photo_h_used - tb_h) // 2)
+                        for nl in name_lines:
+                            _draw_rtl_line(draw, body_right, ty, nl, name_font, design.name_color, text_avail_w)
+                            ty += lh_n
+                        if sub_lines:
+                            ty += int(round(6 * chosen_sf))
+                            for sl in sub_lines:
+                                _draw_rtl_line(draw, body_right, ty, sl, sub_font, main_pal['body'], text_avail_w)
+                                ty += lh_s
+                        cur_y += max(photo_h_used, tb_h) + int(round(24 * chosen_sf))
+                    else:
+                        # Stacked top: centered portrait photo + name & address directly below it
+                        cx = (body_left + body_right) // 2
+                        if design.photo_shape == 'circle':
+                            d_circ = min(target_pw, target_ph)
+                            _draw_circular_profile_photo(
+                                page_img, profile_img_bytes,
+                                cx, cur_y + d_circ // 2, d_circ, max(32, d_circ - int(round(12 * chosen_sf))),
+                            )
+                            cur_y += d_circ + int(round(14 * chosen_sf))
+                        else:
+                            rect = _draw_rectangular_profile_photo(
+                                page_img, profile_img_bytes,
+                                cx - target_pw // 2, cur_y, target_pw, target_ph,
+                                has_frame=design.photo_has_frame, center_in_box=True,
+                            )
+                            cur_y = (rect[3] if rect else (cur_y + target_ph)) + int(round(14 * chosen_sf))
+
+                        name_font = _fit_single_line_font(cand_name, chosen_fonts.get('bold_path'), body_w, draw, max_px=name_px, min_px=max(16, int(round(18 * chosen_sf))))
+                        name_lines = wrap_arabic_text(cand_name, name_font, body_w, draw) or [cand_name]
+                        lh_n = max(22, int(round(name_px * 1.30)))
+                        for nl in name_lines:
+                            _draw_centered_line(draw, cx, cur_y, nl, name_font, design.name_color)
+                            cur_y += lh_n
+                        if header_lines:
+                            cur_y += int(round(4 * chosen_sf))
+                            for hl in header_lines:
+                                for sl in (wrap_arabic_text(hl, sub_font, body_w, draw) or [hl]):
+                                    _draw_centered_line(draw, cx, cur_y, sl, sub_font, main_pal['body'])
+                                    cur_y += lh_s
+                        cur_y += int(round(24 * chosen_sf))
+                else:
+                    # No photo: clean top candidate name + optional subtitle lines
+                    name_font = _fit_single_line_font(cand_name, chosen_fonts.get('bold_path'), body_w, draw, max_px=name_px, min_px=max(18, int(round(20 * chosen_sf))))
+                    name_lines = wrap_arabic_text(cand_name, name_font, body_w, draw) or [cand_name]
+                    lh_n = max(24, int(round(name_px * 1.32)))
+                    for nl in name_lines:
+                        _draw_rtl_line(draw, body_right, cur_y, nl, name_font, design.name_color, body_w)
+                        cur_y += lh_n
+                    if header_lines:
+                        cur_y += int(round(4 * chosen_sf))
+                        for hl in header_lines:
+                            for sl in (wrap_arabic_text(hl, sub_font, body_w, draw) or [hl]):
+                                _draw_rtl_line(draw, body_right, cur_y, sl, sub_font, main_pal['muted'], body_w)
+                                cur_y += lh_s
+                    cur_y += int(round(20 * chosen_sf))
+        else:
+            cur_y = content_top + int(round(12 * chosen_sf))
+
+        drawn_here = 0
+        while blk_idx < len(body_blocks):
+            bh, bfn = body_blocks[blk_idx]
+            if drawn_here > 0 and (cur_y + bh) > content_bottom:
                 break
+            bfn(draw, cur_y)
+            cur_y += bh
+            blk_idx += 1
+            drawn_here += 1
 
         pages.append(page_img)
-        page_idx += 1
-        if sec_idx >= len(sections):
-            break
-        if not drawn_any:
+        page_num += 1
+        if drawn_here == 0:
             break
 
     png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(pages)
@@ -4419,28 +6329,24 @@ def _render_merge_section(is_ar: bool):
                 # 3. Extract candidate profile photo (from PDF objects or image crop)
                 profile_img = _extract_profile_image(cv_bytes, is_pdf=cv_is_pdf)
 
-                # 4. Analyze the source CV's own design/layout so the Arabic
-                #    extraction can be rendered on the letterhead using the
-                #    source design instead of the fixed cream-sidebar template.
-                source_design = _analyze_source_design(cv_bytes, is_pdf=cv_is_pdf)
-                use_source_design = bool(source_design and source_design.has_design)
+                # 4. Analyze the CURRENT uploaded CV's own design/layout freshly
+                #    so every CV renders in its own visual style (never inheriting
+                #    a previous CV's template or fixed cream sidebar).
+                _page0_ocr = None
+                if not cv_is_pdf and st.session_state.get("cv_image_bytes") == cv_bytes:
+                    _page0_ocr = st.session_state.get("cv_image_boxes") or None
+                source_design = _analyze_source_design(
+                    cv_bytes, is_pdf=cv_is_pdf, page0_ocr_words=_page0_ocr
+                )
 
-                # 5. Render onto letterhead background.
-                #    Paginated: text from ALL CV pages flows over as many letterhead
-                #    pages as needed. Uses the source CV's own design when it has
-                #    a distinct layout (accent band, strip, framed photo, columns);
-                #    otherwise falls back to the reference two-column template.
-                if use_source_design:
-                    extracted_page_pngs, merged_pdf_bytes = _render_source_design_on_background_pages(
-                        cleaned_lines, bg_bytes, bg_ext, header_px, footer_px,
-                        profile_img, source_design=source_design,
-                        left_cm=left_cm, right_cm=right_cm,
-                    )
-                else:
-                    extracted_page_pngs, merged_pdf_bytes = _render_text_on_background_pages(
-                        cleaned_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img,
-                        left_cm=left_cm, right_cm=right_cm
-                    )
+                # 5. Always render onto letterhead using the current CV's own analyzed
+                #    design (single-column or two-column, matching its own colors,
+                #    accent bar/banner, photo shape/placement, and heading style).
+                extracted_page_pngs, merged_pdf_bytes = _render_source_design_on_background_pages(
+                    cleaned_lines, bg_bytes, bg_ext, header_px, footer_px,
+                    profile_img, source_design=source_design,
+                    left_cm=left_cm, right_cm=right_cm,
+                )
                 st.session_state.cv_extracted_img_bytes = extracted_page_pngs[0] if extracted_page_pngs else b""
                 st.session_state.cv_extracted_pdf_bytes = merged_pdf_bytes
                 st.session_state.cv_extracted_page_images = extracted_page_pngs
