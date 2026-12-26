@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -170,9 +171,7 @@ object NotificationHelper {
                             SessionStore.setPendingWebUpdateSummary(context, summary)
                             showWebUpdateNotification(context, summary)
                             sendWebUpdateBroadcast(context, summary)
-                            if (SessionStore.isMainActivityForeground) {
-                                playChimeAudio(context)
-                            }
+                            playChimeIfAudible(context)
                         }
                     }
                 }
@@ -196,10 +195,9 @@ object NotificationHelper {
                 showAlertNotification(context, title, body, id.hashCode())
                 if (!playedDirectChime) {
                     playedDirectChime = true
-                    // Also play direct chime if app is open on foreground so sound is unmistakable
-                    if (SessionStore.isMainActivityForeground) {
-                        playChimeAudio(context)
-                    }
+                    // Play direct audible chime whenever ringer is normal (guarantees clear alert sound
+                    // on Huawei/Honor/Samsung/Xiaomi both in foreground AND background!)
+                    playChimeIfAudible(context)
                 }
             }
         }
@@ -245,6 +243,17 @@ object NotificationHelper {
             (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
         )
         playChimeAudio(context)
+    }
+
+    fun playChimeIfAudible(context: Context) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (am.ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+                playChimeAudio(context)
+            }
+        } catch (_: Exception) {
+            playChimeAudio(context)
+        }
     }
 
     fun playChimeAudio(context: Context) {

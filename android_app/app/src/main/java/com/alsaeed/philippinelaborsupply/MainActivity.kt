@@ -107,6 +107,7 @@ class MainActivity : AppCompatActivity() {
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastBackPressedAt: Long = 0L
+    private var lastSessionRestoreAt: Long = 0L
     private var hasMainFrameError: Boolean = false
     private var isSplashDismissed: Boolean = false
     private var revokedReceiverRegistered: Boolean = false
@@ -1692,12 +1693,40 @@ class MainActivity : AppCompatActivity() {
             if (u.isEmpty() || tok.isEmpty()) return
 
             mainHandler.post {
+                val prevTok = SessionStore.getToken(this@MainActivity)
+                val isNewLogin = (prevTok != tok)
                 SessionStore.saveSession(this@MainActivity, u, tok, disp)
                 SessionStore.lastHeartbeatAt = System.currentTimeMillis()
                 NotificationMonitorService.startIfLoggedIn(this@MainActivity)
                 MonitorWatchdogWorker.schedule(this@MainActivity)
-                requestNotificationPermissionIfNeeded()
-                promptBatteryOptimizationExemptionOnce()
+                if (isNewLogin) {
+                    requestNotificationPermissionIfNeeded()
+                    promptBatteryOptimizationExemptionOnce()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getSavedMobileToken(): String {
+            return SessionStore.getToken(this@MainActivity).orEmpty()
+        }
+
+        @JavascriptInterface
+        fun restoreMobileSession(fallbackToken: String?) {
+            mainHandler.post {
+                val savedTok = SessionStore.getToken(this@MainActivity)
+                val effectiveTok = savedTok?.takeIf { it.isNotBlank() } ?: fallbackToken?.trim().orEmpty()
+                if (effectiveTok.isBlank()) return@post
+                val now = System.currentTimeMillis()
+                // Guard against rapid restore loops (at most once every 5 seconds)
+                if (now - lastSessionRestoreAt < 5000L) return@post
+                lastSessionRestoreAt = now
+                val url = if (!savedTok.isNullOrBlank()) {
+                    buildLaunchUrl()
+                } else {
+                    "${BuildConfig.APP_URL}/?mobile_app=1&mt=${Uri.encode(effectiveTok)}"
+                }
+                webView.loadUrl(url)
             }
         }
 

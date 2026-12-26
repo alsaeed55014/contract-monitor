@@ -48,7 +48,8 @@ object SessionStore {
                 editor.putInt(KEY_LAST_CUST_COUNT, -1)
                 editor.remove(KEY_SEEN_IDS)
             }
-            editor.apply()
+            // Synchronous commit guarantees persistence even if the phone powers off immediately
+            editor.commit()
         }
     }
 
@@ -61,7 +62,7 @@ object SessionStore {
                 .remove(KEY_LAST_WORKER_COUNT)
                 .remove(KEY_LAST_CUST_COUNT)
                 .remove(KEY_SEEN_IDS)
-                .apply()
+                .commit()
             lastHeartbeatAt = 0L
         }
     }

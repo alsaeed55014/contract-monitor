@@ -149,6 +149,10 @@ class NotificationMonitorService : Service() {
         s.cacheMode = WebSettings.LOAD_DEFAULT
         s.loadsImagesAutomatically = false
         s.blockNetworkImage = true
+        val baseUa = s.userAgentString.orEmpty()
+            .replace("; wv)", ")")
+            .replace("Version/4.0 ", "")
+        s.userAgentString = "$baseUa PLSAndroidApp/${BuildConfig.VERSION_NAME}".trim()
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)

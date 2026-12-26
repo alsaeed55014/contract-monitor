@@ -1738,16 +1738,32 @@ def get_css(lang='ar'):
                 font-weight: bold !important;
             }}
 
-            /* Login Input Fields Mobile Overrides (Black text on Light background) */
-            div[data-testid="stForm"] div[data-baseweb="input"] {{
-                background: rgba(255, 255, 255, 0.95) !important;
-                border-color: #FFFFFF !important;
-                box-shadow: 0 0 15px rgba(255, 255, 255, 0.5) !important;
+            /* Login Input Fields Mobile Overrides (Pure White text on Luxury Dark background) */
+            div[data-testid="stForm"] div[data-baseweb="input"],
+            div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+                background: rgba(12, 22, 38, 0.92) !important;
+                border: 1.5px solid rgba(255, 255, 255, 0.55) !important;
+                box-shadow: 0 0 15px rgba(212, 175, 55, 0.25) !important;
             }}
-            div[data-testid="stForm"] .stTextInput input {{
-                color: #000000 !important;
+            div[data-testid="stForm"] .stTextInput input,
+            div[data-testid="stForm"] div[data-testid="stTextInput"] input {{
+                color: #FFFFFF !important;
+                -webkit-text-fill-color: #FFFFFF !important;
+                caret-color: #FFFFFF !important;
+                background: transparent !important;
                 text-shadow: none !important;
-                font-weight: bold !important;
+                font-weight: 700 !important;
+            }}
+            div[data-testid="stForm"] .stTextInput input::placeholder,
+            div[data-testid="stForm"] div[data-testid="stTextInput"] input::placeholder {{
+                color: rgba(255, 255, 255, 0.78) !important;
+                -webkit-text-fill-color: rgba(255, 255, 255, 0.78) !important;
+                opacity: 1 !important;
+            }}
+            div[data-testid="stForm"] .stTextInput button svg,
+            div[data-testid="stForm"] div[data-testid="stTextInput"] button svg {{
+                color: #FFFFFF !important;
+                fill: #FFFFFF !important;
             }}
             div[data-testid="stForm"] label p {{
                 color: #FFFFFF !important;
@@ -2947,6 +2963,33 @@ if st.session_state.get('_is_mobile_app'):
             ::-webkit-scrollbar-thumb {
                 background: linear-gradient(180deg, #B8860B, #F2D57E) !important;
                 border-radius: 10px !important;
+            }
+            /* Force pure white username & password text & placeholders inside mobile app */
+            div[data-testid="stForm"] div[data-baseweb="input"],
+            div[data-testid="stForm"] div[data-baseweb="base-input"] {
+                background: rgba(12, 22, 38, 0.94) !important;
+                border: 1.5px solid rgba(255, 255, 255, 0.6) !important;
+            }
+            div[data-testid="stForm"] input,
+            div[data-testid="stTextInput"] input {
+                color: #FFFFFF !important;
+                -webkit-text-fill-color: #FFFFFF !important;
+                caret-color: #FFFFFF !important;
+            }
+            div[data-testid="stForm"] input::placeholder,
+            div[data-testid="stTextInput"] input::placeholder {
+                color: rgba(255, 255, 255, 0.82) !important;
+                -webkit-text-fill-color: rgba(255, 255, 255, 0.82) !important;
+                opacity: 1 !important;
+            }
+            div[data-testid="stForm"] input:-webkit-autofill,
+            div[data-testid="stForm"] input:-webkit-autofill:focus {
+                -webkit-text-fill-color: #FFFFFF !important;
+                box-shadow: 0 0 0 1000px #0C1626 inset !important;
+            }
+            div[data-testid="stForm"] button[aria-label*="password" i] svg {
+                fill: #FFFFFF !important;
+                color: #FFFFFF !important;
             }
         </style>
         """,
@@ -5153,11 +5196,16 @@ if ('Notification' in window && Notification.permission === 'default') {
     lang = st.session_state.lang
 
     # Notify Android app cleanly after explicit logout or Admin revocation (runs post-rerun so JS always executes)
-    if st.session_state.pop("_pending_mobile_logout", False):
-        _emit_android_bridge_js('if (br.onMobileLogout) br.onMobileLogout();')
+    _did_explicit_logout = bool(st.session_state.pop("_pending_mobile_logout", False))
+    if _did_explicit_logout:
+        _emit_android_bridge_js(
+            'try { window.localStorage.removeItem("_pls_mt"); } catch(e) {} '
+            'if (br.onMobileLogout) br.onMobileLogout();'
+        )
     _pending_rev = st.session_state.pop("_pending_mobile_revoke", None)
     if _pending_rev:
         _emit_android_bridge_js(
+            'try { window.localStorage.removeItem("_pls_mt"); } catch(e) {} '
             f'if (br.onMobileSessionRevoked) br.onMobileSessionRevoked({json.dumps(str(_pending_rev))});'
         )
 
@@ -5173,6 +5221,15 @@ if ('Notification' in window && Notification.permission === 'default') {
             "⚠️ تم تسجيل الخروج تلقائياً: تم تغيير كلمة المرور من قِبل الإدارة. يرجى الدخول بكلمة المرور الجديدة."
             if lang == "ar"
             else "⚠️ Automatically logged out: Your password was changed by an administrator. Please sign in with the new password."
+        )
+    elif st.session_state.get("_is_mobile_app") and not _did_explicit_logout and not _pending_rev:
+        # Self-healing persistent mobile login: if Streamlit Cloud restarted or WebSocket
+        # reconnected without ?mt= while Android STILL holds the user's saved session token,
+        # automatically restore the session immediately without asking the user to log in again!
+        _emit_android_bridge_js(
+            'var tok = (br.getSavedMobileToken ? br.getSavedMobileToken() : "") || ""; '
+            'if (!tok) { try { tok = window.localStorage.getItem("_pls_mt") || ""; } catch(e) {} } '
+            'if (tok && br.restoreMobileSession) { br.restoreMobileSession(tok); }'
         )
 
     # 2026 Luxury Flag Icons
@@ -7075,19 +7132,29 @@ def dashboard():
     if _pending_remember:
         _emit_remember_update(_pending_remember)
 
-    # Record restored mobile login once and hand signed persistent session token to Android app
+    # Record restored mobile login once and ALWAYS keep the signed persistent session token
+    # synchronized with Android SessionStore + localStorage (idempotent on Android side).
     if st.session_state.pop("_pending_mobile_login_record", False):
         try:
             record_login_event(user.get("username", ""), user)
         except Exception:
             pass
     _pending_mob = st.session_state.pop("_pending_mobile_login", None)
-    if _pending_mob and _pending_mob.get("token"):
+    _dash_u = str((_pending_mob or {}).get("u") or user.get("username", "") or "").strip().lower()
+    _dash_pw = str(st.session_state.get("_auth_pw_hash") or user.get("password", "") or "").strip()
+    _dash_tok = str((_pending_mob or {}).get("token") or (_create_mobile_token(_dash_u, _dash_pw) if (_dash_u and _dash_pw) else ""))
+    _dash_disp = str(
+        (_pending_mob or {}).get("display_name")
+        or f"{user.get('first_name_ar', '')} {user.get('father_name_ar', '')}".strip()
+        or _dash_u
+    )
+    if _dash_tok and (_pending_mob is not None or st.session_state.get("_is_mobile_app")):
         _emit_android_bridge_js(
+            f'try {{ window.localStorage.setItem("_pls_mt", {json.dumps(_dash_tok)}); }} catch(e) {{}} '
             f'if (br.onMobileLoginSuccess) br.onMobileLoginSuccess('
-            f'{json.dumps(_pending_mob.get("u", ""))}, '
-            f'{json.dumps(_pending_mob.get("token", ""))}, '
-            f'{json.dumps(_pending_mob.get("display_name", ""))});'
+            f'{json.dumps(_dash_u)}, '
+            f'{json.dumps(_dash_tok)}, '
+            f'{json.dumps(_dash_disp)});'
         )
 
     # --- 1. Ready for Welcome Animation ---
