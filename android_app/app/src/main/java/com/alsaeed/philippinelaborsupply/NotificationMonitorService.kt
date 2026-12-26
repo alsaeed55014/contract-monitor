@@ -189,7 +189,7 @@ class NotificationMonitorService : Service() {
 
         val monitorUrl = buildString {
             append(BuildConfig.APP_URL)
-            append("/?mobile_app=1&bg_monitor=1&mt=")
+            append("/?embed=true&embed_options=dark_theme&embed_options=hide_loading_screen&mobile_app=1&bg_monitor=1&mt=")
             append(Uri.encode(token))
             append("&t=")
             append(System.currentTimeMillis())

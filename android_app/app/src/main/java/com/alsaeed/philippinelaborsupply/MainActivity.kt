@@ -184,11 +184,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildLaunchUrl(): String {
+        val baseParams = "embed=true&embed_options=dark_theme&embed_options=hide_loading_screen&mobile_app=1"
         val token = SessionStore.getToken(this)
         return if (!token.isNullOrBlank()) {
-            "${BuildConfig.APP_URL}/?mobile_app=1&mt=${Uri.encode(token)}"
+            "${BuildConfig.APP_URL}/?$baseParams&mt=${Uri.encode(token)}"
         } else {
-            "${BuildConfig.APP_URL}/?mobile_app=1"
+            "${BuildConfig.APP_URL}/?$baseParams"
         }
     }
 
@@ -527,7 +528,7 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, msgRes, Toast.LENGTH_LONG).show()
 
         if (reloadWebView) {
-            webView.loadUrl("${BuildConfig.APP_URL}/?mobile_app=1")
+            webView.loadUrl("${BuildConfig.APP_URL}/?embed=true&embed_options=dark_theme&embed_options=hide_loading_screen&mobile_app=1")
         }
     }
 
@@ -564,56 +565,90 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Inject CSS + lightweight scroll/download/ready bridge so the hosted Streamlit app
-    // feels indistinguishable from a native luxury Android app.
+    // Inject CSS + lightweight scroll/download/ready bridge into BOTH outer shell
+    // and Streamlit Cloud's same-origin inner iframe so the app looks 100% native.
     private fun injectNativeAppEnhancements() {
         val js = """
             (function() {
                 try {
-                    if (!document.getElementById('pls-native-style')) {
-                        var style = document.createElement('style');
-                        style.id = 'pls-native-style';
-                        style.innerHTML = [
-                            'html, body { background-color: #000000 !important; overscroll-behavior-y: contain; }',
-                            'footer, #MainMenu, [data-testid="stToolbar"], [data-testid="stDecoration"],',
-                            '[data-testid="manage-app-button"], .stDeployButton, [class*="viewerBadge"],',
-                            '[class*="StatusWidget"] { display: none !important; visibility: hidden !important; }',
-                            'header[data-testid="stHeader"] { background: transparent !important; }'
-                        ].join('\n');
-                        document.head.appendChild(style);
+                    var cssText = [
+                        'html, body { background-color: #000000 !important; overscroll-behavior-y: contain; }',
+                        'footer, #MainMenu, [data-testid="stToolbar"], [data-testid="stDecoration"],',
+                        '[data-testid="stStatusWidget"], [data-testid="manage-app-button"], .stDeployButton,',
+                        '[class*="viewerBadge"], [class*="_profileContainer"], [class*="StatusWidget"],',
+                        'a[href*="streamlit.io/cloud"] { display: none !important; visibility: hidden !important; }',
+                        'header[data-testid="stHeader"] { background: transparent !important; }'
+                    ].join('\n');
+
+                    function getDocs() {
+                        var docs = [document];
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            for (var i = 0; i < frames.length; i++) {
+                                try {
+                                    var d = frames[i].contentDocument;
+                                    if (d && d.documentElement) docs.push(d);
+                                } catch (e) {}
+                            }
+                        } catch (e) {}
+                        return docs;
                     }
+
+                    function applyCssToAllDocs() {
+                        var docs = getDocs();
+                        for (var i = 0; i < docs.length; i++) {
+                            var d = docs[i];
+                            if (d.head && !d.getElementById('pls-native-style')) {
+                                var style = d.createElement('style');
+                                style.id = 'pls-native-style';
+                                style.innerHTML = cssText;
+                                d.head.appendChild(style);
+                            }
+                            if (d && !d.__plsDownloadHooked) {
+                                d.__plsDownloadHooked = true;
+                                d.addEventListener('click', function(ev) {
+                                    var a = ev.target && ev.target.closest ? ev.target.closest('a[download], a[href^="blob:"], a[href^="data:"]') : null;
+                                    if (a && window.AndroidBridge && window.AndroidBridge.setPendingDownloadName) {
+                                        var fname = a.getAttribute('download') || '';
+                                        if (fname) {
+                                            window.AndroidBridge.setPendingDownloadName(fname);
+                                        }
+                                    }
+                                }, true);
+                            }
+                        }
+                    }
+
+                    applyCssToAllDocs();
 
                     if (!window.__plsScrollHooked) {
                         window.__plsScrollHooked = true;
                         var reportScroll = function() {
-                            var winTop = window.scrollY || document.documentElement.scrollTop || 0;
-                            var c1 = document.querySelector('[data-testid="stAppViewContainer"]');
-                            var c2 = document.querySelector('section.main');
-                            var c3 = document.querySelector('[data-testid="stSidebarContent"]');
-                            var t1 = c1 ? c1.scrollTop : 0;
-                            var t2 = c2 ? c2.scrollTop : 0;
-                            var t3 = c3 ? c3.scrollTop : 0;
-                            var atTop = (winTop <= 2 && t1 <= 2 && t2 <= 2 && t3 <= 2);
+                            applyCssToAllDocs();
+                            var atTop = true;
+                            var docs = getDocs();
+                            for (var i = 0; i < docs.length; i++) {
+                                var d = docs[i];
+                                var w = d.defaultView || window;
+                                var winTop = (w && w.scrollY) || (d.documentElement && d.documentElement.scrollTop) || 0;
+                                var c1 = d.querySelector('[data-testid="stAppViewContainer"]');
+                                var c2 = d.querySelector('section.main');
+                                var c3 = d.querySelector('[data-testid="stSidebarContent"]');
+                                var t1 = c1 ? c1.scrollTop : 0;
+                                var t2 = c2 ? c2.scrollTop : 0;
+                                var t3 = c3 ? c3.scrollTop : 0;
+                                if (winTop > 2 || t1 > 2 || t2 > 2 || t3 > 2) {
+                                    atTop = false;
+                                    break;
+                                }
+                            }
                             if (window.AndroidBridge && window.AndroidBridge.updateScrollTop) {
                                 window.AndroidBridge.updateScrollTop(atTop);
                             }
                         };
                         document.addEventListener('scroll', reportScroll, true);
                         window.addEventListener('scroll', reportScroll, true);
-                        setInterval(reportScroll, 600);
-                    }
-
-                    if (!window.__plsDownloadHooked) {
-                        window.__plsDownloadHooked = true;
-                        document.addEventListener('click', function(ev) {
-                            var a = ev.target && ev.target.closest ? ev.target.closest('a[download], a[href^="blob:"], a[href^="data:"]') : null;
-                            if (a && window.AndroidBridge && window.AndroidBridge.setPendingDownloadName) {
-                                var fname = a.getAttribute('download') || '';
-                                if (fname) {
-                                    window.AndroidBridge.setPendingDownloadName(fname);
-                                }
-                            }
-                        }, true);
+                        setInterval(reportScroll, 500);
                     }
 
                     if (!window.__plsReadyWatch) {
@@ -621,9 +656,18 @@ class MainActivity : AppCompatActivity() {
                         var tries = 0;
                         var timer = setInterval(function() {
                             tries++;
-                            var appRoot = document.querySelector('[data-testid="stAppViewContainer"]') || document.querySelector('.stApp');
-                            var hasContent = appRoot && appRoot.innerText && appRoot.innerText.trim().length > 0;
-                            if (hasContent || tries >= 25) {
+                            applyCssToAllDocs();
+                            var hasContent = false;
+                            var docs = getDocs();
+                            for (var i = 0; i < docs.length; i++) {
+                                var d = docs[i];
+                                var appRoot = d.querySelector('[data-testid="stAppViewContainer"]') || d.querySelector('.stApp');
+                                if (appRoot && appRoot.innerText && appRoot.innerText.trim().length > 0) {
+                                    hasContent = true;
+                                    break;
+                                }
+                            }
+                            if (hasContent || tries >= 28) {
                                 clearInterval(timer);
                                 if (window.AndroidBridge && window.AndroidBridge.onAppReady) {
                                     window.AndroidBridge.onAppReady();

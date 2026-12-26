@@ -610,6 +610,7 @@ def get_device_saved_credentials() -> Dict[str, Any]:
                         del qp["_u"]
                 except Exception:
                     pass
+                st.session_state["_rec_bootstrapped_once"] = True
                 return {"u": u_clean, "p": p_cookie, "persist": True}
     except Exception:
         pass
@@ -2836,6 +2837,26 @@ if st.session_state.user is None and query_params.get('mt'):
 
 # 5. Apply Dynamic Styles Based on Language
 st.markdown(get_css(st.session_state.lang), unsafe_allow_html=True)
+if st.session_state.get('_is_mobile_app'):
+    st.markdown(
+        """
+        <style>
+            [data-testid="stToolbar"],
+            [data-testid="stStatusWidget"],
+            [data-testid="stDecoration"],
+            [data-testid="manage-app-button"],
+            #MainMenu,
+            footer,
+            .stDeployButton,
+            [class*="viewerBadge"],
+            [class*="_profileContainer"] {
+                display: none !important;
+                visibility: hidden !important;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 # 8. Constants
 IMG_PATH = os.path.join(ASSETS_DIR, "alsaeed.jpg")
@@ -4766,17 +4787,19 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
     else: st.info("لا يتوفر رابط معاينة لهذا العامل.")
 
 def login_screen():
-    # 1. Bootstrap once per page load: when this browser has a saved login in
-    #    localStorage (the storage that always survives, including Streamlit
-    #    Cloud where custom cookies may be dropped by proxies), pass username +
-    #    persist flag through the URL so Python renders the login form with the
-    #    username filled and the checkbox already checked server-side.
-    st.html("""
+    # 1. Bootstrap at most ONCE on desktop web (never on Android mobile app, and
+    #    guarded with sessionStorage + server flag so deleting _u/_p from query_params
+    #    can NEVER trigger an infinite page-reload loop!).
+    if not st.session_state.get("_is_mobile_app") and not st.session_state.get("_rec_bootstrapped_once"):
+        st.html("""
 <script>
 (function() {
     try {
+        if (window.AndroidBridge || (window.parent && window.parent.AndroidBridge) || (window.top && window.top.AndroidBridge)) return;
         if (window.__recRememberBootstrapRan) return;
         window.__recRememberBootstrapRan = true;
+        var lastBs = parseInt(window.sessionStorage.getItem("_rec_bs_ts") || "0", 10);
+        if (Date.now() - lastBs < 60000) return;
         var sp = window.localStorage.getItem("_rec_saved_persist");
         var su = window.localStorage.getItem("_rec_saved_user");
         if (sp === "1" && su) {
@@ -4784,6 +4807,7 @@ def login_screen():
             var decU = su;
             try { decU = decodeURIComponent(su); } catch(e) {}
             if (url.searchParams.get("_u") !== decU || url.searchParams.get("_p") !== "1") {
+                window.sessionStorage.setItem("_rec_bs_ts", String(Date.now()));
                 url.searchParams.set("_u", decU);
                 url.searchParams.set("_p", "1");
                 window.location.replace(url.toString());
