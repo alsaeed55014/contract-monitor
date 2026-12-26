@@ -23,6 +23,7 @@ class MonitorWatchdogWorker(
             return Result.success()
         }
         NotificationMonitorService.startIfLoggedIn(applicationContext)
+        UpdateChecker.checkForApkUpdate(applicationContext)
         return Result.success()
     }
 

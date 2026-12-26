@@ -48,4 +48,18 @@
     <string name="battery_dialog_msg">لاستقبال الإشعارات وسماع صوت التنبيه في أي وقت (حتى عند إغلاق الشاشة)، يُنصح باستثناء التطبيق من قيود البطارية.</string>
     <string name="battery_dialog_allow">السماح الآن</string>
     <string name="battery_dialog_later">لاحقاً</string>
+
+    <!-- Web & APK App Update Notifications -->
+    <string name="web_update_notif_title">✨ تحديث جديد في النظام</string>
+    <string name="web_update_notif_body">تمت إضافة تحديث جديد في تطبيق الويب — اضغط لتحديث التطبيق الآن</string>
+    <string name="web_update_notif_body_with_note">تم تحديث التطبيق:\n%1$s\nاضغط لتحديث الواجهة الآن</string>
+    <string name="web_update_banner_title">✨ يتوفر تحديث جديد في النظام</string>
+    <string name="web_update_banner_default_sub">تم نشر تحسينات جديدة على الويب</string>
+    <string name="web_update_banner_btn">تحديث الآن</string>
+    <string name="web_update_applying">جاري تحميل التحديث الجديد...</string>
+    <string name="apk_update_notif_title">📲 إصدار جديد متاح للتطبيق (%1$s)</string>
+    <string name="apk_update_notif_body">تتوفر نسخة جديدة من تطبيق الأندرويد — اضغط لتنزيل التحديث وتثبيته</string>
+    <string name="apk_update_banner_title">📲 يتوفر إصدار جديد للتطبيق (%1$s)</string>
+    <string name="apk_update_banner_sub">اضغط لتنزيل وتثبيت النسخة الأحدث</string>
+    <string name="apk_update_banner_btn">تنزيل</string>
 </resources>

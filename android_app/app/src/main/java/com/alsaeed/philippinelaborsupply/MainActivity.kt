@@ -74,6 +74,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var offlineMessage: TextView
     private lateinit var btnRetry: AppCompatButton
     private lateinit var btnNetworkSettings: AppCompatButton
+    private lateinit var updateBanner: LinearLayout
+    private lateinit var updateBannerTitle: TextView
+    private lateinit var updateBannerSubtitle: TextView
+    private lateinit var btnUpdateAction: AppCompatButton
+    private lateinit var btnUpdateDismiss: TextView
+
+    private var pendingApkDownloadUrl: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -97,10 +104,18 @@ class MainActivity : AppCompatActivity() {
         dismissSplash()
     }
 
-    private val sessionRevokedReceiver = object : BroadcastReceiver() {
+    private val appEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val reason = intent?.getStringExtra(NotificationHelper.EXTRA_REVOKE_REASON) ?: "password_changed"
-            handleLocalSessionRevoked(reason, reloadWebView = true)
+            when (intent?.action) {
+                NotificationHelper.ACTION_SESSION_REVOKED -> {
+                    val reason = intent.getStringExtra(NotificationHelper.EXTRA_REVOKE_REASON) ?: "password_changed"
+                    handleLocalSessionRevoked(reason, reloadWebView = true)
+                }
+                NotificationHelper.ACTION_WEB_UPDATE_AVAILABLE -> {
+                    val summary = intent.getStringExtra(NotificationHelper.EXTRA_UPDATE_SUMMARY).orEmpty()
+                    showWebUpdateBanner(summary)
+                }
+            }
         }
     }
 
@@ -166,17 +181,37 @@ class MainActivity : AppCompatActivity() {
             MonitorWatchdogWorker.schedule(this)
         }
 
-        if (savedInstanceState != null) {
+        // Check for newer Android APK release in background
+        UpdateChecker.checkForApkUpdate(this) { info ->
+            showApkUpdateBanner(info)
+        }
+
+        // If opened from a web-update notification tap, apply immediately; otherwise show pending banner if any
+        if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false) == true) {
+            SessionStore.setPendingWebUpdateSummary(this, null)
+            hideUpdateBanner()
+            Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
+            loadAppUrl()
+        } else if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
             dismissSplash()
+            SessionStore.getPendingWebUpdateSummary(this)?.let { showWebUpdateBanner(it) }
         } else {
             loadAppUrl()
+            SessionStore.getPendingWebUpdateSummary(this)?.let { showWebUpdateBanner(it) }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false)) {
+            SessionStore.setPendingWebUpdateSummary(this, null)
+            hideUpdateBanner()
+            Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
+            webView.loadUrl(buildLaunchUrl())
+            return
+        }
         // If session was revoked while app was backgrounded, force reload to clean login screen
         if (!SessionStore.isLoggedIn(this) && webView.url?.contains("mt=") == true) {
             webView.loadUrl(buildLaunchUrl())
@@ -195,10 +230,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun registerRevokedReceiver() {
         if (revokedReceiverRegistered) return
-        val filter = IntentFilter(NotificationHelper.ACTION_SESSION_REVOKED)
+        val filter = IntentFilter().apply {
+            addAction(NotificationHelper.ACTION_SESSION_REVOKED)
+            addAction(NotificationHelper.ACTION_WEB_UPDATE_AVAILABLE)
+        }
         ContextCompat.registerReceiver(
             this,
-            sessionRevokedReceiver,
+            appEventReceiver,
             filter,
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
@@ -225,6 +263,31 @@ class MainActivity : AppCompatActivity() {
         offlineMessage = findViewById(R.id.offlineMessage)
         btnRetry = findViewById(R.id.btnRetry)
         btnNetworkSettings = findViewById(R.id.btnNetworkSettings)
+        updateBanner = findViewById(R.id.updateBanner)
+        updateBannerTitle = findViewById(R.id.updateBannerTitle)
+        updateBannerSubtitle = findViewById(R.id.updateBannerSubtitle)
+        btnUpdateAction = findViewById(R.id.btnUpdateAction)
+        btnUpdateDismiss = findViewById(R.id.btnUpdateDismiss)
+
+        btnUpdateDismiss.setOnClickListener {
+            SessionStore.setPendingWebUpdateSummary(this, null)
+            pendingApkDownloadUrl = null
+            hideUpdateBanner()
+        }
+
+        btnUpdateAction.setOnClickListener {
+            val apkUrl = pendingApkDownloadUrl
+            if (!apkUrl.isNullOrBlank()) {
+                pendingApkDownloadUrl = null
+                hideUpdateBanner()
+                openExternalIntent(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)))
+            } else {
+                SessionStore.setPendingWebUpdateSummary(this, null)
+                hideUpdateBanner()
+                Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
+                webView.loadUrl(buildLaunchUrl())
+            }
+        }
 
         btnRetry.setOnClickListener {
             retryConnection()
@@ -503,6 +566,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun hideOfflineScreen() {
         offlineOverlay.visibility = View.GONE
+    }
+
+    private fun showWebUpdateBanner(summary: String) {
+        pendingApkDownloadUrl = null
+        updateBannerTitle.setText(R.string.web_update_banner_title)
+        updateBannerSubtitle.text = if (summary.isNotBlank()) {
+            summary
+        } else {
+            getString(R.string.web_update_banner_default_sub)
+        }
+        btnUpdateAction.setText(R.string.web_update_banner_btn)
+        updateBanner.visibility = View.VISIBLE
+    }
+
+    private fun showApkUpdateBanner(info: UpdateChecker.ApkUpdateInfo) {
+        pendingApkDownloadUrl = info.downloadUrl
+        updateBannerTitle.text = getString(R.string.apk_update_banner_title, info.versionName)
+        updateBannerSubtitle.setText(R.string.apk_update_banner_sub)
+        btnUpdateAction.setText(R.string.apk_update_banner_btn)
+        updateBanner.visibility = View.VISIBLE
+    }
+
+    private fun hideUpdateBanner() {
+        updateBanner.visibility = View.GONE
     }
 
     private fun dismissSplash() {
@@ -1215,7 +1302,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacksAndMessages(null)
         if (revokedReceiverRegistered) {
             try {
-                unregisterReceiver(sessionRevokedReceiver)
+                unregisterReceiver(appEventReceiver)
             } catch (_: Exception) {
             }
             revokedReceiverRegistered = false

@@ -13,6 +13,9 @@ object SessionStore {
     private const val KEY_LAST_CUST_COUNT = "last_cust_count"
     private const val KEY_SEEN_IDS = "seen_notif_ids"
     private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
+    private const val KEY_LAST_WEB_VERSION = "last_web_app_version"
+    private const val KEY_PENDING_WEB_UPDATE_SUMMARY = "pending_web_update_summary"
+    private const val KEY_LAST_NOTIFIED_APK_CODE = "last_notified_apk_code"
 
     @Volatile
     var isMainActivityForeground: Boolean = false
@@ -115,5 +118,32 @@ object SessionStore {
 
     fun setBatteryPromptShown(context: Context) {
         prefs(context).edit().putBoolean(KEY_BATTERY_PROMPT_SHOWN, true).apply()
+    }
+
+    fun getLastWebVersion(context: Context): String? =
+        prefs(context).getString(KEY_LAST_WEB_VERSION, null)?.takeIf { it.isNotBlank() }
+
+    fun setLastWebVersion(context: Context, versionId: String) {
+        prefs(context).edit().putString(KEY_LAST_WEB_VERSION, versionId.trim()).apply()
+    }
+
+    fun getPendingWebUpdateSummary(context: Context): String? =
+        prefs(context).getString(KEY_PENDING_WEB_UPDATE_SUMMARY, null)
+
+    fun setPendingWebUpdateSummary(context: Context, summary: String?) {
+        val editor = prefs(context).edit()
+        if (summary == null) {
+            editor.remove(KEY_PENDING_WEB_UPDATE_SUMMARY)
+        } else {
+            editor.putString(KEY_PENDING_WEB_UPDATE_SUMMARY, summary)
+        }
+        editor.apply()
+    }
+
+    fun getLastNotifiedApkCode(context: Context): Int =
+        prefs(context).getInt(KEY_LAST_NOTIFIED_APK_CODE, 0)
+
+    fun setLastNotifiedApkCode(context: Context, versionCode: Int) {
+        prefs(context).edit().putInt(KEY_LAST_NOTIFIED_APK_CODE, versionCode).apply()
     }
 }

@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,6 +30,8 @@ _CLOUD_USERS_CACHE: Dict[str, Any] = {
     "users": None,
     "fetched_at": 0.0,
 }
+_APP_VERSION_CACHE: Optional[Dict[str, str]] = None
+_APP_VERSION_LOCK = threading.Lock()
 
 _FLAGS = {
     "مصر": "🇪🇬", "مصري": "🇪🇬", "egypt": "🇪🇬",
@@ -264,18 +267,87 @@ def _row_val(row_dict: Dict[str, Any], keywords: List[str], default: str = "---"
     return default
 
 
+def get_web_app_version() -> Dict[str, str]:
+    """Compute a deterministic fingerprint of the deployed web app code (app.py + src/).
+
+    Cached once per server process:
+    - Identical across Streamlit Cloud sleep/wake cycles when code has NOT changed
+      (so users never get false update notifications).
+    - Changes automatically on EVERY web code update pushed to GitHub & deployed,
+      triggering an instant update alert on logged-in mobile devices.
+    """
+    global _APP_VERSION_CACHE
+    with _APP_VERSION_LOCK:
+        if _APP_VERSION_CACHE is not None:
+            return dict(_APP_VERSION_CACHE)
+
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+        # 1. Deterministic hash of web runtime code (app.py + src/**/*.py)
+        hasher = hashlib.sha256()
+        files_to_hash: List[str] = []
+        app_py = os.path.join(base_dir, "app.py")
+        if os.path.isfile(app_py):
+            files_to_hash.append(app_py)
+        src_dir = os.path.join(base_dir, "src")
+        if os.path.isdir(src_dir):
+            for dp, dnames, fnames in os.walk(src_dir):
+                dnames[:] = sorted(d for d in dnames if d != "__pycache__")
+                for fn in sorted(fnames):
+                    if fn.endswith(".py"):
+                        files_to_hash.append(os.path.join(dp, fn))
+        for fp in files_to_hash:
+            try:
+                rel = os.path.relpath(fp, base_dir).replace("\\", "/")
+                hasher.update(rel.encode("utf-8"))
+                with open(fp, "rb") as f:
+                    hasher.update(f.read())
+            except Exception:
+                pass
+        code_sig = hasher.hexdigest()[:12]
+
+        # 2. Best-effort git commit subject for human-readable update note (only if web code changed)
+        commit_msg = ""
+        commit_date = ""
+        try:
+            res = subprocess.run(
+                ["git", "log", "-1", "--pretty=%s||%ci", "--", "app.py", "src"],
+                cwd=base_dir,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = res.stdout.strip().split("||", 1)
+                commit_msg = parts[0].strip()[:120]
+                if len(parts) > 1:
+                    commit_date = parts[1].strip()[:16]
+        except Exception:
+            pass
+
+        info = {
+            "id": f"web_{code_sig}",
+            "summary": commit_msg,
+            "updated_at": commit_date,
+        }
+        _APP_VERSION_CACHE = info
+        return dict(info)
+
+
 def build_notification_snapshot(db_client, tail_limit: int = 5) -> Dict[str, Any]:
     """Build a compact JSON-serializable notification snapshot for Android devices.
 
     Each Android device compares row_index against its own saved watermark so every
     logged-in employee reliably receives every new worker & customer request alert
-    without server-disk state conflicts.
+    without server-disk state conflicts. Also includes live web app version info so
+    mobile users receive an instant notification whenever the web app is updated.
     """
     snapshot: Dict[str, Any] = {
         "worker_count": -1,
         "cust_count": -1,
         "recent_workers": [],
         "recent_customers": [],
+        "app_version": get_web_app_version(),
         "ts": int(time.time()),
     }
     if db_client is None:

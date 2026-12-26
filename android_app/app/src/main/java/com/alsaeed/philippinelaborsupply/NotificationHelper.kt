@@ -24,8 +24,13 @@ object NotificationHelper {
     const val SERVICE_CHANNEL_ID = "pls_monitor_service_v1"
     const val DOWNLOAD_CHANNEL_ID = "pls_downloads_channel"
     const val SERVICE_NOTIFICATION_ID = 202601
+    const val WEB_UPDATE_NOTIFICATION_ID = 202650
+    const val APK_UPDATE_NOTIFICATION_ID = 202651
     const val ACTION_SESSION_REVOKED = "com.alsaeed.philippinelaborsupply.ACTION_SESSION_REVOKED"
+    const val ACTION_WEB_UPDATE_AVAILABLE = "com.alsaeed.philippinelaborsupply.ACTION_WEB_UPDATE_AVAILABLE"
     const val EXTRA_REVOKE_REASON = "revoke_reason"
+    const val EXTRA_UPDATE_SUMMARY = "update_summary"
+    const val EXTRA_REFRESH_FOR_UPDATE = "refresh_for_update"
 
     private val snapshotLock = Any()
 
@@ -145,6 +150,28 @@ object NotificationHelper {
                     } else if (custCount > savedC) {
                         notifyNewRows(context, recentCustomers, savedC)
                         SessionStore.setLastCustomerCount(context, custCount)
+                    }
+                }
+
+                // Check for any deployed Web App update (app.py / src/ code change)
+                val appVer = obj.optJSONObject("app_version")
+                if (appVer != null) {
+                    val verId = appVer.optString("id", "").trim()
+                    val summary = appVer.optString("summary", "").trim()
+                    if (verId.isNotBlank()) {
+                        val savedVer = SessionStore.getLastWebVersion(context)
+                        if (savedVer == null) {
+                            // First baseline on this device: store silently
+                            SessionStore.setLastWebVersion(context, verId)
+                        } else if (verId != savedVer) {
+                            SessionStore.setLastWebVersion(context, verId)
+                            SessionStore.setPendingWebUpdateSummary(context, summary)
+                            showWebUpdateNotification(context, summary)
+                            sendWebUpdateBroadcast(context, summary)
+                            if (SessionStore.isMainActivityForeground) {
+                                playChimeAudio(context)
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -268,6 +295,89 @@ object NotificationHelper {
             putExtra(EXTRA_REVOKE_REASON, reason)
         }
         context.sendBroadcast(intent)
+    }
+
+    fun sendWebUpdateBroadcast(context: Context, summary: String) {
+        val intent = Intent(ACTION_WEB_UPDATE_AVAILABLE).apply {
+            setPackage(context.packageName)
+            putExtra(EXTRA_UPDATE_SUMMARY, summary)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    fun showWebUpdateNotification(context: Context, summary: String) {
+        createChannels(context)
+        if (!canPostNotifications(context)) return
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_REFRESH_FOR_UPDATE, true)
+            putExtra(EXTRA_UPDATE_SUMMARY, summary)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            WEB_UPDATE_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val title = context.getString(R.string.web_update_notif_title)
+        val body = if (summary.isNotBlank()) {
+            context.getString(R.string.web_update_notif_body_with_note, summary)
+        } else {
+            context.getString(R.string.web_update_notif_body)
+        }
+
+        val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_bell)
+            .setContentTitle(title)
+            .setContentText(body.replace("\n", " • "))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setColor(ContextCompat.getColor(context, R.color.luxury_gold))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .setSound(getChimeUri(context))
+            .setVibrate(longArrayOf(0L, 250L, 120L, 250L))
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(WEB_UPDATE_NOTIFICATION_ID, builder.build())
+    }
+
+    fun showApkUpdateNotification(context: Context, versionName: String, downloadUrl: String) {
+        createChannels(context)
+        if (!canPostNotifications(context)) return
+
+        val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            APK_UPDATE_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val title = context.getString(R.string.apk_update_notif_title, versionName)
+        val body = context.getString(R.string.apk_update_notif_body)
+
+        val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setColor(ContextCompat.getColor(context, R.color.luxury_gold))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .setSound(getChimeUri(context))
+            .setVibrate(longArrayOf(0L, 250L, 120L, 250L))
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(APK_UPDATE_NOTIFICATION_ID, builder.build())
     }
 
     fun canPostNotifications(context: Context): Boolean {

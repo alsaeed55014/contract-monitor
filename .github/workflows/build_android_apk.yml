@@ -96,9 +96,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="android-latest"
-          TITLE="Philippine Labor Supply — Android APK"
-          NOTES="تطبيق أندرويد جاهز للتثبيت المباشر (Philippine Labor Supply - توريد العمالة الفلبينية). قم بتنزيل ملف **Philippine-Labor-Supply.apk** وتثبيته على هاتفك الأندرويد."
+          VER_CODE=$(grep -oP 'versionCode\s*=\s*\K\d+' android_app/app/build.gradle.kts | head -n 1)
+          VER_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' android_app/app/build.gradle.kts | head -n 1)
+          TITLE="Philippine Labor Supply — Android APK (v${VER_NAME:-1.0.0})"
+          NOTES=$(printf 'تطبيق أندرويد جاهز للتثبيت المباشر (Philippine Labor Supply - توريد العمالة الفلبينية — الإصدار v%s). قم بتنزيل ملف **Philippine-Labor-Supply.apk** وتثبيته على هاتفك الأندرويد.\n\n<!-- apk_version_code:%s -->\n<!-- apk_version_name:%s -->' "${VER_NAME:-1.0.0}" "${VER_CODE:-1}" "${VER_NAME:-1.0.0}")
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
             gh release upload "$TAG" dist/Philippine-Labor-Supply.apk --clobber
           else
             gh release create "$TAG" dist/Philippine-Labor-Supply.apk \
