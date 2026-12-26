@@ -5924,6 +5924,1120 @@ def _render_source_design_on_background_pages(text_lines, bg_bytes, bg_ext, head
     return png_list, pdf_bytes
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# In-Place Visual Layout-Preserving Arabic CV Translation on Company Letterhead
+# ═════════════════════════════════════════════════════════════════════════════
+# Preserves 100% of the CURRENT CV's exact original visual design (sidebars,
+# ribbons, circular/framed photos, icons, cards, divider rules, colors, fonts,
+# tables, and spacing), erases ONLY the source text in-place with seamless
+# local background/gradient fill, mirrors LTR English CVs cleanly to RTL
+# (keeping the candidate's face un-mirrored and name untranslated), renders
+# the Arabic translation via the exact existing `translate_lines_to_arabic`
+# pipeline in each element's original box/color/hierarchy, strips all contact
+# data (phones/emails), and places every page cleanly on the company letterhead.
+
+_INPLACE_KNOWN_CAPS_HEADINGS = (
+    "PROFILE", "ABOUT ME", "SUMMARY", "PROFILE SUMMARY", "PROFESSIONAL SUMMARY",
+    "CAREER OBJECTIVE", "CAREER OBJECTIVES", "OBJECTIVE", "OBJECTIVES",
+    "EDUCATION", "EDUCATIONAL BACKGROUND", "EDUCATION QUALIFICATION",
+    "WORK EXPERIENCE", "WORK EXPERIENCES", "EXPERIENCE", "EXPERIENCES",
+    "EMPLOYMENT HISTORY", "PROFESSIONAL EXPERIENCE",
+    "PERSONAL INFORMATION", "PERSONAL DETAILS", "PERSONAL PROFILE", "PERSONAL DATA",
+    "SKILLS", "CORE SKILLS", "KEY SKILLS", "TECHNICAL SKILLS", "PERSONAL SKILLS",
+    "LANGUAGE", "LANGUAGES", "LANGUAGES KNOWN",
+    "ACHIEVEMENTS", "ACHIEVEMENTS & AWARDS", "CERTIFICATIONS", "CERTIFICATES",
+    "DECLARATION", "REFERENCES", "HOBBIES", "STRENGTHS", "CONTACT", "CONTACT ME",
+)
+
+
+def _inplace_repair_ocr_heading(text: str) -> str:
+    """Repair 1-2 char OCR glitches on well-known ALL-CAPS section headings
+    (e.g. 'vecLARATION' -> 'DECLARATION', 'PERSONAL NEORMATION' -> 'PERSONAL INFORMATION')."""
+    s = str(text or "").strip()
+    if not s or len(s) < 5 or len(s) > 32 or any(ch.isdigit() for ch in s):
+        return s
+    up = re.sub(r"[^A-Za-z &]", "", s).upper().strip()
+    if not up or up in _INPLACE_KNOWN_CAPS_HEADINGS:
+        return s
+    # Require mostly uppercase letters (mixed OCR glitch like "vecLARATION")
+    letters = [c for c in s if c.isalpha()]
+    if not letters:
+        return s
+    upper_ratio = sum(1 for c in letters if c.isupper()) / float(len(letters))
+    if upper_ratio < 0.55:
+        return s
+    import difflib
+    matches = difflib.get_close_matches(up, _INPLACE_KNOWN_CAPS_HEADINGS, n=1, cutoff=0.78)
+    if matches:
+        return matches[0]
+    return s
+
+
+def _inplace_local_dark_mask(arr_rgb: np.ndarray) -> np.ndarray:
+    """Detect dark-background zones (dark navy/charcoal/blue sidebars & banners) via MedianFilter
+    so black text on white paper never bleeds into the mask while white text on dark navy stays inside."""
+    h, w = arr_rgb.shape[:2]
+    lum = (0.299 * arr_rgb[:, :, 0] + 0.587 * arr_rgb[:, :, 1] + 0.114 * arr_rgb[:, :, 2]).astype(np.uint8)
+    ds = max(4, min(10, w // 180))
+    sw, sh = max(24, w // ds), max(24, h // ds)
+    sm = Image.fromarray(lum).resize((sw, sh), Image.BILINEAR)
+    med = sm.filter(ImageFilter.MedianFilter(9))
+    bg_est = np.array(med.resize((w, h), Image.BILINEAR))
+    return bg_est < 118
+
+
+def _inplace_sample_box_colors(arr_rgb: np.ndarray, x0: int, y0: int, x1: int, y1: int):
+    """Sample exact local background RGB (outside perimeter) and text ink RGB (inside bbox)."""
+    h, w = arr_rgb.shape[:2]
+    x0, y0 = max(0, int(x0)), max(0, int(y0))
+    x1, y1 = min(w, int(x1)), min(h, int(y1))
+    if x1 <= x0 or y1 <= y0:
+        return (255, 255, 255), (30, 30, 30)
+
+    ring = []
+    pad = max(4, min(8, (y1 - y0) // 4 + 2))
+    if y0 >= 2:
+        ring.append(arr_rgb[max(0, y0 - pad):y0, x0:x1].reshape(-1, 3))
+    if y1 + 2 <= h:
+        ring.append(arr_rgb[y1:min(h, y1 + pad), x0:x1].reshape(-1, 3))
+    if x0 >= 2:
+        ring.append(arr_rgb[y0:y1, max(0, x0 - pad):x0].reshape(-1, 3))
+    if x1 + 2 <= w:
+        ring.append(arr_rgb[y0:y1, x1:min(w, x1 + pad)].reshape(-1, 3))
+    if ring:
+        ring_pts = np.vstack([r for r in ring if len(r) > 0])
+        bg_rgb, _ = _quantized_mode_rgb(ring_pts, step=8)
+    else:
+        bg_rgb = (255, 255, 255)
+
+    sub = arr_rgb[y0:y1, x0:x1].reshape(-1, 3).astype(np.float32)
+    bg_vec = np.array(bg_rgb, dtype=np.float32)
+    dists = np.sqrt(((sub - bg_vec) ** 2).sum(axis=1))
+    if len(dists) > 0 and float(dists.max()) > 25.0:
+        thr = float(np.percentile(dists, 82))
+        ink_pts = sub[dists >= max(25.0, thr)]
+        med = np.median(ink_pts, axis=0)
+        ink_rgb = (int(round(med[0])), int(round(med[1])), int(round(med[2])))
+    else:
+        ink_rgb = _contrast_text_color(bg_rgb)
+    return bg_rgb, ink_rgb
+
+
+def _inplace_erase_box_seamless(canvas_arr: np.ndarray, x0: int, y0: int, x1: int, y1: int, fallback_bg):
+    """Erase a text rectangle seamlessly by interpolating from clean outer perimeter pixels.
+
+    On flat backgrounds (white, dark navy, solid cards) this fills the exact solid color;
+    on subtle gradients (e.g. pale-blue header gradients) it blends smoothly with zero visible seam.
+    """
+    h, w = canvas_arr.shape[:2]
+    x0 = max(0, int(x0))
+    y0 = max(0, int(y0))
+    x1 = min(w, int(x1))
+    y1 = min(h, int(y1))
+    bw, bh = x1 - x0, y1 - y0
+    if bw <= 0 or bh <= 0:
+        return
+    bg_vec = np.array(fallback_bg, dtype=np.float32)
+
+    def _clean_strip_1d(strip_3d, axis):
+        # strip_3d has shape (k, L, 3) when axis=0 or (L, k, 3) when axis=1
+        pts = strip_3d.astype(np.float32)
+        d = np.sqrt(((pts - bg_vec) ** 2).sum(axis=2))
+        med = np.median(pts, axis=axis)
+        # Replace any outlier edge column/row (e.g. touching another letter/line) with fallback_bg
+        med_d = np.sqrt(((med - bg_vec) ** 2).sum(axis=1))
+        med[med_d > 38.0] = bg_vec
+        return med
+
+    top_row = _clean_strip_1d(canvas_arr[max(0, y0 - 3):y0, x0:x1, :], axis=0) if y0 >= 2 else np.tile(bg_vec, (bw, 1))
+    bot_row = _clean_strip_1d(canvas_arr[y1:min(h, y1 + 3), x0:x1, :], axis=0) if y1 + 2 <= h else np.tile(bg_vec, (bw, 1))
+
+    # Vertical interpolation between top_row and bot_row (handles horizontal & vertical gradients cleanly!)
+    if bh == 1:
+        fill = ((top_row + bot_row) * 0.5)[None, :, :]
+    else:
+        t = np.linspace(0.0, 1.0, bh, dtype=np.float32)[:, None, None]
+        fill = top_row[None, :, :] * (1.0 - t) + bot_row[None, :, :] * t
+
+    canvas_arr[y0:y1, x0:x1, :] = np.clip(np.round(fill), 0, 255).astype(np.uint8)
+
+
+def _inplace_is_icon_artifact(arr_rgb: np.ndarray, wd: dict) -> bool:
+    """True when an OCR token is a circular/square graphic icon or horizontal rule misread as 1-2 noisy chars."""
+    txt = wd["text"].strip()
+    bw = wd["x1"] - wd["x0"]
+    bh = wd["y1"] - wd["y0"]
+    if not txt:
+        return True
+    if txt.count("—") >= 2 or txt.count("_") >= 3 or txt.count("-") >= 4:
+        return True
+    if not any(c.isalnum() for c in txt) and txt not in (":", "-", "—", "&"):
+        return True
+    if txt in ("-", "—") and bw > bh * 2.5:
+        return True
+    alpha_only = re.sub(r"[^A-Za-z0-9]", "", txt)
+    if len(alpha_only) >= 3 and txt.isalpha() and wd["conf"] >= 55:
+        return False
+    if re.search(r"[©®@™§¤°•■▪●○\(\)\[\]\{\}]", txt) and len(alpha_only) <= 2:
+        return True
+    h, w = arr_rgb.shape[:2]
+    x0, y0 = max(0, wd["x0"]), max(0, wd["y0"])
+    x1, y1 = min(w, wd["x1"]), min(h, wd["y1"])
+    if x1 <= x0 or y1 <= y0:
+        return True
+    sub = arr_rgb[y0:y1, x0:x1].astype(np.float32)
+    sat = sub.max(axis=2) - sub.min(axis=2)
+    aspect = bw / float(max(1, bh))
+    # Filled colored circular/square icon blob (e.g. blue circle with white glyph inside)
+    if 0.55 <= aspect <= 1.75 and float((sat > 55).mean()) > 0.42 and len(alpha_only) <= 2 and wd["conf"] < 82:
+        return True
+    return False
+
+
+def _inplace_box_iou(a, b) -> float:
+    ix0 = max(a["x0"], b["x0"])
+    iy0 = max(a["y0"], b["y0"])
+    ix1 = min(a["x1"], b["x1"])
+    iy1 = min(a["y1"], b["y1"])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = float((ix1 - ix0) * (iy1 - iy0))
+    area_a = float(max(1, (a["x1"] - a["x0"]) * (a["y1"] - a["y0"])))
+    area_b = float(max(1, (b["x1"] - b["x0"]) * (b["y1"] - b["y0"])))
+    return inter / max(1.0, min(area_a, area_b))
+
+
+def _inplace_run_tess_lines(pil_img: Image.Image, lang: str = "eng", psm: int = 3,
+                            scale: float = 2.0, offset_x: int = 0, offset_y: int = 0):
+    """Run Tesseract keeping all valid words per line (line-level filtering preserves low-conf real words)."""
+    pyt = _get_pytesseract()
+    if not pyt:
+        return []
+    w, h = pil_img.size
+    if w * h * scale * scale > 12_000_000:
+        scale = max(1.0, (12_000_000.0 / float(max(1, w * h))) ** 0.5)
+    work = pil_img.resize(
+        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+        Image.LANCZOS,
+    ) if scale > 1.05 else pil_img
+    sx = work.width / float(max(1, w))
+    sy = work.height / float(max(1, h))
+    try:
+        data = pyt.image_to_data(work, output_type=pyt.Output.DICT, lang=lang, config=f"--psm {psm}")
+    except Exception:
+        return []
+
+    groups = {}
+    order = []
+    n = len(data.get("text", []))
+    for i in range(n):
+        txt = (data["text"][i] or "").strip()
+        if not txt:
+            continue
+        try:
+            conf = float(data["conf"][i])
+        except Exception:
+            conf = -1.0
+        if conf < 0:
+            continue
+        x0 = int(round(int(data["left"][i]) / sx)) + offset_x
+        y0 = int(round(int(data["top"][i]) / sy)) + offset_y
+        x1 = int(round((int(data["left"][i]) + int(data["width"][i])) / sx)) + offset_x
+        y1 = int(round((int(data["top"][i]) + int(data["height"][i])) / sy)) + offset_y
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 2 or bh < 6 or bh > max(h, 1000) * 0.14:
+            continue
+        key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append({"text": txt, "x0": x0, "y0": y0, "x1": x1, "y1": y1, "conf": conf})
+
+    return [sorted(groups[k], key=lambda d: d["x0"]) for k in order if groups[k]]
+
+
+def _inplace_detect_safe_photo_box(pil_img: Image.Image, dark_mask: np.ndarray, text_lines: list,
+                                   pdf_photo_rect=None):
+    """Detect a tight, safe portrait photo box that NEVER crosses column edges or overlaps text."""
+    w, h = pil_img.size
+    arr = np.array(pil_img.convert("RGB"))
+
+    if pdf_photo_rect is not None:
+        x0, y0, x1, y1 = [int(v) for v in pdf_photo_rect]
+        cx = max(0, min(w - 1, (x0 + x1) // 2))
+        cy = max(0, min(h - 1, (y0 + y1) // 2))
+        in_dark = bool(dark_mask[cy, cx])
+        bg_rgb, _ = _inplace_sample_box_colors(arr, x0, y0, x1, y1)
+        shape, _ = _detect_photo_shape_and_frame(pil_img, (x0, y0, x1, y1), bg_rgb)
+        if in_dark or shape == "circle":
+            side = min(x1 - x0, y1 - y0)
+            r = int(round(side * 0.42))
+            return (cx - r, cy - r, cx + r, cy + r), "circle"
+        return (x0, y0, x1, y1), "rect"
+
+    fi = _detect_face_skin_box(pil_img)
+    if not fi:
+        return None, "rect"
+    (fx1, fy1, fx2, fy2), head_w, head_cx = fi
+    fcx = int(max(0, min(w - 1, round(head_cx))))
+    fcy = int(max(0, min(h - 1, round((fy1 + fy2) / 2.0))))
+    face_in_dark = bool(dark_mask[fcy, fcx])
+
+    if (fx2 - fx1) > w * 0.16 or head_w > w * 0.12:
+        pad_x = max(10, int((fx2 - fx1) * 0.10))
+        pad_y = max(10, int((fy2 - fy1) * 0.08))
+        x0 = max(0, fx1 - pad_x)
+        x1 = min(w, fx2 + pad_x)
+        y0 = max(0, fy1 - pad_y)
+        y1 = min(h, fy2 + pad_y)
+    else:
+        pb = _photo_box_around_face(pil_img, fi)
+        if pb:
+            x0, y0, x1, y1 = pb
+        else:
+            x0 = max(0, int(head_cx - head_w * 1.4))
+            x1 = min(w, int(head_cx + head_w * 1.4))
+            y0 = max(0, int(fy1 - head_w * 0.7))
+            y1 = min(h, int(fy2 + head_w * 1.1))
+
+    if face_in_dark:
+        while x1 > fx2 and x1 > x0 + 40 and float(dark_mask[y0:y1, x1 - 1].mean()) < 0.25:
+            x1 -= 2
+        while x0 < fx1 and x1 > x0 + 40 and float(dark_mask[y0:y1, x0].mean()) < 0.25:
+            x0 += 2
+
+    for ln in text_lines:
+        if ln["y0"] > fcy and not (ln["x1"] < x0 + 10 or ln["x0"] > x1 - 10):
+            if ln["y0"] < y1:
+                y1 = max(fy2, ln["y0"] - 4)
+
+    bg_rgb, _ = _inplace_sample_box_colors(arr, x0, y0, x1, y1)
+    shape, _ = _detect_photo_shape_and_frame(pil_img, (x0, y0, x1, y1), bg_rgb)
+
+    if shape == "circle" or (face_in_dark and 0.68 <= ((x1 - x0) / float(max(1, y1 - y0))) <= 1.42):
+        # Use a tight inner circle centered on the portrait so circular rings & ribbons stay 100% intact!
+        cx_c = (x0 + x1) // 2
+        cy_c = (y0 + y1) // 2
+        r = int(round(min(x1 - x0, y1 - y0) * 0.42))
+        if r >= 18:
+            return (cx_c - r, cy_c - r, cx_c + r, cy_c + r), "circle"
+
+    return (x0, y0, x1, y1), "rect"
+
+
+def _inplace_extract_pdf_page_lines(page, pil_img: Image.Image, dark_mask: np.ndarray):
+    """Extract exact lines + styles directly from a digital PDF page (zero OCR needed)."""
+    try:
+        if len((page.get_text() or "").strip()) < 25:
+            return None, None
+        td = page.get_text("dict")
+    except Exception:
+        return None, None
+
+    w, h = pil_img.size
+    arr = np.array(pil_img.convert("RGB"))
+    sx = w / max(1.0, float(page.rect.width))
+    sy = h / max(1.0, float(page.rect.height))
+
+    lines = []
+    for block in td.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for ln in block.get("lines", []):
+            spans = [sp for sp in ln.get("spans", []) if str(sp.get("text", "")).strip()]
+            if not spans:
+                continue
+            # Split wide horizontal gaps between spans on the same PDF line (e.g. Key | Value or Title | Date)
+            spans.sort(key=lambda sp: float((sp.get("bbox") or [0])[0]))
+            med_h = max(8.0, float(np.median([max(6.0, float(sp.get("size", 10.0)) * sy) for sp in spans])))
+            gap_thr = max(22.0, med_h * 1.45)
+            chunks = [[spans[0]]]
+            for sp in spans[1:]:
+                prev_x1 = float(chunks[-1][-1]["bbox"][2]) * sx
+                cur_x0 = float(sp["bbox"][0]) * sx
+                if (cur_x0 - prev_x1) > gap_thr:
+                    chunks.append([sp])
+                else:
+                    chunks[-1].append(sp)
+
+            for ch in chunks:
+                txt = re.sub(r"\s+", " ", "".join(str(sp.get("text", "")) for sp in ch)).strip()
+                txt = _clean_render_text(txt).strip()
+                if not txt:
+                    continue
+                x0 = int(round(min(float(sp["bbox"][0]) for sp in ch) * sx))
+                y0 = int(round(min(float(sp["bbox"][1]) for sp in ch) * sy))
+                x1 = int(round(max(float(sp["bbox"][2]) for sp in ch) * sx))
+                y1 = int(round(max(float(sp["bbox"][3]) for sp in ch) * sy))
+                cx = max(0, min(w - 1, (x0 + x1) // 2))
+                cy = max(0, min(h - 1, (y0 + y1) // 2))
+                p_name = "dark" if bool(dark_mask[cy, cx]) else "light"
+                bg_rgb, sampled_ink = _inplace_sample_box_colors(arr, x0, y0, x1, y1)
+                c_int = int(ch[0].get("color", 0) or 0)
+                pdf_ink = ((c_int >> 16) & 255, (c_int >> 8) & 255, c_int & 255)
+                ink_rgb = pdf_ink if _rgb_dist(pdf_ink, bg_rgb) >= 28.0 else sampled_ink
+                is_bold = any(
+                    bool(int(sp.get("flags", 0) or 0) & 16) or ("bold" in str(sp.get("font", "")).lower())
+                    for sp in ch
+                )
+                # Build synthetic words list preserving per-span color (for two-tone names!)
+                wds = []
+                for sp in ch:
+                    s_txt = _clean_render_text(str(sp.get("text", ""))).strip()
+                    if not s_txt:
+                        continue
+                    s_bb = sp["bbox"]
+                    sc_int = int(sp.get("color", 0) or 0)
+                    sc_rgb = ((sc_int >> 16) & 255, (sc_int >> 8) & 255, sc_int & 255)
+                    wds.append({
+                        "text": s_txt,
+                        "x0": int(round(float(s_bb[0]) * sx)),
+                        "y0": int(round(float(s_bb[1]) * sy)),
+                        "x1": int(round(float(s_bb[2]) * sx)),
+                        "y1": int(round(float(s_bb[3]) * sy)),
+                        "conf": 99.0,
+                        "color": sc_rgb,
+                    })
+                # Check underline below heading
+                has_ul = False
+                if p_name == "light" and (_detect_source_cv_section(txt) is not None or txt.endswith(":")):
+                    uy0, uy1 = max(0, y1 - 1), min(h, y1 + max(6, int((y1 - y0) * 0.35)))
+                    bg_v = np.array(bg_rgb, dtype=np.float32)
+                    for ry in range(uy0, uy1):
+                        row_px = arr[ry, max(0, x0):min(w, x1), :].astype(np.float32)
+                        if len(row_px) > 10 and float((np.sqrt(((row_px - bg_v) ** 2).sum(axis=1)) >= 45.0).mean()) >= 0.65:
+                            has_ul = True
+                            break
+                lines.append({
+                    "text": txt, "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    "h": max(8, y1 - y0), "pass": p_name, "conf": 99.0,
+                    "bg_rgb": bg_rgb, "ink_rgb": ink_rgb,
+                    "is_bold": is_bold, "has_underline": has_ul,
+                    "words": wds,
+                })
+
+    # Find embedded portrait photo rect on this PDF page (if any)
+    pdf_photo_rect = None
+    try:
+        page_area = float(page.rect.width * page.rect.height) or 1.0
+        for info in page.get_images(full=True):
+            xref = info[0]
+            for r in (page.get_image_rects(xref) or []):
+                area = max(0.0, r.width) * max(0.0, r.height)
+                if area > page_area * 0.55 or area < page_area * 0.008:
+                    continue
+                asp = r.width / max(1.0, r.height)
+                if 0.5 <= asp <= 2.0 and r.y0 < page.rect.height * 0.48:
+                    pdf_photo_rect = (int(r.x0 * sx), int(r.y0 * sy), int(r.x1 * sx), int(r.y1 * sy))
+                    break
+            if pdf_photo_rect is not None:
+                break
+    except Exception:
+        pdf_photo_rect = None
+
+    return lines, pdf_photo_rect
+
+
+def _inplace_extract_ocr_page_lines(pil_img: Image.Image, dark_mask: np.ndarray):
+    """Multi-pass OCR for scanned/image CVs capturing dark-on-light, colored-on-light,
+    and white/cyan-on-dark-navy text while leaving icons and rules untouched."""
+    arr = np.array(pil_img.convert("RGB"))
+    h, w = arr.shape[:2]
+    dark_frac = float(dark_mask.mean())
+
+    fi = _detect_face_skin_box(pil_img)
+    face_core = fi[0] if fi else None
+
+    def _in_face_core(x0, y0, x1, y1):
+        if not face_core:
+            return False
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        return (face_core[0] <= cx <= face_core[2]) and (face_core[1] <= cy <= face_core[3])
+
+    def _center_dark(x0, y0, x1, y1):
+        cx = max(0, min(w - 1, (x0 + x1) // 2))
+        cy = max(0, min(h - 1, (y0 + y1) // 2))
+        return bool(dark_mask[cy, cx])
+
+    def _wds_to_segments(raw_line_wds, pass_name: str, expect_dark: bool):
+        segs_out = []
+        for wds in raw_line_wds:
+            kept = []
+            for wd in wds:
+                if _in_face_core(wd["x0"], wd["y0"], wd["x1"], wd["y1"]):
+                    continue
+                if expect_dark != _center_dark(wd["x0"], wd["y0"], wd["x1"], wd["y1"]):
+                    continue
+                if _inplace_is_icon_artifact(arr, wd):
+                    continue
+                kept.append(wd)
+            if not kept:
+                continue
+            kept.sort(key=lambda d: d["x0"])
+
+            # Drop oversized leading icon misreads (e.g. 74px tall location pin icon read as 'OQ' beside 34px 'Dammam')
+            if len(kept) >= 2:
+                rest_med_h = float(np.median([wd["y1"] - wd["y0"] for wd in kept[1:]]))
+                first_h = kept[0]["y1"] - kept[0]["y0"]
+                first_alnum = re.sub(r"[^A-Za-z0-9]", "", kept[0]["text"])
+                if len(first_alnum) <= 2 and first_h > max(rest_med_h * 1.48, rest_med_h + 14):
+                    kept = kept[1:]
+                if not kept:
+                    continue
+
+            med_h = float(np.median([wd["y1"] - wd["y0"] for wd in kept]))
+            gap_thr = max(24.0, med_h * 1.45)
+            chunks = [[kept[0]]]
+            for wd in kept[1:]:
+                prev = chunks[-1][-1]
+                # Split wide horizontal gaps OR standalone colon columns
+                if (wd["x0"] - prev["x1"]) > gap_thr or (wd["text"] == ":" and (wd["x0"] - prev["x1"]) > max(12.0, med_h * 0.65)):
+                    chunks.append([wd])
+                elif prev["text"] == ":" and (wd["x0"] - prev["x1"]) > max(14.0, med_h * 0.70):
+                    chunks.append([wd])
+                else:
+                    chunks[-1].append(wd)
+
+            for ch in chunks:
+                toks = [("I" if wd["text"] == "|" else wd["text"]) for wd in ch]
+                txt = " ".join(toks).strip()
+                txt = re.sub(r"^(?:[©®@•■▪●○]|f@|f#|ce|cy|\(2\)|AA|OQ)\s+", "", txt).strip()
+                txt = _inplace_repair_ocr_heading(txt)
+                if not txt:
+                    continue
+                x0 = min(wd["x0"] for wd in ch)
+                y0 = min(wd["y0"] for wd in ch)
+                x1 = max(wd["x1"] for wd in ch)
+                y1 = max(wd["y1"] for wd in ch)
+                bw_c, bh_c = x1 - x0, y1 - y0
+                avg_conf = float(np.mean([wd["conf"] for wd in ch]))
+
+                # Drop tiny 1-char scan-border / ribbon-edge / corner noise tokens
+                if len(txt) == 1 and txt != ":":
+                    if bw_c <= 10 or avg_conf < 85.0:
+                        continue
+                if len(re.sub(r"[^A-Za-z0-9]", "", txt)) <= 3 and avg_conf < 65.0 and txt != ":":
+                    # Edge/ribbon/icon noise like 'fae', '25', '4', 'J', 'q'
+                    if not txt.isdigit() or len(txt) <= 2:
+                        near_corner = (x0 < w * 0.02 or x1 > w * 0.98 or y0 < h * 0.02 or y1 > h * 0.98)
+                        if near_corner or (len(txt) <= 3 and avg_conf < 55.0):
+                            continue
+                if avg_conf < 22.0 and not any(c.isdigit() for c in txt) and _detect_source_cv_section(txt) is None:
+                    continue
+
+                # If OCR dropped a thin leading 'I ' before 'am ' or 'hereby ', check left 24px for ink and restore it
+                if re.match(r"^(?:am\s+a|hereby\s+declare)\b", txt, re.IGNORECASE) and x0 >= 16:
+                    bg_tmp, _ = _inplace_sample_box_colors(arr, x0, y0, x1, y1)
+                    probe = arr[max(0, y0):min(h, y1), max(0, x0 - max(18, int(bh_c * 0.7))):x0].astype(np.float32)
+                    bg_v = np.array(bg_tmp, dtype=np.float32)
+                    if probe.size > 0 and float((np.sqrt(((probe - bg_v) ** 2).sum(axis=2)) > 55.0).mean()) > 0.03:
+                        x0 = max(0, x0 - max(16, int(bh_c * 0.65)))
+                        txt = "I " + txt
+
+                bg_rgb, ink_rgb = _inplace_sample_box_colors(arr, x0, y0, x1, y1)
+                # Drop dark-pass edge artifacts where sampled ink is nearly the same color as dark navy bg
+                if expect_dark and _rgb_dist(ink_rgb, bg_rgb) < 42.0:
+                    continue
+
+                has_ul = False
+                if not expect_dark and (_detect_source_cv_section(txt) is not None or txt.endswith(":")):
+                    uy0, uy1 = max(0, y1 - 1), min(h, y1 + max(6, int(bh_c * 0.35)))
+                    bg_v = np.array(bg_rgb, dtype=np.float32)
+                    for ry in range(uy0, uy1):
+                        row_px = arr[ry, max(0, x0):min(w, x1), :].astype(np.float32)
+                        if len(row_px) > 10 and float((np.sqrt(((row_px - bg_v) ** 2).sum(axis=1)) >= 45.0).mean()) >= 0.65:
+                            has_ul = True
+                            break
+
+                segs_out.append({
+                    "text": txt, "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    "h": max(8, bh_c), "pass": pass_name, "conf": avg_conf,
+                    "bg_rgb": bg_rgb, "ink_rgb": ink_rgb,
+                    "is_bold": False, "has_underline": has_ul,
+                    "words": ch,
+                })
+        return segs_out
+
+    # Pass A: Clean raw RGB for light regions
+    pa_arr = arr.copy()
+    if dark_frac >= 0.04:
+        pa_arr[dark_mask] = 255
+    pa_pil = Image.fromarray(pa_arr)
+    light_segs = _wds_to_segments(_inplace_run_tess_lines(pa_pil, lang="eng", psm=3, scale=2.0), "light", False)
+    for seg in _wds_to_segments(_inplace_run_tess_lines(pa_pil, lang="eng", psm=6, scale=2.0), "light", False):
+        if not any(_inplace_box_iou(seg, ex) > 0.30 for ex in light_segs):
+            light_segs.append(seg)
+
+    # Pass B: Chromatic colored-text boosted light regions (catches blue/red/teal headings & names!)
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    sat = arr.max(axis=2).astype(np.float32) - arr.min(axis=2).astype(np.float32)
+    if float(((~dark_mask) & (sat > 42) & (lum < 215)).mean()) >= 0.002:
+        b_gray = lum.copy()
+        if dark_frac >= 0.04:
+            b_gray[dark_mask] = 255.0
+        colored_ink = (~dark_mask) & (sat > 40) & (lum < 215)
+        b_gray[colored_ink] = np.minimum(b_gray[colored_ink], 28.0)
+        b_pil = Image.fromarray(np.clip(b_gray, 0, 255).astype(np.uint8)).convert("RGB")
+        b_segs = _wds_to_segments(_inplace_run_tess_lines(b_pil, lang="eng", psm=3, scale=2.0), "light", False)
+        for seg in b_segs:
+            overlaps = [ex for ex in light_segs if _inplace_box_iou(seg, ex) > 0.25]
+            if not overlaps:
+                light_segs.append(seg)
+            else:
+                best_ex = max(overlaps, key=lambda d: d["x1"] - d["x0"])
+                if (seg["x1"] - seg["x0"]) > (best_ex["x1"] - best_ex["x0"]) * 1.25 and seg["conf"] >= 48:
+                    for ex in overlaps:
+                        light_segs.remove(ex)
+                    light_segs.append(seg)
+
+    # Pass C: Inverted dark-background regions (catches white & cyan text on dark navy/charcoal!)
+    dark_segs = []
+    if dark_frac >= 0.04:
+        inv = 255.0 - arr.astype(np.float32)
+        d_gray = 0.299 * inv[:, :, 0] + 0.587 * inv[:, :, 1] + 0.114 * inv[:, :, 2]
+        cyan_text = dark_mask & (arr[:, :, 1] > 115) & (arr[:, :, 2] > 165) & (arr[:, :, 0] < 165)
+        d_gray[cyan_text] = np.minimum(d_gray[cyan_text], 32.0)
+        d_gray[~dark_mask] = 255.0
+        dys, dxs = np.where(dark_mask)
+        if len(dxs) > 0:
+            dx0, dx1 = max(0, int(dxs.min()) - 4), min(w, int(dxs.max()) + 4)
+            dy0, dy1 = max(0, int(dys.min()) - 4), min(h, int(dys.max()) + 4)
+            dcrop = Image.fromarray(np.clip(d_gray[dy0:dy1, dx0:dx1], 0, 255).astype(np.uint8)).convert("RGB")
+            d6 = _wds_to_segments(_inplace_run_tess_lines(dcrop, lang="eng", psm=6, scale=2.0, offset_x=dx0, offset_y=dy0), "dark", True)
+            d3 = _wds_to_segments(_inplace_run_tess_lines(dcrop, lang="eng", psm=3, scale=2.0, offset_x=dx0, offset_y=dy0), "dark", True)
+            dark_segs = list(d6)
+            for seg in d3:
+                if not any(_inplace_box_iou(seg, ex) > 0.30 for ex in dark_segs):
+                    dark_segs.append(seg)
+
+    return dark_segs + light_segs
+
+
+def _inplace_has_left_marker(arr_rgb: np.ndarray, x0: int, y0: int, y1: int, bg_rgb) -> bool:
+    """True if a small bullet dot (•) or small icon sits 8..46px immediately to the LEFT of *x0*."""
+    h, w = arr_rgb.shape[:2]
+    bh = max(8, y1 - y0)
+    lx0 = max(0, x0 - max(36, int(bh * 1.45)))
+    lx1 = max(0, x0 - max(6, int(bh * 0.20)))
+    if lx1 - lx0 < 6:
+        return False
+    my0 = max(0, y0 + int(bh * 0.12))
+    my1 = min(h, y1 - int(bh * 0.12))
+    if my1 <= my0:
+        return False
+    patch = arr_rgb[my0:my1, lx0:lx1, :].astype(np.float32)
+    bg_v = np.array(bg_rgb, dtype=np.float32)
+    fg = np.sqrt(((patch - bg_v) ** 2).sum(axis=2)) > 50.0
+    frac = float(fg.mean())
+    return 0.04 <= frac <= 0.70
+
+
+def _inplace_group_lines_into_blocks(lines: list, arr_rgb: np.ndarray):
+    """Group consecutive lines belonging to the same flowing paragraph while keeping
+    headings, titles, bullets, dates, and Key:Value table rows strictly separate."""
+    if not lines:
+        return []
+    h, w = arr_rgb.shape[:2]
+
+    # Pre-detect lines that are part of a Key : Value table row (sibling segment on same y-row)
+    has_row_sibling = [False] * len(lines)
+    for i, a in enumerate(lines):
+        for j, b in enumerate(lines):
+            if i != j and a["pass"] == b["pass"] and abs(a["y0"] - b["y0"]) <= max(10, int(a["h"] * 0.45)):
+                has_row_sibling[i] = True
+                break
+
+    blocks = []
+    used = [False] * len(lines)
+    order = sorted(range(len(lines)), key=lambda i: (lines[i]["pass"], lines[i]["y0"], lines[i]["x0"]))
+
+    def _color_sat(rgb):
+        return max(rgb) - min(rgb)
+
+    for idx in order:
+        if used[idx]:
+            continue
+        ln = lines[idx]
+        used[idx] = True
+        grp = [ln]
+
+        txt0 = ln["text"].strip()
+        is_heading = (
+            _detect_source_cv_section(txt0) is not None
+            or (txt0.isupper() and len(txt0) <= 35)
+            or ln.get("has_underline")
+        )
+        is_kv_or_colon = txt0.startswith(":") or txt0 == ":" or _is_date_span(txt0) or bool(_YEAR_RANGE_RE.match(txt0))
+        is_short_label = ln["h"] >= max(28, int(h * 0.022)) or (len(txt0.split()) <= 3 and not txt0.endswith(","))
+        # Allow merging wrapped address continuation inside a KV value cell (e.g. "Dammam Al Badia," + "Saudi Arabia")
+        can_merge = (not is_heading and not is_kv_or_colon and (not is_short_label or txt0.endswith(",")))
+        if has_row_sibling[idx] and not txt0.endswith(","):
+            can_merge = False
+
+        if can_merge:
+            cur = ln
+            while True:
+                best_j = None
+                for j in order:
+                    if used[j]:
+                        continue
+                    cand = lines[j]
+                    if cand["pass"] != cur["pass"]:
+                        continue
+                    dy = cand["y0"] - cur["y1"]
+                    if dy < -4 or dy > max(16, int(cur["h"] * 1.12)):
+                        continue
+                    if abs(cand["h"] - cur["h"]) > max(8, cur["h"] * 0.35):
+                        continue
+                    # Strict ink color & saturation check so cyan titles never merge with white text!
+                    if _rgb_dist(cand["ink_rgb"], cur["ink_rgb"]) > 44.0:
+                        continue
+                    if abs(_color_sat(cand["ink_rgb"]) - _color_sat(cur["ink_rgb"])) > 34:
+                        continue
+                    if _rgb_dist(cand["bg_rgb"], cur["bg_rgb"]) > 42.0:
+                        continue
+                    if abs(cand["x0"] - grp[0]["x0"]) > max(56, int(w * 0.06)):
+                        continue
+                    ct = cand["text"].strip()
+                    if _detect_source_cv_section(ct) is not None or cand.get("has_underline"):
+                        continue
+                    if ct.isupper() and len(ct) <= 35:
+                        continue
+                    if ct.startswith(":") or ct == ":" or _is_date_span(ct) or bool(_YEAR_RANGE_RE.match(ct)):
+                        continue
+                    if re.match(r"^(?:[•\-\*▪●○]|duration\s*:|gpa\s*:)", ct, re.IGNORECASE):
+                        continue
+                    if has_row_sibling[j]:
+                        continue
+                    # If the candidate line has a bullet dot or icon to its left, it starts a NEW bullet item!
+                    if _inplace_has_left_marker(arr_rgb, cand["x0"], cand["y0"], cand["y1"], cand["bg_rgb"]):
+                        continue
+                    if cur["text"].rstrip().endswith(".") and _EXP_DUTY_VERB_RE.match(ct):
+                        continue
+                    if len(ct.split()) <= 2 and len(cur["text"].split()) <= 2 and not cur["text"].endswith(","):
+                        continue
+                    best_j = j
+                    break
+                if best_j is None:
+                    break
+                used[best_j] = True
+                cur = lines[best_j]
+                grp.append(cur)
+
+        bx0 = min(g["x0"] for g in grp)
+        by0 = min(g["y0"] for g in grp)
+        bx1 = max(g["x1"] for g in grp)
+        by1 = max(g["y1"] for g in grp)
+        full_text = " ".join(g["text"] for g in grp)
+        med_h = float(np.median([g["h"] for g in grp]))
+        blocks.append({
+            "text": full_text,
+            "x0": bx0, "y0": by0, "x1": bx1, "y1": by1,
+            "line_h": med_h,
+            "n_lines": len(grp),
+            "bg_rgb": grp[0]["bg_rgb"],
+            "ink_rgb": grp[0]["ink_rgb"],
+            "pass": grp[0]["pass"],
+            "is_bold": any(g.get("is_bold") for g in grp),
+            "has_underline": any(g.get("has_underline") for g in grp),
+            "lines": grp,
+        })
+    return blocks
+
+
+def _inplace_measure_left_runway(arr_mirrored: np.ndarray, mx0: int, my0: int, my1: int, bg_rgb, max_extra: int) -> int:
+    """Measure clean empty background runway to the LEFT of *mx0* before hitting any graphic/rule/edge."""
+    h, w = arr_mirrored.shape[:2]
+    y0, y1 = max(0, int(my0) + 2), min(h, int(my1) - 2)
+    if y1 <= y0 or mx0 <= 8:
+        return 0
+    bg_v = np.array(bg_rgb, dtype=np.float32)
+    extra = 0
+    limit = max(6, int(mx0) - int(max_extra))
+    for x in range(int(mx0) - 1, limit, -1):
+        col = arr_mirrored[y0:y1, x, :].astype(np.float32)
+        d = np.sqrt(((col - bg_v) ** 2).sum(axis=1))
+        if float((d > 34.0).mean()) > 0.08:
+            break
+        extra += 1
+    return max(0, extra - 8)
+
+
+def _inplace_is_sensitive_block(text: str) -> tuple[bool, int, int]:
+    """Return (is_sensitive, phones_count, emails_count) for privacy redaction."""
+    s = str(text or "").strip()
+    if not s:
+        return False, 0, 0
+    emails = _find_emails_in_text(s)
+    phones = _find_phones_in_text(s)
+    if emails or phones:
+        return True, len(phones), len(emails)
+    # Catch leftover partial email domain fragments (e.g. 'il.com', 'gmail.com') after prior cleaning
+    if re.fullmatch(r"[A-Za-z0-9._-]{1,18}\.(?:com|net|org|sa|co|io)", s, re.IGNORECASE):
+        return True, 0, 1
+    if s.lower() in ("ilcom", "il.com", "gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+        return True, 0, 1
+    return False, 0, 0
+
+
+def _translate_single_cv_page_in_place(pil_img: Image.Image, pdf_page=None, is_first_page: bool = True):
+    """Translate one CV page image to Arabic IN-PLACE while preserving 100% of its exact visual design.
+
+    Returns ``(translated_pil_img, phones_removed, emails_removed, extracted_line_count)``.
+    """
+    arr = np.array(pil_img.convert("RGB"))
+    h, w = arr.shape[:2]
+    dark_mask = _inplace_local_dark_mask(arr)
+
+    # 1. Extract text lines (native PDF spans if digital PDF, else multi-pass OCR)
+    pdf_photo_rect = None
+    lines = None
+    if pdf_page is not None:
+        lines, pdf_photo_rect = _inplace_extract_pdf_page_lines(pdf_page, pil_img, dark_mask)
+    if not lines:
+        lines = _inplace_extract_ocr_page_lines(pil_img, dark_mask)
+    if not lines:
+        return pil_img.convert("RGB"), 0, 0, 0
+
+    photo_box, photo_shape = _inplace_detect_safe_photo_box(pil_img, dark_mask, lines, pdf_photo_rect=pdf_photo_rect)
+    if photo_box is not None:
+        px0, py0, px1, py1 = photo_box
+        lines = [
+            ln for ln in lines
+            if not (px0 <= (ln["x0"] + ln["x1"]) / 2.0 <= px1 and py0 <= (ln["y0"] + ln["y1"]) / 2.0 <= py1)
+        ]
+    if not lines:
+        return pil_img.convert("RGB"), 0, 0, 0
+
+    # Check whether source page is predominantly Latin/English (needs LTR->RTL mirror + translation)
+    # or already predominantly Arabic (keep layout as-is, only erase sensitive phones/emails!)
+    all_txt = " ".join(ln["text"] for ln in lines)
+    latin_cnt = sum(1 for c in all_txt if "a" <= c.lower() <= "z")
+    arabic_cnt = sum(1 for c in all_txt if "\u0600" <= c <= "\u06FF")
+    already_arabic = (arabic_cnt >= latin_cnt and arabic_cnt >= 15)
+
+    blocks = _inplace_group_lines_into_blocks(lines, arr)
+    if not blocks:
+        return pil_img.convert("RGB"), 0, 0, 0
+
+    # If CV is already in Arabic: only redact sensitive contact blocks cleanly in-place!
+    if already_arabic:
+        clean_arr = arr.copy()
+        p_cnt = 0
+        e_cnt = 0
+        for b in blocks:
+            sens, pc, ec = _inplace_is_sensitive_block(b["text"])
+            if sens:
+                p_cnt += pc
+                e_cnt += ec
+                for g in b["lines"]:
+                    _inplace_erase_box_seamless(clean_arr, g["x0"] - 4, g["y0"] - 3, g["x1"] + 4, g["y1"] + 3, g["bg_rgb"])
+        return Image.fromarray(clean_arr), p_cnt, e_cnt, len(lines)
+
+    # 2. Compute uniform median body line height per pass so descenders don't cause uneven font sizes
+    med_body_h_by_pass = {}
+    for p_name in ("dark", "light"):
+        hs = [b["line_h"] for b in blocks if b["pass"] == p_name and b["text"].strip() not in (":", "-", "—")]
+        if hs:
+            med_body_h_by_pass[p_name] = float(np.median(hs))
+    global_med_h = float(np.median([b["line_h"] for b in blocks if b["text"].strip() not in (":", "-", "—")] or [20.0]))
+
+    # 3. Detect candidate name on page 1 (kept STRICTLY untranslated!)
+    cand_name_blk = None
+    if is_first_page:
+        top_plausible = [
+            b for b in blocks
+            if b["y0"] < h * 0.35
+            and _is_plausible_name_line(b["text"])
+            and len(b["text"].split()) >= 2
+            and not b.get("has_underline")
+        ]
+        # Prefer clearly display-sized name (e.g. SHAKIL PRODHAN h=96 vs body h=38);
+        # otherwise pick the TOPMOST plausible name (e.g. Dante Villanueva Ferrer above address!).
+        display_names = [b for b in top_plausible if b["line_h"] >= global_med_h * 1.35]
+        if display_names:
+            display_names.sort(key=lambda b: (-b["line_h"], b["y0"]))
+            cand_name_blk = display_names[0]
+        elif top_plausible:
+            top_plausible.sort(key=lambda b: b["y0"])
+            cand_name_blk = top_plausible[0]
+
+    # 4. Identify sensitive contact blocks & CONTACT section entries to erase completely
+    sensitive_flags = [False] * len(blocks)
+    total_phones = 0
+    total_emails = 0
+    for i, b in enumerate(blocks):
+        det = _detect_source_cv_section(b["text"])
+        if det is not None and det[0] == "contact":
+            sensitive_flags[i] = True
+            continue
+        sens, pc, ec = _inplace_is_sensitive_block(b["text"])
+        if sens:
+            sensitive_flags[i] = True
+            total_phones += pc
+            total_emails += ec
+
+    # 5. Batch-translate all non-name, non-sensitive blocks via UNTOUCHED translate_lines_to_arabic!
+    to_tr = []
+    tr_idxs = []
+    for i, b in enumerate(blocks):
+        if b is cand_name_blk or sensitive_flags[i]:
+            continue
+        t_clean = b["text"].strip()
+        if t_clean in (":", "-", "—"):
+            continue
+        # Strip leading ":" before translating value cell (re-attach ":" visually after translation!)
+        lead_colon = False
+        if t_clean.startswith(":") and len(t_clean) > 1:
+            t_clean = t_clean[1:].strip()
+            lead_colon = True
+        b["_lead_colon"] = lead_colon
+        to_tr.append(t_clean)
+        tr_idxs.append(i)
+
+    translated = translate_lines_to_arabic(to_tr) if to_tr else []
+    tr_map = {idx: tr for idx, tr in zip(tr_idxs, translated)}
+
+    # 6. Erase ONLY text lines cleanly on a copy of the original design canvas (seamless gradient fill!)
+    clean_arr = arr.copy()
+    for b in blocks:
+        for g in b["lines"]:
+            pad_b = max(6, int(g["h"] * 0.34)) if g.get("has_underline") else 3
+            _inplace_erase_box_seamless(
+                clean_arr,
+                g["x0"] - 4, g["y0"] - 3, g["x1"] + 4, g["y1"] + pad_b,
+                g["bg_rgb"],
+            )
+
+    # 7. Mirror the text-free design canvas horizontally (LTR English design -> RTL Arabic design!)
+    mirrored = ImageOps.mirror(Image.fromarray(clean_arr))
+
+    # Un-mirror ONLY the portrait photo interior so the candidate's face looks natural!
+    if photo_box is not None:
+        px0, py0, px1, py1 = photo_box
+        mx0, mx1 = w - px1, w - px0
+        pw, ph = mx1 - mx0, py1 - py0
+        if pw > 20 and ph > 20:
+            orig_face = pil_img.convert("RGB").crop((px0, py0, px1, py1))
+            if photo_shape == "circle":
+                ss = 4
+                mask_hi = Image.new("L", (pw * ss, ph * ss), 0)
+                ImageDraw.Draw(mask_hi).ellipse([(0, 0), (pw * ss - 1, ph * ss - 1)], fill=255)
+                mask = mask_hi.resize((pw, ph), Image.LANCZOS)
+                mirrored.paste(orig_face, (mx0, py0), mask)
+            else:
+                mirrored.paste(orig_face, (mx0, py0))
+
+    mirr_arr = np.array(mirrored)
+    draw = ImageDraw.Draw(mirrored)
+    reg_p, bold_p = _resolve_arabic_font_paths()
+
+    # Track drawn underlined heading bottoms so a paragraph right beneath never overlaps the underline
+    drawn_underlines = []  # [(mx0, mx1, ul_y)]
+
+    # 8. Render every translated Arabic block (and untranslated candidate name) in its exact mirrored box
+    draw_order = sorted(range(len(blocks)), key=lambda i: (blocks[i]["y0"], blocks[i]["x0"]))
+    for i in draw_order:
+        if sensitive_flags[i]:
+            continue
+        b = blocks[i]
+        mx0 = w - b["x1"]
+        mx1 = w - b["x0"]
+        my0 = b["y0"]
+        my1 = b["y1"]
+        bw = max(24, mx1 - mx0)
+        bh = max(12, my1 - my0)
+
+        # Nudge down cleanly if an underlined heading sits directly above this block
+        for ux0, ux1, ul_y in drawn_underlines:
+            if not (mx1 < ux0 - 20 or mx0 > ux1 + 20) and my0 < ul_y + 8 and my0 >= ul_y - 30:
+                shift = (ul_y + 8) - my0
+                my0 += shift
+                my1 += shift
+
+        is_name = (b is cand_name_blk)
+        raw_t = b["text"].strip()
+        is_heading = (
+            _detect_source_cv_section(raw_t) is not None
+            or (raw_t.isupper() and len(raw_t) <= 35 and len(raw_t) >= 3)
+        )
+        p_med_h = med_body_h_by_pass.get(b["pass"], global_med_h)
+        is_bold = is_name or is_heading or b.get("has_underline") or b.get("is_bold") or (b["line_h"] >= p_med_h * 1.28)
+        font_path = bold_p if is_bold else reg_p
+
+        if raw_t in (":", "-", "—"):
+            disp_text = raw_t
+        elif is_name:
+            disp_text = raw_t
+        else:
+            tr_txt = tr_map.get(i, raw_t)
+            disp_text = (": " + tr_txt) if (b.get("_lead_colon") and tr_txt and not tr_txt.startswith(":")) else tr_txt
+        disp_text = _clean_render_text(disp_text).strip()
+        if not disp_text:
+            continue
+
+        # Normalize sibling body heights to eliminate descender jitter across adjacent table/list rows
+        eff_h = b["line_h"]
+        if not is_name and not is_heading and abs(eff_h - p_med_h) <= p_med_h * 0.36:
+            eff_h = p_med_h
+
+        runway = _inplace_measure_left_runway(mirr_arr, mx0, my0, my1, b["bg_rgb"], max_extra=int(w * 0.28))
+        avail_w = bw + (runway if b["n_lines"] == 1 else min(runway, int(bw * 0.14)))
+
+        # Candidate name with multi-color words (e.g. black SHAKIL + blue PRODHAN)
+        if is_name and len(b["lines"]) == 1 and len(b["lines"][0]["words"]) >= 2:
+            wds = b["lines"][0]["words"]
+            wd_cols = [
+                (wd["color"] if wd.get("color") is not None else _inplace_sample_box_colors(arr, wd["x0"], wd["y0"], wd["x1"], wd["y1"])[1])
+                for wd in wds
+            ]
+            start_px = max(14, min(96, int(round(eff_h * 1.12))))
+            chosen_f = _load_ttf_basic(bold_p, start_px)
+            for sz in range(start_px, 12, -1):
+                f = _load_ttf_basic(bold_p, sz)
+                bb = draw.textbbox((0, 0), disp_text, font=f)
+                if (bb[2] - bb[0]) <= avail_w:
+                    chosen_f = f
+                    break
+            bb_full = draw.textbbox((0, 0), disp_text, font=chosen_f)
+            total_tw = bb_full[2] - bb_full[0]
+            total_th = bb_full[3] - bb_full[1]
+            cur_x = mx1 - total_tw
+            cy = my0 + max(0, (bh - total_th) // 2) - bb_full[1]
+            sp_w = draw.textbbox((0, 0), " ", font=chosen_f)[2]
+            for wd, col in zip(wds, wd_cols):
+                wt = wd["text"]
+                draw.text((int(round(cur_x)), int(round(cy))), wt, fill=col, font=chosen_f)
+                wbb = draw.textbbox((0, 0), wt, font=chosen_f)
+                cur_x += (wbb[2] - wbb[0]) + max(5, sp_w)
+            continue
+
+        start_px = max(11, min(72, int(round(eff_h * (0.96 if is_bold else 0.88)))))
+        chosen_font = _load_ttf_basic(font_path, start_px)
+        chosen_lines = [disp_text]
+        chosen_lh = max(13, int(round(start_px * 1.30)))
+
+        for sz in range(start_px, 9, -1):
+            f = _load_ttf_basic(font_path, sz)
+            wlines = wrap_arabic_text(disp_text, f, avail_w, draw) or [disp_text]
+            lh = max(sz + 3, int(round(sz * 1.28)))
+            total_h = len(wlines) * lh
+            if b["n_lines"] == 1 and len(wlines) == 1:
+                chosen_font, chosen_lines, chosen_lh = f, wlines, lh
+                break
+            if total_h <= bh + max(10, int(eff_h * 0.45)):
+                chosen_font, chosen_lines, chosen_lh = f, wlines, lh
+                break
+            chosen_font, chosen_lines, chosen_lh = f, wlines, lh
+
+        total_drawn_h = len(chosen_lines) * chosen_lh
+        cy = my0 + max(0, (bh - total_drawn_h) // 2) if len(chosen_lines) == 1 else my0
+        last_w = 0
+        last_y = cy
+        for wl in chosen_lines:
+            prep = prepare_arabic_text(wl)
+            bb = draw.textbbox((0, 0), prep, font=chosen_font)
+            last_w = bb[2] - bb[0]
+            last_y = cy + (bb[3] - bb[1])
+            _draw_rtl_line(draw, mx1, cy, wl, chosen_font, b["ink_rgb"], avail_w)
+            cy += chosen_lh
+        if b.get("has_underline") and last_w > 10:
+            ul_y = int(round(last_y + max(3, int(eff_h * 0.18))))
+            draw.line(
+                [(int(round(mx1 - last_w)), ul_y), (int(round(mx1)), ul_y)],
+                fill=b["ink_rgb"],
+                width=max(2, int(round(eff_h * 0.08))),
+            )
+            drawn_underlines.append((int(round(mx1 - last_w)), int(round(mx1)), ul_y))
+
+    return mirrored, total_phones, total_emails, len(lines)
+
+
+def _render_inplace_translated_cv_on_background_pages(cv_bytes, bg_bytes, bg_ext,
+                                                      header_px, footer_px,
+                                                      cv_is_pdf: bool = False,
+                                                      left_cm: float = 1.0, right_cm: float = 1.0,
+                                                      cv_scale: float = 1.0, cv_align: str = 'center'):
+    """Translate EVERY page of the uploaded CV to Arabic in-place preserving its EXACT
+    original visual design, colors, icons, cards, photo, and formatting, and composite
+    each page cleanly onto the company letterhead.
+
+    Returns: ``(page_png_bytes_list, pdf_bytes_with_all_pages, phones_removed, emails_removed, total_lines)``
+    """
+    if not BIDI_AVAILABLE:
+        try:
+            import streamlit as st
+            st.warning("⚠️ " + ("مكتبات اتجاه النص العربي (arabic_reshaper, python-bidi) غير مثبتة على الخادم. سيظهر النص العربي من اليمين لليسار ولكن قد تبدو الحروف منفصلة." if st.session_state.get('lang') == 'ar' else "Arabic BiDi libraries not installed on server. Arabic text will display right-to-left but letters may appear unconnected."))
+        except Exception:
+            pass
+
+    if bg_ext == 'pdf':
+        bg_template = _pdf_page_to_image(bg_bytes, dpi=150)
+    else:
+        bg_template = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+
+    translated_pages = []
+    total_phones = 0
+    total_emails = 0
+    total_lines = 0
+    total_tr_failed = 0
+
+    if cv_is_pdf and FITZ_AVAILABLE:
+        doc = None
+        try:
+            doc = fitz.open(stream=cv_bytes, filetype="pdf")
+            mat = fitz.Matrix(150 / 72, 150 / 72)
+            for p_idx, page in enumerate(doc):
+                pix = page.get_pixmap(matrix=mat, alpha=False)
+                pimg = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                tr_img, pc, ec, lc = _translate_single_cv_page_in_place(
+                    pimg, pdf_page=page, is_first_page=(p_idx == 0)
+                )
+                total_phones += pc
+                total_emails += ec
+                total_lines += lc
+                total_tr_failed += (_LAST_TRANSLATION_STATS or {}).get("failed", 0)
+                translated_pages.append(tr_img)
+        finally:
+            if doc is not None:
+                doc.close()
+    else:
+        frames = _image_all_frames(cv_bytes)
+        if not frames:
+            frames = [Image.open(io.BytesIO(cv_bytes)).convert("RGB")]
+        for f_idx, frame in enumerate(frames):
+            tr_img, pc, ec, lc = _translate_single_cv_page_in_place(
+                frame.convert("RGB"), pdf_page=None, is_first_page=(f_idx == 0)
+            )
+            total_phones += pc
+            total_emails += ec
+            total_lines += lc
+            total_tr_failed += (_LAST_TRANSLATION_STATS or {}).get("failed", 0)
+            translated_pages.append(tr_img)
+
+    if total_tr_failed:
+        try:
+            import streamlit as st
+            st.warning("⚠️ " + (
+                f"تعذّرت ترجمة {total_tr_failed} سطر إلى العربية عبر الإنترنت، فتم إدراجها بالقاموس اليدوي وقد تبقى فيها كلمات إنجليزية. تحقق من اتصال الخادم بالإنترنت ثم أعد الضغط على زر التفريغ."
+                if st.session_state.get('lang') == 'ar' else
+                f"Could not translate {total_tr_failed} line(s) to Arabic online; the manual dictionary was used and some English words may remain. Check the server's internet connection and press the extract button again."
+            ))
+        except Exception:
+            pass
+
+    merged_images = [
+        _merge_one_cv_page_on_background(
+            tr_img, bg_template, header_px, footer_px,
+            left_cm=left_cm, right_cm=right_cm,
+            cv_scale=cv_scale, cv_align=cv_align,
+        )
+        for tr_img in translated_pages
+    ]
+    png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(merged_images)
+    return png_list, pdf_bytes, total_phones, total_emails, total_lines
+
+
 def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img_bytes=None, left_cm=1.0, right_cm=1.0):
     """
     Render formatted Arabic CV on the company letterhead using the two-column
@@ -6292,10 +7406,23 @@ def _render_merge_section(is_ar: bool):
             for k in ('cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images'):
                 st.session_state.pop(k, None)
 
-            if "cv_image_bytes" in st.session_state and st.session_state.cv_image_bytes:
+            # Prefer the cleaned CV bytes (already redacted of phones/emails) so
+            # sensitive contact data is never left on the design; fall back to raw.
+            _cleaned_pdf_bytes = st.session_state.get("cv_cleaned_pdf_bytes")
+            _cleaned_pdf_pages = _pdf_page_count(_cleaned_pdf_bytes) if (_cleaned_pdf_bytes and FITZ_AVAILABLE) else 0
+            if _cleaned_pdf_pages > 1:
+                cv_bytes = _cleaned_pdf_bytes
+                cv_is_pdf = True
+            elif st.session_state.get("cv_cleaned_image_bytes"):
+                cv_bytes = st.session_state.cv_cleaned_image_bytes
+                cv_is_pdf = False
+            elif _cleaned_pdf_bytes:
+                cv_bytes = _cleaned_pdf_bytes
+                cv_is_pdf = True
+            elif st.session_state.get("cv_image_bytes"):
                 cv_bytes = st.session_state.cv_image_bytes
                 cv_is_pdf = False
-            elif "cv_pdf_bytes" in st.session_state and st.session_state.cv_pdf_bytes:
+            elif st.session_state.get("cv_pdf_bytes"):
                 cv_bytes = st.session_state.cv_pdf_bytes
                 cv_is_pdf = True
             else:
@@ -6308,45 +7435,42 @@ def _render_merge_section(is_ar: bool):
             footer_px = min(int(st.session_state.get("cv_bg_footer_px", 80)), 1000)
             left_cm = st.session_state.get("cv_bg_left_cm", 1.0)
             right_cm = st.session_state.get("cv_bg_right_cm", 1.0)
+            cv_scale = st.session_state.get("cv_bg_cv_scale", 1.0)
+            cv_align = st.session_state.get("cv_bg_cv_align", "center")
             with st.spinner("⏳ " + ("جارٍ استخراج وتنسيق النص وصورة البروفيل بالعربية..." if is_ar else "Extracting text and profile in Arabic...")):
-                # 1. Extract text lines (handles both PDF direct extraction and OCR)
-                raw_lines = extract_cv_text_lines(cv_bytes, is_pdf=cv_is_pdf)
-
-                # 2. Privacy cleaning: strip phone numbers and emails (preserve CONTACT heading marker so the entire CONTACT section is dropped)
-                cleaned_lines = []
-                total_phones = 0
-                total_emails = 0
-                for line in raw_lines:
-                    det_sec = _detect_cv_section(line)
-                    cl, p, e, _ = remove_emails_and_phones_from_text(line)
-                    total_phones += len(p)
-                    total_emails += len(e)
-                    if det_sec is not None and det_sec[0] == 'contact':
-                        cleaned_lines.append("CONTACT")
-                    elif cl.strip():
-                        cleaned_lines.append(cl)
-
-                # 3. Extract candidate profile photo (from PDF objects or image crop)
-                profile_img = _extract_profile_image(cv_bytes, is_pdf=cv_is_pdf)
-
-                # 4. Analyze the CURRENT uploaded CV's own design/layout freshly
-                #    so every CV renders in its own visual style (never inheriting
-                #    a previous CV's template or fixed cream sidebar).
-                _page0_ocr = None
-                if not cv_is_pdf and st.session_state.get("cv_image_bytes") == cv_bytes:
-                    _page0_ocr = st.session_state.get("cv_image_boxes") or None
-                source_design = _analyze_source_design(
-                    cv_bytes, is_pdf=cv_is_pdf, page0_ocr_words=_page0_ocr
+                # In-place visual layout translation: preserves 100% of the CURRENT CV's
+                # exact original design, colors, icons, cards, photo, and formatting,
+                # translates English text to Arabic using the exact existing translator,
+                # strips any remaining phone/email data, and renders onto the letterhead.
+                extracted_page_pngs, merged_pdf_bytes, total_phones, total_emails, total_lines = (
+                    _render_inplace_translated_cv_on_background_pages(
+                        cv_bytes, bg_bytes, bg_ext, header_px, footer_px,
+                        cv_is_pdf=cv_is_pdf, left_cm=left_cm, right_cm=right_cm,
+                        cv_scale=cv_scale, cv_align=cv_align,
+                    )
                 )
 
-                # 5. Always render onto letterhead using the current CV's own analyzed
-                #    design (single-column or two-column, matching its own colors,
-                #    accent bar/banner, photo shape/placement, and heading style).
-                extracted_page_pngs, merged_pdf_bytes = _render_source_design_on_background_pages(
-                    cleaned_lines, bg_bytes, bg_ext, header_px, footer_px,
-                    profile_img, source_design=source_design,
-                    left_cm=left_cm, right_cm=right_cm,
-                )
+                # Safety fallback if an unusual file had zero OCR/PDF text boxes detected in-place
+                if total_lines == 0:
+                    raw_lines = extract_cv_text_lines(cv_bytes, is_pdf=cv_is_pdf)
+                    cleaned_lines = []
+                    for line in raw_lines:
+                        det_sec = _detect_cv_section(line)
+                        cl, p, e, _ = remove_emails_and_phones_from_text(line)
+                        total_phones += len(p)
+                        total_emails += len(e)
+                        if det_sec is not None and det_sec[0] == 'contact':
+                            cleaned_lines.append("CONTACT")
+                        elif cl.strip():
+                            cleaned_lines.append(cl)
+                    profile_img = _extract_profile_image(cv_bytes, is_pdf=cv_is_pdf)
+                    source_design = _analyze_source_design(cv_bytes, is_pdf=cv_is_pdf)
+                    extracted_page_pngs, merged_pdf_bytes = _render_source_design_on_background_pages(
+                        cleaned_lines, bg_bytes, bg_ext, header_px, footer_px,
+                        profile_img, source_design=source_design,
+                        left_cm=left_cm, right_cm=right_cm,
+                    )
+
                 st.session_state.cv_extracted_img_bytes = extracted_page_pngs[0] if extracted_page_pngs else b""
                 st.session_state.cv_extracted_pdf_bytes = merged_pdf_bytes
                 st.session_state.cv_extracted_page_images = extracted_page_pngs
