@@ -60,8 +60,11 @@
     <string name="apk_update_notif_title">📲 إصدار جديد متاح للتطبيق (%1$s)</string>
     <string name="apk_update_notif_body">تتوفر نسخة جديدة من تطبيق الأندرويد — اضغط لتنزيل التحديث وتثبيته</string>
     <string name="apk_update_banner_title">📲 يتوفر إصدار جديد للتطبيق (%1$s)</string>
-    <string name="apk_update_banner_sub">اضغط لتنزيل وتثبيت النسخة الأحدث</string>
-    <string name="apk_update_banner_btn">تنزيل</string>
+    <string name="apk_update_banner_sub">اضغط لتحديث التطبيق مباشرة دون حذفه</string>
+    <string name="apk_update_banner_btn">تحديث الآن</string>
+    <string name="apk_downloading_progress">جاري التنزيل %1$d%%</string>
+    <string name="apk_download_failed">تعذّر التنزيل المباشر — جاري فتح رابط التحديث...</string>
+    <string name="apk_install_permission_msg">يرجى تفعيل السماح بتثبيت التحديثات لهذا التطبيق ثم الضغط على «تحديث الآن» مرة أخرى</string>
     <string name="cd_scroll_top">الانتقال لأعلى الصفحة</string>
     <string name="cd_scroll_bottom">الانتقال لأسفل الصفحة</string>
 

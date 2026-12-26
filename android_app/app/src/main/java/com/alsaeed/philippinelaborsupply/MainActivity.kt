@@ -100,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private var waAwaitingReturnFromApp: Boolean = false
 
     private var pendingApkDownloadUrl: String? = null
+    private var isDownloadingApkUpdate: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -205,8 +206,20 @@ class MainActivity : AppCompatActivity() {
             showApkUpdateBanner(info)
         }
 
-        // If opened from a web-update notification tap, apply immediately; otherwise load fresh URL
-        if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false) == true) {
+        // If opened from an APK-update notification tap, kick off 1-tap in-app download & install
+        val notifApkUrl = intent?.getStringExtra(NotificationHelper.EXTRA_APK_UPDATE_URL)
+        val notifApkVer = intent?.getStringExtra(NotificationHelper.EXTRA_APK_UPDATE_VERSION)
+        if (!notifApkUrl.isNullOrBlank()) {
+            loadAppUrl()
+            showApkUpdateBanner(
+                UpdateChecker.ApkUpdateInfo(
+                    versionCode = BuildConfig.VERSION_CODE + 1,
+                    versionName = notifApkVer ?: "",
+                    downloadUrl = notifApkUrl
+                )
+            )
+            startInAppApkUpdate(notifApkUrl)
+        } else if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false) == true) {
             SessionStore.setPendingWebUpdateSummary(this, null)
             hideUpdateBanner()
             Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
@@ -228,6 +241,19 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val notifApkUrl = intent.getStringExtra(NotificationHelper.EXTRA_APK_UPDATE_URL)
+        val notifApkVer = intent.getStringExtra(NotificationHelper.EXTRA_APK_UPDATE_VERSION)
+        if (!notifApkUrl.isNullOrBlank()) {
+            showApkUpdateBanner(
+                UpdateChecker.ApkUpdateInfo(
+                    versionCode = BuildConfig.VERSION_CODE + 1,
+                    versionName = notifApkVer ?: "",
+                    downloadUrl = notifApkUrl
+                )
+            )
+            startInAppApkUpdate(notifApkUrl)
+            return
+        }
         if (intent.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false)) {
             SessionStore.setPendingWebUpdateSummary(this, null)
             hideUpdateBanner()
@@ -349,9 +375,7 @@ class MainActivity : AppCompatActivity() {
         btnUpdateAction.setOnClickListener {
             val apkUrl = pendingApkDownloadUrl
             if (!apkUrl.isNullOrBlank()) {
-                pendingApkDownloadUrl = null
-                hideUpdateBanner()
-                openExternalIntent(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)))
+                startInAppApkUpdate(apkUrl)
             } else {
                 SessionStore.setPendingWebUpdateSummary(this, null)
                 hideUpdateBanner()
@@ -670,6 +694,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun hideUpdateBanner() {
         updateBanner.visibility = View.GONE
+    }
+
+    private fun startInAppApkUpdate(downloadUrl: String) {
+        if (isDownloadingApkUpdate) return
+        isDownloadingApkUpdate = true
+        btnUpdateAction.isEnabled = false
+        topProgressBar.visibility = View.VISIBLE
+        topProgressBar.progress = 5
+        btnUpdateAction.text = getString(R.string.apk_downloading_progress, 0)
+
+        UpdateChecker.downloadAndInstallApk(
+            activity = this,
+            downloadUrl = downloadUrl,
+            onProgress = { pct ->
+                topProgressBar.visibility = View.VISIBLE
+                topProgressBar.progress = pct
+                btnUpdateAction.text = getString(R.string.apk_downloading_progress, pct)
+            },
+            onComplete = { ok ->
+                isDownloadingApkUpdate = false
+                btnUpdateAction.isEnabled = true
+                topProgressBar.visibility = View.GONE
+                if (ok) {
+                    hideUpdateBanner()
+                } else {
+                    btnUpdateAction.setText(R.string.apk_update_banner_btn)
+                }
+            }
+        )
     }
 
     private fun dismissSplash() {

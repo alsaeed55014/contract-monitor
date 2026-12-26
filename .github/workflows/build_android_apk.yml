@@ -60,6 +60,26 @@ jobs:
           print("Overrode APP_URL to:", url)
           '
 
+      - name: Configure permanent Release Keystore (from GitHub Secrets if set)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/release-keystore.p12"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.p12" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=permanent-release-keystore" >> "$GITHUB_ENV"
+            echo "Using permanent Release Keystore from GitHub Secrets (seamless in-place upgrades enabled!)."
+          else
+            echo "SIGNING_MODE=ephemeral-debug-keystore" >> "$GITHUB_ENV"
+            echo "Release keystore secrets not set yet; falling back to debug keystore."
+          fi
+
       - name: Build Android APK (Release - ready to install)
         working-directory: android_app
         run: |

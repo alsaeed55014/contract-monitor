@@ -31,6 +31,8 @@ object NotificationHelper {
     const val EXTRA_REVOKE_REASON = "revoke_reason"
     const val EXTRA_UPDATE_SUMMARY = "update_summary"
     const val EXTRA_REFRESH_FOR_UPDATE = "refresh_for_update"
+    const val EXTRA_APK_UPDATE_URL = "apk_update_url"
+    const val EXTRA_APK_UPDATE_VERSION = "apk_update_version"
 
     private val snapshotLock = Any()
 
@@ -350,8 +352,10 @@ object NotificationHelper {
         createChannels(context)
         if (!canPostNotifications(context)) return
 
-        val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_APK_UPDATE_URL, downloadUrl)
+            putExtra(EXTRA_APK_UPDATE_VERSION, versionName)
         }
         val pi = PendingIntent.getActivity(
             context,
