@@ -2783,6 +2783,29 @@ if query_params.get('wa_apps'):
 if query_params.get('wa_pkg'):
     st.session_state['_mobile_wa_pkg'] = str(query_params.get('wa_pkg', '')).strip()
 
+# Durable mobile detection via HTTP User-Agent headers (survives Streamlit Cloud redeploys,
+# WebSocket reconnects, and query_params resets!)
+try:
+    _req_headers = st.context.headers if hasattr(st, "context") else {}
+    _req_ua = str(_req_headers.get("User-Agent") or _req_headers.get("user-agent") or "")
+    _req_ua_low = _req_ua.lower()
+    _sec_mobile = str(_req_headers.get("Sec-Ch-Ua-Mobile") or _req_headers.get("sec-ch-ua-mobile") or "")
+    if "plsandroidapp" in _req_ua_low:
+        st.session_state['_is_mobile_app'] = True
+        _ua_apps_m = re.search(r'WA_APPS\(([^)]*)\)', _req_ua)
+        if _ua_apps_m and '_mobile_wa_apps' not in st.session_state:
+            _parsed_apps = [a.strip() for a in _ua_apps_m.group(1).split(',') if a.strip() and a.strip() != 'none']
+            st.session_state['_mobile_wa_apps'] = _parsed_apps
+        _ua_pkg_m = re.search(r'WA_PKG\(([^)]*)\)', _req_ua)
+        if _ua_pkg_m and not st.session_state.get('_mobile_wa_pkg'):
+            _parsed_pkg = _ua_pkg_m.group(1).strip()
+            if _parsed_pkg:
+                st.session_state['_mobile_wa_pkg'] = _parsed_pkg
+    if ("android" in _req_ua_low or "iphone" in _req_ua_low or "mobile" in _req_ua_low or _sec_mobile == "?1"):
+        st.session_state['_is_mobile_device'] = True
+except Exception:
+    pass
+
 if query_params.get('logout') == 'inactive' and not st.session_state.get('_is_mobile_app'):
     st.session_state.user = None
     st.session_state.force_logout_inactive = False

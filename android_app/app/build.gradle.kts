@@ -11,8 +11,8 @@ android {
         applicationId = "com.alsaeed.philippinelaborsupply"
         minSdk = 24
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.5.0"
+        versionCode = 7
+        versionName = "1.6.0"
 
         // Hosted Streamlit Web App URL (change here anytime if you migrate hosting)
         buildConfigField(

@@ -871,30 +871,74 @@ def _dispatch_mobile_wa_campaign(queue_items, selected_pkg: str, is_ar: bool, se
     )
 
 
+def _detect_mobile_wa_mode() -> bool:
+    """Detect whether the current session is on our Android app OR any mobile phone.
+    Uses session state, query params, and HTTP User-Agent headers so it NEVER falls
+    back to desktop Chrome/QR mode after a Streamlit Cloud redeploy or reconnect.
+    """
+    if st.session_state.get("_force_desktop_wa_qr", False):
+        return False
+    if st.session_state.get("_is_mobile_app", False) or st.session_state.get("_is_mobile_device", False):
+        return True
+    try:
+        if st.query_params.get("mobile_app") == "1":
+            st.session_state["_is_mobile_app"] = True
+            return True
+    except Exception:
+        pass
+    try:
+        hdrs = st.context.headers if hasattr(st, "context") else {}
+        ua = str(hdrs.get("User-Agent") or hdrs.get("user-agent") or "")
+        ua_low = ua.lower()
+        sec_mob = str(hdrs.get("Sec-Ch-Ua-Mobile") or hdrs.get("sec-ch-ua-mobile") or "")
+        if "plsandroidapp" in ua_low:
+            st.session_state["_is_mobile_app"] = True
+            return True
+        if "android" in ua_low or "iphone" in ua_low or "mobile" in ua_low or sec_mob == "?1":
+            st.session_state["_is_mobile_device"] = True
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _render_mobile_quick_send_list(queue_items, selected_pkg: str, is_ar: bool, section_key: str) -> None:
-    """Render an optional 1-tap individual WhatsApp send list on mobile."""
+    """Render an optional 1-tap individual WhatsApp send list on mobile (works in APK and mobile browser)."""
     if not queue_items:
         return
+    import urllib.parse as _up
     with st.expander(
         f"⚡ {'إرسال فردي سريع لأي رقم (ضغطة واحدة)' if is_ar else 'Quick 1-Tap Individual WhatsApp Send'} ({len(queue_items)})",
-        expanded=False,
+        expanded=True,
     ):
-        for idx, item in enumerate(queue_items[:30]):
+        for idx, item in enumerate(queue_items[:40]):
             qc1, qc2 = st.columns([2.2, 1])
+            _raw_p = str(item.get('phone', '') or '')
+            _digits = ''.join(ch for ch in _raw_p if ch.isdigit())
+            if _digits.startswith('00'):
+                _digits = _digits[2:]
+            elif len(_digits) == 10 and _digits.startswith('05'):
+                _digits = '966' + _digits[1:]
+            elif len(_digits) == 9 and _digits.startswith('5'):
+                _digits = '966' + _digits
+            _wa_href = f"https://api.whatsapp.com/send?phone={_digits}&text={_up.quote(str(item.get('message', '') or ''))}"
             with qc1:
-                st.markdown(f"**{idx + 1}. {item.get('name', 'عميل')}** · `{item.get('phone', '')}`")
+                st.markdown(f"**{idx + 1}. {item.get('name', 'عميل')}** · `{_raw_p}`")
             with qc2:
-                if st.button(
-                    "💬 " + ("واتساب" if is_ar else "WhatsApp"),
-                    key=f"mob_qsend_{section_key}_{idx}",
-                    width="stretch",
-                ):
-                    _emit_mobile_wa_bridge(
-                        f"if (br.sendSingleWhatsApp) br.sendSingleWhatsApp("
-                        f"{json.dumps(item.get('phone', ''))}, "
-                        f"{json.dumps(item.get('message', ''))}, "
-                        f"{json.dumps(selected_pkg or '')});"
-                    )
+                if st.session_state.get("_is_mobile_app", False):
+                    if st.button(
+                        "💬 " + ("واتساب" if is_ar else "WhatsApp"),
+                        key=f"mob_qsend_{section_key}_{idx}",
+                        width="stretch",
+                    ):
+                        _emit_mobile_wa_bridge(
+                            f"if (br.sendSingleWhatsApp) br.sendSingleWhatsApp("
+                            f"{json.dumps(_raw_p)}, "
+                            f"{json.dumps(item.get('message', ''))}, "
+                            f"{json.dumps(selected_pkg or '')});"
+                        )
+                else:
+                    st.link_button("💬 " + ("واتساب" if is_ar else "WhatsApp"), _wa_href, use_container_width=True)
 
 
 def render_whatsapp_page():
@@ -904,7 +948,7 @@ def render_whatsapp_page():
     lang = st.session_state.get('lang', 'ar')
     is_ar = lang == 'ar'
     is_cloud = "/mount/" in __file__
-    is_mobile_app = bool(st.session_state.get('_is_mobile_app', False))
+    is_mobile_app = _detect_mobile_wa_mode()
 
     # ── تهيئة TranslationManager ──
     if 'tm' not in st.session_state:
@@ -998,7 +1042,7 @@ def render_whatsapp_page():
     if 'wa_emp_idx' not in st.session_state: st.session_state.wa_emp_idx = 0
 
     st.markdown('<div class="programmer-signature-neon">By: Alsaeed Alwazzan</div>', unsafe_allow_html=True)
-    st.caption("build b1011c")
+    st.caption("build b1016-mobile-wa")
 
     # === Bilingual Labels ===
     lbl = {

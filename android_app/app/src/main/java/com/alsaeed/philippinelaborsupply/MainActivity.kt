@@ -205,7 +205,7 @@ class MainActivity : AppCompatActivity() {
             showApkUpdateBanner(info)
         }
 
-        // If opened from a web-update notification tap, apply immediately; otherwise show pending banner if any
+        // If opened from a web-update notification tap, apply immediately; otherwise load fresh URL
         if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false) == true) {
             SessionStore.setPendingWebUpdateSummary(this, null)
             hideUpdateBanner()
@@ -214,6 +214,10 @@ class MainActivity : AppCompatActivity() {
         } else if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
             dismissSplash()
+            val cur = webView.url.orEmpty()
+            if (!cur.contains("mobile_app=1")) {
+                webView.loadUrl(buildLaunchUrl())
+            }
             SessionStore.getPendingWebUpdateSummary(this)?.let { showWebUpdateBanner(it) }
         } else {
             loadAppUrl()
@@ -421,11 +425,14 @@ class MainActivity : AppCompatActivity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
-        // Keep standard Chrome Mobile UA (removing "; wv" token so Streamlit behaves smoothly)
-        val defaultUa = settings.userAgentString
-        if (!defaultUa.isNullOrBlank()) {
-            settings.userAgentString = defaultUa.replace("; wv)", ")").replace("Version/4.0 ", "")
-        }
+        // Keep standard Chrome Mobile UA + durable PLSAndroidApp marker & detected WhatsApp apps
+        // so Streamlit Cloud ALWAYS recognizes the Android app even if query params are cleared
+        val defaultUa = settings.userAgentString.orEmpty()
+            .replace("; wv)", ")")
+            .replace("Version/4.0 ", "")
+        val waCodes = WhatsAppHelper.getInstalledCodesParam(this)
+        val waPkg = WhatsAppHelper.resolveEffectivePackage(this).orEmpty()
+        settings.userAgentString = "$defaultUa PLSAndroidApp/${BuildConfig.VERSION_NAME} WA_APPS($waCodes) WA_PKG($waPkg)".trim()
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
