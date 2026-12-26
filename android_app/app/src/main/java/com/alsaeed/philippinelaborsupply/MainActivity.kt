@@ -60,6 +60,7 @@ import java.io.FileOutputStream
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.Executors
+import org.json.JSONArray
 
 class MainActivity : AppCompatActivity() {
 
@@ -82,6 +83,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scrollControls: LinearLayout
     private lateinit var btnScrollTop: TextView
     private lateinit var btnScrollBottom: TextView
+    private lateinit var waCampaignBar: LinearLayout
+    private lateinit var waCampaignProgress: TextView
+    private lateinit var waCampaignActiveApp: TextView
+    private lateinit var btnWaSwitchApp: TextView
+    private lateinit var btnWaStopCampaign: TextView
+    private lateinit var waCampaignRecipient: TextView
+    private lateinit var waCampaignPreview: TextView
+    private lateinit var btnWaSendNext: AppCompatButton
+    private lateinit var btnWaSkipNext: AppCompatButton
+
+    private data class WaQueueItem(val name: String, val phone: String, val message: String)
+    private val waQueue = mutableListOf<WaQueueItem>()
+    private var waQueueIndex: Int = 0
+    private var waQueueActivePkg: String = WhatsAppHelper.PKG_WHATSAPP
+    private var waAwaitingReturnFromApp: Boolean = false
 
     private var pendingApkDownloadUrl: String? = null
 
@@ -222,11 +238,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildLaunchUrl(): String {
+        val waApps = WhatsAppHelper.getInstalledCodesParam(this)
+        val waPkg = WhatsAppHelper.resolveEffectivePackage(this).orEmpty()
         val token = SessionStore.getToken(this)
-        return if (!token.isNullOrBlank()) {
-            "${BuildConfig.APP_URL}/?mobile_app=1&mt=${Uri.encode(token)}"
-        } else {
-            "${BuildConfig.APP_URL}/?mobile_app=1"
+        return buildString {
+            append(BuildConfig.APP_URL)
+            append("/?mobile_app=1&wa_apps=")
+            append(Uri.encode(waApps))
+            if (waPkg.isNotBlank()) {
+                append("&wa_pkg=")
+                append(Uri.encode(waPkg))
+            }
+            if (!token.isNullOrBlank()) {
+                append("&mt=")
+                append(Uri.encode(token))
+            }
         }
     }
 
@@ -273,6 +299,15 @@ class MainActivity : AppCompatActivity() {
         scrollControls = findViewById(R.id.scrollControls)
         btnScrollTop = findViewById(R.id.btnScrollTop)
         btnScrollBottom = findViewById(R.id.btnScrollBottom)
+        waCampaignBar = findViewById(R.id.waCampaignBar)
+        waCampaignProgress = findViewById(R.id.waCampaignProgress)
+        waCampaignActiveApp = findViewById(R.id.waCampaignActiveApp)
+        btnWaSwitchApp = findViewById(R.id.btnWaSwitchApp)
+        btnWaStopCampaign = findViewById(R.id.btnWaStopCampaign)
+        waCampaignRecipient = findViewById(R.id.waCampaignRecipient)
+        waCampaignPreview = findViewById(R.id.waCampaignPreview)
+        btnWaSendNext = findViewById(R.id.btnWaSendNext)
+        btnWaSkipNext = findViewById(R.id.btnWaSkipNext)
 
         btnScrollTop.setOnClickListener {
             scrollWebPage(toBottom = false)
@@ -280,6 +315,25 @@ class MainActivity : AppCompatActivity() {
 
         btnScrollBottom.setOnClickListener {
             scrollWebPage(toBottom = true)
+        }
+
+        btnWaSendNext.setOnClickListener {
+            launchCurrentWaQueueItem()
+        }
+
+        btnWaSkipNext.setOnClickListener {
+            advanceWaQueue(skipped = true)
+        }
+
+        btnWaStopCampaign.setOnClickListener {
+            stopWaCampaign()
+        }
+
+        btnWaSwitchApp.setOnClickListener {
+            WhatsAppHelper.showWhatsAppChooser(this) { chosenPkg ->
+                waQueueActivePkg = chosenPkg
+                updateWaCampaignUi()
+            }
         }
 
         btnUpdateDismiss.setOnClickListener {
@@ -923,46 +977,132 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openWhatsAppLink(rawUrl: String) {
-        val targetUrl = rawUrl.replace(
-            Regex("^https?://web\\.whatsapp\\.com/send", RegexOption.IGNORE_CASE),
-            "https://api.whatsapp.com/send"
-        )
-        val uri = Uri.parse(targetUrl)
+        WhatsAppHelper.openRawWhatsAppUrl(this, rawUrl)
+    }
 
-        val preferredPackages = listOf("com.whatsapp", "com.whatsapp.w4b")
-        for (pkg in preferredPackages) {
-            if (isPackageInstalled(pkg)) {
-                val waIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    setPackage(pkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun startMobileWhatsAppQueue(targetsJson: String, pkgOverride: String?) {
+        val parsed = mutableListOf<WaQueueItem>()
+        try {
+            val arr = JSONArray(targetsJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val phone = obj.optString("phone", "").trim()
+                val name = obj.optString("name", "عميل").trim().ifEmpty { "عميل" }
+                val msg = obj.optString("message", "").trim()
+                if (phone.isNotBlank()) {
+                    parsed.add(WaQueueItem(name = name, phone = phone, message = msg))
                 }
-                try {
-                    startActivity(waIntent)
-                    return
-                } catch (_: ActivityNotFoundException) {
+            }
+        } catch (_: Exception) {
+        }
+
+        if (parsed.isEmpty()) {
+            Toast.makeText(this, "لا توجد أرقام صالحة للإرسال", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val resolvedPkg = WhatsAppHelper.resolveEffectivePackage(this, pkgOverride)
+        if (resolvedPkg != null) {
+            beginWaQueueWithPackage(parsed, resolvedPkg)
+        } else {
+            val installed = WhatsAppHelper.getInstalledApps(this)
+            if (installed.isEmpty()) {
+                Toast.makeText(this, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+            } else {
+                WhatsAppHelper.showWhatsAppChooser(this) { chosenPkg ->
+                    beginWaQueueWithPackage(parsed, chosenPkg)
                 }
             }
         }
+    }
 
-        val genericIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun beginWaQueueWithPackage(items: List<WaQueueItem>, pkg: String) {
+        waQueue.clear()
+        waQueue.addAll(items)
+        waQueueIndex = 0
+        waQueueActivePkg = pkg
+        waAwaitingReturnFromApp = false
+        updateWaCampaignUi()
+        launchCurrentWaQueueItem()
+    }
+
+    private fun updateWaCampaignUi() {
+        if (waQueue.isEmpty() || waQueueIndex >= waQueue.size) {
+            waCampaignBar.visibility = View.GONE
+            if (isSplashDismissed && offlineOverlay.visibility != View.VISIBLE) {
+                scrollControls.visibility = View.VISIBLE
+            }
+            return
         }
-        if (!openExternalIntent(genericIntent)) {
+
+        val item = waQueue[waQueueIndex]
+        val total = waQueue.size
+        val num = waQueueIndex + 1
+
+        waCampaignProgress.text = getString(R.string.wa_campaign_progress, num, total)
+        waCampaignActiveApp.text = WhatsAppHelper.displayNameForPackage(this, waQueueActivePkg)
+        btnWaSwitchApp.visibility = if (WhatsAppHelper.getInstalledApps(this).size >= 2) View.VISIBLE else View.GONE
+        waCampaignRecipient.text = "👤 ${item.name}  •  📱 ${item.phone}"
+        waCampaignPreview.text = item.message.replace("\n", " ").take(120)
+        btnWaSendNext.text = if (waQueueIndex == 0) {
+            getString(R.string.wa_campaign_send_now)
+        } else {
+            getString(R.string.wa_campaign_send_next, num, total)
+        }
+
+        scrollControls.visibility = View.GONE
+        waCampaignBar.visibility = View.VISIBLE
+    }
+
+    private fun launchCurrentWaQueueItem() {
+        if (waQueueIndex >= waQueue.size) {
+            finishWaCampaign()
+            return
+        }
+        val item = waQueue[waQueueIndex]
+        val opened = WhatsAppHelper.openChatWithPackage(this, item.phone, item.message, waQueueActivePkg)
+        if (opened) {
+            waAwaitingReturnFromApp = true
+        } else {
             Toast.makeText(this, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun isPackageInstalled(packageName: String): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0)
+    private fun advanceWaQueue(skipped: Boolean) {
+        waAwaitingReturnFromApp = false
+        if (waQueue.isEmpty()) return
+        waQueueIndex++
+        if (waQueueIndex >= waQueue.size) {
+            finishWaCampaign()
+        } else {
+            updateWaCampaignUi()
+            if (skipped) {
+                Toast.makeText(this, "تم تخطي المستلم — جاهز للتالي", Toast.LENGTH_SHORT).show()
             }
-            true
-        } catch (_: Exception) {
-            false
+        }
+    }
+
+    private fun finishWaCampaign() {
+        val count = waQueue.size
+        waQueue.clear()
+        waQueueIndex = 0
+        waAwaitingReturnFromApp = false
+        waCampaignBar.visibility = View.GONE
+        if (isSplashDismissed && offlineOverlay.visibility != View.VISIBLE) {
+            scrollControls.visibility = View.VISIBLE
+        }
+        if (count > 0) {
+            Toast.makeText(this, getString(R.string.wa_campaign_done, count), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopWaCampaign() {
+        waQueue.clear()
+        waQueueIndex = 0
+        waAwaitingReturnFromApp = false
+        waCampaignBar.visibility = View.GONE
+        if (isSplashDismissed && offlineOverlay.visibility != View.VISIBLE) {
+            scrollControls.visibility = View.VISIBLE
         }
     }
 
@@ -1376,6 +1516,9 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         webView.onResume()
         webView.resumeTimers()
+        if (waAwaitingReturnFromApp && waQueue.isNotEmpty()) {
+            advanceWaQueue(skipped = false)
+        }
     }
 
     override fun onPause() {
@@ -1504,6 +1647,77 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 requestNotificationPermissionIfNeeded()
                 NotificationHelper.playTestAlert(this@MainActivity)
+            }
+        }
+
+        @JavascriptInterface
+        fun getInstalledWhatsAppJson(): String {
+            return WhatsAppHelper.getInstalledAppsJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun getSelectedWhatsAppPkg(): String {
+            return WhatsAppHelper.resolveEffectivePackage(this@MainActivity).orEmpty()
+        }
+
+        @JavascriptInterface
+        fun setSelectedWhatsAppPkg(pkg: String?) {
+            val clean = pkg?.trim().orEmpty()
+            mainHandler.post {
+                if (clean.isEmpty()) {
+                    SessionStore.setSelectedWhatsAppPkg(this@MainActivity, null)
+                } else {
+                    SessionStore.setSelectedWhatsAppPkg(this@MainActivity, clean)
+                    waQueueActivePkg = clean
+                    if (waCampaignBar.visibility == View.VISIBLE) {
+                        updateWaCampaignUi()
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openWhatsAppPicker() {
+            mainHandler.post {
+                WhatsAppHelper.showWhatsAppChooser(this@MainActivity) { chosenPkg ->
+                    waQueueActivePkg = chosenPkg
+                    if (waCampaignBar.visibility == View.VISIBLE) {
+                        updateWaCampaignUi()
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun sendSingleWhatsApp(phone: String?, message: String?, pkgOverride: String?) {
+            val cleanPhone = phone?.trim().orEmpty()
+            val cleanMsg = message?.trim().orEmpty()
+            if (cleanPhone.isEmpty()) return
+            mainHandler.post {
+                val pkg = WhatsAppHelper.resolveEffectivePackage(this@MainActivity, pkgOverride)
+                if (pkg != null) {
+                    if (!WhatsAppHelper.openChatWithPackage(this@MainActivity, cleanPhone, cleanMsg, pkg)) {
+                        Toast.makeText(this@MainActivity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    val installed = WhatsAppHelper.getInstalledApps(this@MainActivity)
+                    if (installed.isEmpty()) {
+                        Toast.makeText(this@MainActivity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+                    } else {
+                        WhatsAppHelper.showWhatsAppChooser(this@MainActivity) { chosenPkg ->
+                            WhatsAppHelper.openChatWithPackage(this@MainActivity, cleanPhone, cleanMsg, chosenPkg)
+                        }
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun startWhatsAppCampaign(targetsJson: String?, pkgOverride: String?) {
+            val payload = targetsJson?.trim().orEmpty()
+            if (payload.isEmpty()) return
+            mainHandler.post {
+                startMobileWhatsAppQueue(payload, pkgOverride)
             }
         }
     }

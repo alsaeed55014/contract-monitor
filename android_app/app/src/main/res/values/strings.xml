@@ -64,4 +64,16 @@
     <string name="apk_update_banner_btn">تنزيل</string>
     <string name="cd_scroll_top">الانتقال لأعلى الصفحة</string>
     <string name="cd_scroll_bottom">الانتقال لأسفل الصفحة</string>
+
+    <!-- Native Mobile WhatsApp Link & Campaign Sender -->
+    <string name="wa_chooser_title">اختر تطبيق الواتساب للربط 📱</string>
+    <string name="wa_app_regular">🟢 واتساب العادي (WhatsApp)</string>
+    <string name="wa_app_business">💼 واتساب للأعمال (WhatsApp Business)</string>
+    <string name="wa_campaign_progress">📤 حملة واتساب: %1$d / %2$d</string>
+    <string name="wa_campaign_send_now">💬 إرسال عبر واتساب</string>
+    <string name="wa_campaign_send_next">💬 إرسال للتالي (%1$d/%2$d)</string>
+    <string name="wa_campaign_skip">⏭️ تخطي</string>
+    <string name="wa_campaign_switch">تبديل</string>
+    <string name="wa_campaign_done">🎉 اكتمل إرسال جميع الرسائل (%1$d) عبر واتساب!</string>
+    <string name="wa_linked_toast">✅ تم الربط بـ %1$s</string>
 </resources>

@@ -16,6 +16,7 @@ object SessionStore {
     private const val KEY_LAST_WEB_VERSION = "last_web_app_version"
     private const val KEY_PENDING_WEB_UPDATE_SUMMARY = "pending_web_update_summary"
     private const val KEY_LAST_NOTIFIED_APK_CODE = "last_notified_apk_code"
+    private const val KEY_SELECTED_WA_PKG = "selected_whatsapp_pkg"
 
     @Volatile
     var isMainActivityForeground: Boolean = false
@@ -145,5 +146,18 @@ object SessionStore {
 
     fun setLastNotifiedApkCode(context: Context, versionCode: Int) {
         prefs(context).edit().putInt(KEY_LAST_NOTIFIED_APK_CODE, versionCode).apply()
+    }
+
+    fun getSelectedWhatsAppPkg(context: Context): String? =
+        prefs(context).getString(KEY_SELECTED_WA_PKG, null)?.takeIf { it.isNotBlank() }
+
+    fun setSelectedWhatsAppPkg(context: Context, pkg: String?) {
+        val editor = prefs(context).edit()
+        if (pkg.isNullOrBlank()) {
+            editor.remove(KEY_SELECTED_WA_PKG)
+        } else {
+            editor.putString(KEY_SELECTED_WA_PKG, pkg.trim())
+        }
+        editor.apply()
     }
 }

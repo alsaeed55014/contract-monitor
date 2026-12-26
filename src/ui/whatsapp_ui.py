@@ -727,6 +727,176 @@ def _adopt_wa_worker_targets(targets):
     st.session_state.wa_idx = 0
     st.session_state.wa_running = False
 
+def _emit_mobile_wa_bridge(js_body: str) -> None:
+    """Invoke Android WebView WhatsApp bridge safely (harmless no-op on desktop browsers)."""
+    nonce = int(time.time() * 1000)
+    st.html(
+        f"""<script>
+/* wa_mob_{nonce} */
+(function() {{
+    try {{
+        var br = window.AndroidBridge || (window.parent && window.parent.AndroidBridge) || (window.top && window.top.AndroidBridge);
+        if (!br) return;
+        {js_body}
+    }} catch(e) {{}}
+}})();
+</script>""",
+        unsafe_allow_javascript=True,
+    )
+
+
+def _render_mobile_wa_connection_panel(is_ar: bool, key_prefix: str) -> str:
+    """Auto-link mobile WhatsApp when running inside the Android app.
+    - 1 WhatsApp installed -> auto-connects immediately without QR code.
+    - 2 WhatsApps installed (WhatsApp + WhatsApp Business) -> lets user choose which one to bind.
+    Returns the active Android package name ('com.whatsapp', 'com.whatsapp.w4b', or '').
+    """
+    installed_codes = st.session_state.get("_mobile_wa_apps")
+    if installed_codes is None:
+        installed_codes = ["wa", "w4b"]  # Safe fallback if opened before query param sync
+
+    has_wa = "wa" in installed_codes
+    has_w4b = "w4b" in installed_codes
+
+    saved_pkg = str(st.session_state.get("_mobile_wa_pkg", "") or "").strip()
+
+    # Auto-link when exactly 1 WhatsApp is installed
+    if has_wa and not has_w4b:
+        selected_pkg = "com.whatsapp"
+        st.session_state["_mobile_wa_pkg"] = selected_pkg
+        app_label = "🟢 واتساب العادي (WhatsApp)" if is_ar else "🟢 WhatsApp Messenger"
+        st.markdown(
+            f"""
+            <div style="background: linear-gradient(135deg, rgba(37,211,102,0.14), rgba(18,140,126,0.10));
+                        border: 1.5px solid #25D366; border-radius: 14px; padding: 14px 16px; margin: 10px 0;">
+                <div style="color: #25D366; font-weight: 800; font-size: 1.02rem;">
+                    ✅ {'مربوط تلقائياً بواتساب الجوال' if is_ar else 'Automatically Linked to Mobile WhatsApp'}
+                </div>
+                <div style="color: #F4F4F4; font-size: 0.92rem; margin-top: 4px;">
+                    📱 <b>{app_label}</b> — {'جاهز للإرسال المباشر بدون باركود' if is_ar else 'Ready for instant sending without QR code'}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return selected_pkg
+
+    if has_w4b and not has_wa:
+        selected_pkg = "com.whatsapp.w4b"
+        st.session_state["_mobile_wa_pkg"] = selected_pkg
+        app_label = "💼 واتساب للأعمال (WhatsApp Business)" if is_ar else "💼 WhatsApp Business"
+        st.markdown(
+            f"""
+            <div style="background: linear-gradient(135deg, rgba(37,211,102,0.14), rgba(18,140,126,0.10));
+                        border: 1.5px solid #25D366; border-radius: 14px; padding: 14px 16px; margin: 10px 0;">
+                <div style="color: #25D366; font-weight: 800; font-size: 1.02rem;">
+                    ✅ {'مربوط تلقائياً بواتساب الجوال' if is_ar else 'Automatically Linked to Mobile WhatsApp'}
+                </div>
+                <div style="color: #F4F4F4; font-size: 0.92rem; margin-top: 4px;">
+                    📱 <b>{app_label}</b> — {'جاهز للإرسال المباشر بدون باركود' if is_ar else 'Ready for instant sending without QR code'}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return selected_pkg
+
+    # Both WhatsApp & WhatsApp Business are installed (or fallback chooser) -> let user pick!
+    opt_wa = "🟢 واتساب العادي (WhatsApp)" if is_ar else "🟢 WhatsApp Messenger"
+    opt_w4b = "💼 واتساب للأعمال (WhatsApp Business)" if is_ar else "💼 WhatsApp Business"
+    opt_ask = "🔀 اسألني في كل مرة" if is_ar else "🔀 Ask Every Time"
+    options = [opt_wa, opt_w4b, opt_ask]
+
+    if saved_pkg == "com.whatsapp.w4b":
+        default_idx = 1
+    elif saved_pkg == "com.whatsapp":
+        default_idx = 0
+    else:
+        default_idx = 0
+
+    st.markdown(
+        f"""
+        <div style="background: linear-gradient(135deg, rgba(37,211,102,0.12), rgba(212,175,55,0.10));
+                    border: 1.5px solid #D4AF37; border-radius: 14px; padding: 12px 16px; margin: 10px 0;">
+            <div style="color: #F2D57E; font-weight: 800; font-size: 1.0rem;">
+                📱 {'تم اكتشاف أكثر من واتساب على جوالك — اختر الواتساب للربط' if is_ar else 'Multiple WhatsApp Apps Detected — Choose Which One to Link'}
+            </div>
+            <div style="color: #CCCCCC; font-size: 0.84rem; margin-top: 4px;">
+                {'يتم حفظ اختيارك تلقائياً ويُفتح التطبيق المختار مباشرة عند الإرسال بدون باركود.' if is_ar else 'Your selection is saved automatically and opens directly on send without QR scanning.'}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    choice = st.radio(
+        "اختر تطبيق الواتساب" if is_ar else "Select WhatsApp App",
+        options,
+        index=default_idx,
+        horizontal=True,
+        key=f"mob_wa_app_choice_{key_prefix}",
+        label_visibility="collapsed",
+    )
+
+    if choice == opt_wa:
+        selected_pkg = "com.whatsapp"
+    elif choice == opt_w4b:
+        selected_pkg = "com.whatsapp.w4b"
+    else:
+        selected_pkg = ""
+
+    if selected_pkg != st.session_state.get("_mobile_wa_pkg_synced"):
+        st.session_state["_mobile_wa_pkg"] = selected_pkg
+        st.session_state["_mobile_wa_pkg_synced"] = selected_pkg
+        _emit_mobile_wa_bridge(
+            f"if (br.setSelectedWhatsAppPkg) br.setSelectedWhatsAppPkg({json.dumps(selected_pkg)});"
+        )
+
+    return selected_pkg
+
+
+def _dispatch_mobile_wa_campaign(queue_items, selected_pkg: str, is_ar: bool, section_key: str) -> None:
+    """Send the prepared recipient queue directly to Android's native WhatsApp Campaign Bar."""
+    if not queue_items:
+        st.warning("⚠️ " + ("لا توجد أرقام جاهزة للإرسال." if is_ar else "No valid targets to send."))
+        return
+    payload_json = json.dumps(queue_items, ensure_ascii=False)
+    _emit_mobile_wa_bridge(
+        f"if (br.startWhatsAppCampaign) br.startWhatsAppCampaign({json.dumps(payload_json)}, {json.dumps(selected_pkg or '')});"
+    )
+    st.session_state[f"_mobile_wa_last_queue_{section_key}"] = queue_items
+    st.success(
+        f"🚀 {'تم تشغيل الإرسال عبر واتساب الجوال لعدد' if is_ar else 'Launched Mobile WhatsApp Sender for'} {len(queue_items)} "
+        f"{'مستلم — أرسل ثم اضغط رجوع للانتقال تلقائياً للتالي!' if is_ar else 'recipients — tap Send then Back to advance automatically!'}"
+    )
+
+
+def _render_mobile_quick_send_list(queue_items, selected_pkg: str, is_ar: bool, section_key: str) -> None:
+    """Render an optional 1-tap individual WhatsApp send list on mobile."""
+    if not queue_items:
+        return
+    with st.expander(
+        f"⚡ {'إرسال فردي سريع لأي رقم (ضغطة واحدة)' if is_ar else 'Quick 1-Tap Individual WhatsApp Send'} ({len(queue_items)})",
+        expanded=False,
+    ):
+        for idx, item in enumerate(queue_items[:30]):
+            qc1, qc2 = st.columns([2.2, 1])
+            with qc1:
+                st.markdown(f"**{idx + 1}. {item.get('name', 'عميل')}** · `{item.get('phone', '')}`")
+            with qc2:
+                if st.button(
+                    "💬 " + ("واتساب" if is_ar else "WhatsApp"),
+                    key=f"mob_qsend_{section_key}_{idx}",
+                    width="stretch",
+                ):
+                    _emit_mobile_wa_bridge(
+                        f"if (br.sendSingleWhatsApp) br.sendSingleWhatsApp("
+                        f"{json.dumps(item.get('phone', ''))}, "
+                        f"{json.dumps(item.get('message', ''))}, "
+                        f"{json.dumps(selected_pkg or '')});"
+                    )
+
+
 def render_whatsapp_page():
     from src.services.whatsapp_service import WhatsAppService, wa_session_id_for, parse_safety_pause
     from src.services.wa_worker_manager import WAWorkerManager
@@ -734,6 +904,7 @@ def render_whatsapp_page():
     lang = st.session_state.get('lang', 'ar')
     is_ar = lang == 'ar'
     is_cloud = "/mount/" in __file__
+    is_mobile_app = bool(st.session_state.get('_is_mobile_app', False))
 
     # ── تهيئة TranslationManager ──
     if 'tm' not in st.session_state:
@@ -913,76 +1084,81 @@ def render_whatsapp_page():
         st.markdown(f'### 🏢 {"واتساب ماركتنج للعملاء" if is_ar else "WhatsApp Marketing for Employers"}')
 
         # ──────────────────────────────────────────────────────────────
-        # 🔌 قسم الاتصال والباركود (نفس واتساب ماركتنج)
+        # 🔌 قسم الاتصال والباركود (على الجوال: ربط تلقائي بواتساب الهاتف بدون باركود!)
         # ──────────────────────────────────────────────────────────────
         st.markdown("---")
         st.markdown(f"#### 📡 {'حالة الاتصال' if is_ar else 'Connection Status'}")
 
-        status_emp = st.session_state.wa_service.get_status()
-        ec1, ec2, ec3 = st.columns([2, 1, 1])
-        with ec1:
-            if   status_emp == "Connected":     st.success(lbl['connected'])
-            elif status_emp == "Awaiting Login": st.warning(lbl['awaiting'])
-            elif status_emp == "Loading...":     st.info(lbl['loading'])
-            else:
-                st.error(lbl['stopped'])
-                if getattr(st.session_state.wa_service, 'last_error', ''):
-                    with st.expander("🔍 " + ("تفاصيل الخطأ" if is_ar else "Error Details"), expanded=True):
-                        st.code(st.session_state.wa_service.last_error, language=None)
-        with ec2:
-            if st.button(lbl['start_engine'], type="primary", width='stretch', key="emp_start_engine"):
-                with st.spinner(lbl['starting']):
-                    # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
-                    st.session_state.wa_service = ensure_wa_service()
-                    if hasattr(st.session_state.wa_service, 'close'):
-                        try: st.session_state.wa_service.close()
-                        except Exception: pass
-                    ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=False)
-                    try:
-                        track_current_action(
-                            "whatsapp_start_engine",
-                            summary_ar=f"{'تشغيل محرك الواتساب' if ok else 'فشل تشغيل محرك الواتساب'}: {msg}",
-                            summary_en=f"{'Started WhatsApp engine' if ok else 'Failed to start WhatsApp engine'}: {msg}",
-                            target="محرك الواتساب",
-                            details={"ok": bool(ok), "message": str(msg)[:200], "mode": "customers"},
-                            page_override="whatsapp_marketing",
-                        )
-                    except Exception:
-                        pass
-                    if ok:
-                        st.toast(f"✅ {msg}")
-                        st.rerun()
-                    else:
-                        st.error(f"❌ {msg}")
-        with ec3:
-            if st.button(lbl['full_reset'], width='stretch', key="emp_full_reset",
-                         help="سيتم مسح بيانات تسجيل الدخول بالكامل. ستحتاج لمسح الباركود مرة أخرى." if is_ar else "This will clear all login data. You'll need to scan the QR again."):
-                with st.spinner(lbl['resetting']):
-                    # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
-                    st.session_state.wa_service = ensure_wa_service()
-                    if hasattr(st.session_state.wa_service, 'close'):
-                        try: st.session_state.wa_service.close()
-                        except Exception: pass
-                    ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=True)
-                    try:
-                        track_current_action(
-                            "whatsapp_reset_engine",
-                            summary_ar=f"إعادة تهيئة محرك الواتساب (مسح بيانات الدخول): {msg}",
-                            summary_en=f"Reset WhatsApp engine (cleared login data): {msg}",
-                            target="محرك الواتساب",
-                            details={"ok": bool(ok), "message": str(msg)[:200], "mode": "customers"},
-                            page_override="whatsapp_marketing",
-                        )
-                    except Exception:
-                        pass
-                    if ok:
-                        st.toast(f"✅ {msg}")
-                        st.rerun()
-                    else:
-                        st.error(f"❌ {msg}")
+        if is_mobile_app:
+            emp_mobile_wa_pkg = _render_mobile_wa_connection_panel(is_ar, "emp")
+            status_emp = "Connected"
+        else:
+            emp_mobile_wa_pkg = ""
+            status_emp = st.session_state.wa_service.get_status()
+            ec1, ec2, ec3 = st.columns([2, 1, 1])
+            with ec1:
+                if   status_emp == "Connected":     st.success(lbl['connected'])
+                elif status_emp == "Awaiting Login": st.warning(lbl['awaiting'])
+                elif status_emp == "Loading...":     st.info(lbl['loading'])
+                else:
+                    st.error(lbl['stopped'])
+                    if getattr(st.session_state.wa_service, 'last_error', ''):
+                        with st.expander("🔍 " + ("تفاصيل الخطأ" if is_ar else "Error Details"), expanded=True):
+                            st.code(st.session_state.wa_service.last_error, language=None)
+            with ec2:
+                if st.button(lbl['start_engine'], type="primary", width='stretch', key="emp_start_engine"):
+                    with st.spinner(lbl['starting']):
+                        # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
+                        st.session_state.wa_service = ensure_wa_service()
+                        if hasattr(st.session_state.wa_service, 'close'):
+                            try: st.session_state.wa_service.close()
+                            except Exception: pass
+                        ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=False)
+                        try:
+                            track_current_action(
+                                "whatsapp_start_engine",
+                                summary_ar=f"{'تشغيل محرك الواتساب' if ok else 'فشل تشغيل محرك الواتساب'}: {msg}",
+                                summary_en=f"{'Started WhatsApp engine' if ok else 'Failed to start WhatsApp engine'}: {msg}",
+                                target="محرك الواتساب",
+                                details={"ok": bool(ok), "message": str(msg)[:200], "mode": "customers"},
+                                page_override="whatsapp_marketing",
+                            )
+                        except Exception:
+                            pass
+                        if ok:
+                            st.toast(f"✅ {msg}")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ {msg}")
+            with ec3:
+                if st.button(lbl['full_reset'], width='stretch', key="emp_full_reset",
+                             help="سيتم مسح بيانات تسجيل الدخول بالكامل. ستحتاج لمسح الباركود مرة أخرى." if is_ar else "This will clear all login data. You'll need to scan the QR again."):
+                    with st.spinner(lbl['resetting']):
+                        # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
+                        st.session_state.wa_service = ensure_wa_service()
+                        if hasattr(st.session_state.wa_service, 'close'):
+                            try: st.session_state.wa_service.close()
+                            except Exception: pass
+                        ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=True)
+                        try:
+                            track_current_action(
+                                "whatsapp_reset_engine",
+                                summary_ar=f"إعادة تهيئة محرك الواتساب (مسح بيانات الدخول): {msg}",
+                                summary_en=f"Reset WhatsApp engine (cleared login data): {msg}",
+                                target="محرك الواتساب",
+                                details={"ok": bool(ok), "message": str(msg)[:200], "mode": "customers"},
+                                page_override="whatsapp_marketing",
+                            )
+                        except Exception:
+                            pass
+                        if ok:
+                            st.toast(f"✅ {msg}")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ {msg}")
 
-        # ── QR Code ──
-        if (status_emp in ["Awaiting Login", "Loading..."]) and st.session_state.wa_service and st.session_state.wa_service.driver:
+        # ── QR Code (Desktop PC only) ──
+        if (not is_mobile_app) and (status_emp in ["Awaiting Login", "Loading..."]) and st.session_state.wa_service and st.session_state.wa_service.driver:
             scan_title = lbl.get('wa_scan_msg', "امسح الكود باستخدام الواتساب في جوالك" if is_ar else "Scan with WhatsApp on your phone")
             st.markdown(f'<div style="text-align:center; padding:10px 0;"><h4 style="color:#00FF88;">📱 {scan_title}</h4></div>', unsafe_allow_html=True)
             qr_b64 = st.session_state.wa_service.get_qr_hd()
@@ -1756,27 +1932,60 @@ def render_whatsapp_page():
                     att_label = f" ({len(st.session_state.wa_emp_saved_attachments)} مرفقات)" if has_attachments else ""
                     btn_send_label = f"📨 {'إرسال إلى' if is_ar else 'Send to'} {pending_count} {'عميل' if is_ar else 'clients'}{att_label}"
                     if st.button(btn_send_label, disabled=not ready_to_send, type="primary", width='stretch', key="btn_start_emp_send"):
-                        # فحص اتصال واتساب
-                        wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
-                        if wa_stat != "Connected":
-                            st.error("⚠️ " + ("يرجى تشغيل محرك واتساب والاتصال أولاً" if is_ar else "WhatsApp is not connected!"))
-                        else:
-                            st.session_state.wa_emp_running = True
-                            st.session_state.wa_emp_idx = 0
+                        if is_mobile_app:
+                            mob_emp_queue = []
+                            for cl in st.session_state.get('wa_emp_targets', []):
+                                if cl.get('is_sent', False):
+                                    continue
+                                cl_name = str(cl.get('name', 'عميل') or 'عميل').strip()
+                                cl_phone = str(cl.get('phone', '') or '').strip()
+                                if not cl_phone:
+                                    continue
+                                cl_msg = str(emp_message or '')
+                                cl_msg = cl_msg.replace("{Name}", cl_name).replace("{name}", cl_name).replace("{الاسم}", cl_name)
+                                mob_emp_queue.append({"name": cl_name, "phone": cl_phone, "message": cl_msg.strip()})
                             try:
-                                _att_n = len(st.session_state.get('wa_emp_saved_attachments', []) or [])
-                                _phones_prev = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in st.session_state.get('wa_emp_targets', []) if not t.get('is_sent', False)][:5]
                                 track_current_action(
                                     "whatsapp_send",
-                                    summary_ar=f"بدء إرسال واتساب للعملاء: {pending_count} عميل" + (f" — مع {_att_n} مرفق" if _att_n else "") + (f" — الرسالة: {str(emp_message or '')[:150]}" if str(emp_message or '').strip() else ""),
-                                    summary_en=f"Started WhatsApp customer campaign: {pending_count} clients" + (f" — with {_att_n} attachment(s)" if _att_n else "") + (f" — message: {str(emp_message or '')[:150]}" if str(emp_message or '').strip() else ""),
-                                    target=f"{pending_count} عميل",
-                                    details={"mode": "customers", "pending": pending_count, "total": len(st.session_state.get('wa_emp_targets', [])), "attachments": _att_n, "message_preview": str(emp_message or '')[:200], "sample": _phones_prev},
+                                    summary_ar=f"بدء إرسال واتساب الجوال للعملاء: {len(mob_emp_queue)} عميل",
+                                    summary_en=f"Started mobile WhatsApp customer campaign: {len(mob_emp_queue)} clients",
+                                    target=f"{len(mob_emp_queue)} عميل",
+                                    details={"mode": "customers_mobile", "pending": len(mob_emp_queue), "pkg": emp_mobile_wa_pkg},
                                     page_override="whatsapp_marketing",
                                 )
                             except Exception:
                                 pass
-                            st.rerun()
+                            _dispatch_mobile_wa_campaign(mob_emp_queue, emp_mobile_wa_pkg, is_ar, "emp")
+                        else:
+                            # فحص اتصال واتساب
+                            wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
+                            if wa_stat != "Connected":
+                                st.error("⚠️ " + ("يرجى تشغيل محرك واتساب والاتصال أولاً" if is_ar else "WhatsApp is not connected!"))
+                            else:
+                                st.session_state.wa_emp_running = True
+                                st.session_state.wa_emp_idx = 0
+                                try:
+                                    _att_n = len(st.session_state.get('wa_emp_saved_attachments', []) or [])
+                                    _phones_prev = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in st.session_state.get('wa_emp_targets', []) if not t.get('is_sent', False)][:5]
+                                    track_current_action(
+                                        "whatsapp_send",
+                                        summary_ar=f"بدء إرسال واتساب للعملاء: {pending_count} عميل" + (f" — مع {_att_n} مرفق" if _att_n else "") + (f" — الرسالة: {str(emp_message or '')[:150]}" if str(emp_message or '').strip() else ""),
+                                        summary_en=f"Started WhatsApp customer campaign: {pending_count} clients" + (f" — with {_att_n} attachment(s)" if _att_n else "") + (f" — message: {str(emp_message or '')[:150]}" if str(emp_message or '').strip() else ""),
+                                        target=f"{pending_count} عميل",
+                                        details={"mode": "customers", "pending": pending_count, "total": len(st.session_state.get('wa_emp_targets', [])), "attachments": _att_n, "message_preview": str(emp_message or '')[:200], "sample": _phones_prev},
+                                        page_override="whatsapp_marketing",
+                                    )
+                                except Exception:
+                                    pass
+                                st.rerun()
+
+            if is_mobile_app and st.session_state.get("_mobile_wa_last_queue_emp"):
+                _render_mobile_quick_send_list(
+                    st.session_state.get("_mobile_wa_last_queue_emp", []),
+                    emp_mobile_wa_pkg,
+                    is_ar,
+                    "emp",
+                )
 
             # ══════════════════════════════════════════════════════════
             # 🚀 حلقة الإرسال المباشرة لواتساب للعملاء (مع دعم المرفقات والأمان)
@@ -2023,70 +2232,75 @@ def render_whatsapp_page():
 
 
     # === Original WhatsApp Marketing (2026) ===
-    # 1. Connection Status
-    status = st.session_state.wa_service.get_status()
-    c1, c2, c3 = st.columns([2, 1, 1])
-    with c1:
-        if status == "Connected": st.success(lbl['connected'])
-        elif status == "Awaiting Login": st.warning(lbl['awaiting'])
-        elif status == "Loading...": st.info(lbl['loading'])
-        else:
-            st.error(lbl['stopped'])
-            if getattr(st.session_state.wa_service, 'last_error', ''):
-                with st.expander("🔍 تفاصيل الخطأ التقني | Error Details", expanded=True):
-                    st.code(st.session_state.wa_service.last_error, language=None)
-                    st.info("💡 نصيحة: تأكد من إغلاق أي متصفح كروم مفتوح في الخلفية وحاول مرة أخرى." if is_ar else "💡 Tip: Make sure to close any background Chrome processes and try again.")
-    with c2:
-        if st.button(lbl['start_engine'], type="primary", width='stretch'):
-            with st.spinner(lbl['starting']):
-                # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
-                st.session_state.wa_service = ensure_wa_service()
-                if hasattr(st.session_state.wa_service, 'close'):
-                    try: st.session_state.wa_service.close()
-                    except Exception: pass
-                ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=False)
-                try:
-                    track_current_action(
-                        "whatsapp_start_engine",
-                        summary_ar=f"{'تشغيل محرك الواتساب' if ok else 'فشل تشغيل محرك الواتساب'}: {msg}",
-                        summary_en=f"{'Started WhatsApp engine' if ok else 'Failed to start WhatsApp engine'}: {msg}",
-                        target="محرك الواتساب",
-                        details={"ok": bool(ok), "message": str(msg)[:200], "mode": "marketing"},
-                        page_override="whatsapp_marketing",
-                    )
-                except Exception:
-                    pass
-                if ok:
-                    st.toast(f"✅ {msg}")
-                    st.rerun()
-                else:
-                    st.error(f"❌ {msg}")
-    with c3:
-        help_msg = "سيتم مسح بيانات تسجيل الدخول بالكامل. ستحتاج لمسح الباركود مرة أخرى." if is_ar else "This will clear all login data. You will need to scan the QR code again."
-        if st.button(lbl['full_reset'], width='stretch', help=help_msg):
-            with st.spinner(lbl['resetting']):
-                # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
-                st.session_state.wa_service = ensure_wa_service()
-                if hasattr(st.session_state.wa_service, 'close'):
-                    try: st.session_state.wa_service.close()
-                    except Exception: pass
-                ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=True)
-                try:
-                    track_current_action(
-                        "whatsapp_reset_engine",
-                        summary_ar=f"إعادة تهيئة محرك الواتساب (مسح بيانات الدخول): {msg}",
-                        summary_en=f"Reset WhatsApp engine (cleared login data): {msg}",
-                        target="محرك الواتساب",
-                        details={"ok": bool(ok), "message": str(msg)[:200], "mode": "marketing"},
-                        page_override="whatsapp_marketing",
-                    )
-                except Exception:
-                    pass
-                if ok:
-                    st.toast(f"✅ {msg}")
-                    st.rerun()
-                else:
-                    st.error(f"❌ {msg}")
+    # 1. Connection Status (On Android Mobile App: auto-linked directly to phone's WhatsApp without QR!)
+    if is_mobile_app:
+        mkt_mobile_wa_pkg = _render_mobile_wa_connection_panel(is_ar, "mkt")
+        status = "Connected"
+    else:
+        mkt_mobile_wa_pkg = ""
+        status = st.session_state.wa_service.get_status()
+        c1, c2, c3 = st.columns([2, 1, 1])
+        with c1:
+            if status == "Connected": st.success(lbl['connected'])
+            elif status == "Awaiting Login": st.warning(lbl['awaiting'])
+            elif status == "Loading...": st.info(lbl['loading'])
+            else:
+                st.error(lbl['stopped'])
+                if getattr(st.session_state.wa_service, 'last_error', ''):
+                    with st.expander("🔍 تفاصيل الخطأ التقني | Error Details", expanded=True):
+                        st.code(st.session_state.wa_service.last_error, language=None)
+                        st.info("💡 نصيحة: تأكد من إغلاق أي متصفح كروم مفتوح في الخلفية وحاول مرة أخرى." if is_ar else "💡 Tip: Make sure to close any background Chrome processes and try again.")
+        with c2:
+            if st.button(lbl['start_engine'], type="primary", width='stretch'):
+                with st.spinner(lbl['starting']):
+                    # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
+                    st.session_state.wa_service = ensure_wa_service()
+                    if hasattr(st.session_state.wa_service, 'close'):
+                        try: st.session_state.wa_service.close()
+                        except Exception: pass
+                    ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=False)
+                    try:
+                        track_current_action(
+                            "whatsapp_start_engine",
+                            summary_ar=f"{'تشغيل محرك الواتساب' if ok else 'فشل تشغيل محرك الواتساب'}: {msg}",
+                            summary_en=f"{'Started WhatsApp engine' if ok else 'Failed to start WhatsApp engine'}: {msg}",
+                            target="محرك الواتساب",
+                            details={"ok": bool(ok), "message": str(msg)[:200], "mode": "marketing"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
+                    if ok:
+                        st.toast(f"✅ {msg}")
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg}")
+        with c3:
+            help_msg = "سيتم مسح بيانات تسجيل الدخول بالكامل. ستحتاج لمسح الباركود مرة أخرى." if is_ar else "This will clear all login data. You will need to scan the QR code again."
+            if st.button(lbl['full_reset'], width='stretch', help=help_msg):
+                with st.spinner(lbl['resetting']):
+                    # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
+                    st.session_state.wa_service = ensure_wa_service()
+                    if hasattr(st.session_state.wa_service, 'close'):
+                        try: st.session_state.wa_service.close()
+                        except Exception: pass
+                    ok, msg = st.session_state.wa_service.start_driver(headless=True, force_clean=True)
+                    try:
+                        track_current_action(
+                            "whatsapp_reset_engine",
+                            summary_ar=f"إعادة تهيئة محرك الواتساب (مسح بيانات الدخول): {msg}",
+                            summary_en=f"Reset WhatsApp engine (cleared login data): {msg}",
+                            target="محرك الواتساب",
+                            details={"ok": bool(ok), "message": str(msg)[:200], "mode": "marketing"},
+                            page_override="whatsapp_marketing",
+                        )
+                    except Exception:
+                        pass
+                    if ok:
+                        st.toast(f"✅ {msg}")
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg}")
 
     # 2. QR CODE SECTION
     if (status in ["Awaiting Login", "Loading..."]) and st.session_state.wa_service and st.session_state.wa_service.driver:
@@ -3437,83 +3651,130 @@ HR Manager"""
                     st.button(lbl['sent_done'], disabled=True, width='stretch')
                 else:
                     if st.button(lbl['send'].format(len(final_targets)), disabled=not ready, width='stretch', type="primary", key="wa_send_btn"):
-                        # Check WhatsApp connection
-                        wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
-                        if wa_stat != "Connected":
-                            st.error("⚠️ " + ("يرجى تشغيل محرك واتساب ومسح الباركود أولاً للاتصال" if is_ar else "Please start WhatsApp engine and scan QR first to connect"))
-                        else:
-                            # تحديد المرفقات: أولوية لمرفقات بحث قاعدة العمال إذا كان الإرسال منها
-                            wdb_attachments = st.session_state.get('wa_worker_db_attachments', []) or []
-                            is_from_wdb = st.session_state.get('wa_from_worker_db', False) or any(t.get('source') == 'worker_db' for t in final_targets)
-
-                            temp_paths = []
-                            attachment_info = ""
-                            if is_from_wdb and wdb_attachments:
-                                # استخدام مرفقات بحث العمال مباشرة (محفوظة كمسارات ملفات)
-                                temp_paths = [p for p in wdb_attachments if p and os.path.exists(p)]
-                                st.session_state.wa_temp_paths = temp_paths
-                                st.session_state.wa_temp_path = None
-                                # استخراج تفاصيل الأنواع لتأكيد الإرسال
-                                _cnt_img = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'])
-                                _cnt_vid = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.mp4', '.mov', '.avi', '.mkv', '.3gp', '.webm'])
-                                _cnt_aud = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.mp3', '.wav', '.m4a', '.ogg', '.aac'])
-                                _cnt_doc = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.pdf', '.doc', '.docx', '.txt', '.xls', '.xlsx', '.csv'])
-                                _parts = []
-                                if _cnt_img: _parts.append(f"{_cnt_img} صور" if is_ar else f"{_cnt_img} image(s)")
-                                if _cnt_vid: _parts.append(f"{_cnt_vid} فيديو" if is_ar else f"{_cnt_vid} video(s)")
-                                if _cnt_aud: _parts.append(f"{_cnt_aud} صوت" if is_ar else f"{_cnt_aud} audio")
-                                if _cnt_doc: _parts.append(f"{_cnt_doc} PDF/مستند" if is_ar else f"{_cnt_doc} doc(s)")
-                                _types_desc = f" ({' · '.join(_parts)})" if _parts else ""
-                                attachment_info = f"📎 {'تم تجهيز' if is_ar else 'Loaded'} {len(temp_paths)} {'مرفق' if is_ar else 'attachment(s)'}{_types_desc}"
-                                print(f"[{time.strftime('%H:%M:%S')}] 📎 WDB_ATTACHMENTS: Found {len(temp_paths)} valid attachment paths for worker DB send: {_types_desc}")
-                            elif attachment:
-                                import tempfile
-                                suffix = os.path.splitext(attachment.name)[1]
-                                base_no_dot = os.path.join(os.getcwd(), "whatsapp_session")
-                                base_with_dot = os.path.join(os.getcwd(), ".whatsapp_session")
-                                temp_dir = base_no_dot if os.path.exists(base_no_dot) else (base_with_dot if os.path.exists(base_with_dot) else base_no_dot)
-                                os.makedirs(temp_dir, exist_ok=True)
+                        if is_mobile_app:
+                            mob_mkt_queue = []
+                            _live_smart = get_live_smart_templates() if st.session_state.get('wa_smart_mode', False) else None
+                            _custom_job = st.session_state.get('wa_custom_job_val', '')
+                            _wa_msgs = [m for m in st.session_state.get('wa_messages', [""]) if str(m).strip()] or [""]
+                            for m_idx, trg in enumerate(final_targets):
+                                _p = str(trg.get('phone', '') or '').strip()
+                                _n = str(trg.get('name', 'Client') or 'Client').strip()
+                                _v = str(trg.get('cv', '') or '').strip()
+                                if not _p:
+                                    continue
+                                if st.session_state.get('wa_smart_mode', False):
+                                    _final_m = generate_smart_message(_n, _v, custom_job=_custom_job, templates=_live_smart)
+                                else:
+                                    _tpl = _wa_msgs[(m_idx // max(1, int(msg_switch_threshold))) % len(_wa_msgs)]
+                                    _final_m = _tpl
+                                    for _k, _val_k in trg.items():
+                                        _final_m = _final_m.replace("{" + str(_k) + "}", str(_val_k))
+                                    _final_m = _final_m.replace("{Name}", _n).replace("{name}", _n).replace("{الاسم}", _n)
+                                    _final_m = _final_m.replace("{CV}", _v).replace("{cv}", _v).replace("{السيرة}", _v)
+                                    _final_m = re.sub(r'\n{3,}', '\n\n', _final_m).strip()
                                 try:
-                                    t_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=temp_dir)
-                                    t_file.write(attachment.getvalue())
-                                    t_file.close()
-                                    temp_paths = [t_file.name]
-                                    st.session_state.wa_temp_paths = temp_paths
-                                    st.session_state.wa_temp_path = t_file.name
-                                    attachment_info = f"📎 {'مع' if is_ar else 'With'} 1 {'مرفق' if is_ar else 'attachment'}"
-                                    print(f"[{time.strftime('%H:%M:%S')}] 📎 SINGLE_ATTACHMENT: Saved {t_file.name}")
-                                except Exception as att_err:
-                                    st.error(f"❌ {'فشل حفظ الملف المرفق: ' if is_ar else 'Failed to save attachment: '}{str(att_err)}")
-                                    temp_paths = []
-                                    st.session_state.wa_temp_paths = []
-                                    st.session_state.wa_temp_path = None
-                            else:
-                                # 🛡️ تنظيف المسارات القديمة إذا لم يوجد مرفق
-                                st.session_state.wa_temp_path = None
-                                st.session_state.wa_temp_paths = []
-
-                            # عرض رسالة تأكيد للمستخدم قبل بدء الإرسال
-                            if attachment_info:
-                                st.info(attachment_info + " " + ("سوف تُرسل مع كل رسالة" if is_ar else "will be sent with each message"))
-
-                            st.session_state.wa_running = True
-                            st.session_state.wa_idx = 0
-                            st.session_state.wa_done = False
-                            st.session_state.wa_sent_fingerprint = current_fp
+                                    _final_m = _fix_whatsapp_direction(_final_m)
+                                except Exception:
+                                    pass
+                                mob_mkt_queue.append({"name": _n, "phone": _p, "message": _final_m})
                             try:
-                                _mk_att_n = len(temp_paths)
-                                _mk_sample = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in final_targets[:5]]
                                 track_current_action(
                                     "whatsapp_send",
-                                    summary_ar=f"بدء إرسال حملة واتساب (ماركتنج): {len(final_targets)} عميل" + (f" — مع {_mk_att_n} مرفق" if _mk_att_n else ""),
-                                    summary_en=f"Started WhatsApp marketing campaign: {len(final_targets)} clients" + (f" — with {_mk_att_n} attachment(s)" if _mk_att_n else ""),
-                                    target=f"{len(final_targets)} عميل",
-                                    details={"mode": "marketing", "total": len(final_targets), "attachments": _mk_att_n, "smart_mode": bool(st.session_state.get('wa_smart_mode', False)), "sample": _mk_sample},
+                                    summary_ar=f"بدء إرسال حملة واتساب الجوال (ماركتنج): {len(mob_mkt_queue)} مستلم",
+                                    summary_en=f"Started mobile WhatsApp marketing campaign: {len(mob_mkt_queue)} targets",
+                                    target=f"{len(mob_mkt_queue)} مستلم",
+                                    details={"mode": "marketing_mobile", "total": len(mob_mkt_queue), "pkg": mkt_mobile_wa_pkg},
                                     page_override="whatsapp_marketing",
                                 )
                             except Exception:
                                 pass
-                            st.rerun()
+                            _dispatch_mobile_wa_campaign(mob_mkt_queue, mkt_mobile_wa_pkg, is_ar, "mkt")
+                        else:
+                            # Check WhatsApp connection
+                            wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
+                            if wa_stat != "Connected":
+                                st.error("⚠️ " + ("يرجى تشغيل محرك واتساب ومسح الباركود أولاً للاتصال" if is_ar else "Please start WhatsApp engine and scan QR first to connect"))
+                            else:
+                                # تحديد المرفقات: أولوية لمرفقات بحث قاعدة العمال إذا كان الإرسال منها
+                                wdb_attachments = st.session_state.get('wa_worker_db_attachments', []) or []
+                                is_from_wdb = st.session_state.get('wa_from_worker_db', False) or any(t.get('source') == 'worker_db' for t in final_targets)
+
+                                temp_paths = []
+                                attachment_info = ""
+                                if is_from_wdb and wdb_attachments:
+                                    # استخدام مرفقات بحث العمال مباشرة (محفوظة كمسارات ملفات)
+                                    temp_paths = [p for p in wdb_attachments if p and os.path.exists(p)]
+                                    st.session_state.wa_temp_paths = temp_paths
+                                    st.session_state.wa_temp_path = None
+                                    # استخراج تفاصيل الأنواع لتأكيد الإرسال
+                                    _cnt_img = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'])
+                                    _cnt_vid = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.mp4', '.mov', '.avi', '.mkv', '.3gp', '.webm'])
+                                    _cnt_aud = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.mp3', '.wav', '.m4a', '.ogg', '.aac'])
+                                    _cnt_doc = sum(1 for _tp in temp_paths if os.path.splitext(_tp)[1].lower() in ['.pdf', '.doc', '.docx', '.txt', '.xls', '.xlsx', '.csv'])
+                                    _parts = []
+                                    if _cnt_img: _parts.append(f"{_cnt_img} صور" if is_ar else f"{_cnt_img} image(s)")
+                                    if _cnt_vid: _parts.append(f"{_cnt_vid} فيديو" if is_ar else f"{_cnt_vid} video(s)")
+                                    if _cnt_aud: _parts.append(f"{_cnt_aud} صوت" if is_ar else f"{_cnt_aud} audio")
+                                    if _cnt_doc: _parts.append(f"{_cnt_doc} PDF/مستند" if is_ar else f"{_cnt_doc} doc(s)")
+                                    _types_desc = f" ({' · '.join(_parts)})" if _parts else ""
+                                    attachment_info = f"📎 {'تم تجهيز' if is_ar else 'Loaded'} {len(temp_paths)} {'مرفق' if is_ar else 'attachment(s)'}{_types_desc}"
+                                    print(f"[{time.strftime('%H:%M:%S')}] 📎 WDB_ATTACHMENTS: Found {len(temp_paths)} valid attachment paths for worker DB send: {_types_desc}")
+                                elif attachment:
+                                    import tempfile
+                                    suffix = os.path.splitext(attachment.name)[1]
+                                    base_no_dot = os.path.join(os.getcwd(), "whatsapp_session")
+                                    base_with_dot = os.path.join(os.getcwd(), ".whatsapp_session")
+                                    temp_dir = base_no_dot if os.path.exists(base_no_dot) else (base_with_dot if os.path.exists(base_with_dot) else base_no_dot)
+                                    os.makedirs(temp_dir, exist_ok=True)
+                                    try:
+                                        t_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=temp_dir)
+                                        t_file.write(attachment.getvalue())
+                                        t_file.close()
+                                        temp_paths = [t_file.name]
+                                        st.session_state.wa_temp_paths = temp_paths
+                                        st.session_state.wa_temp_path = t_file.name
+                                        attachment_info = f"📎 {'مع' if is_ar else 'With'} 1 {'مرفق' if is_ar else 'attachment'}"
+                                        print(f"[{time.strftime('%H:%M:%S')}] 📎 SINGLE_ATTACHMENT: Saved {t_file.name}")
+                                    except Exception as att_err:
+                                        st.error(f"❌ {'فشل حفظ الملف المرفق: ' if is_ar else 'Failed to save attachment: '}{str(att_err)}")
+                                        temp_paths = []
+                                        st.session_state.wa_temp_paths = []
+                                        st.session_state.wa_temp_path = None
+                                else:
+                                    # 🛡️ تنظيف المسارات القديمة إذا لم يوجد مرفق
+                                    st.session_state.wa_temp_path = None
+                                    st.session_state.wa_temp_paths = []
+
+                                # عرض رسالة تأكيد للمستخدم قبل بدء الإرسال
+                                if attachment_info:
+                                    st.info(attachment_info + " " + ("سوف تُرسل مع كل رسالة" if is_ar else "will be sent with each message"))
+
+                                st.session_state.wa_running = True
+                                st.session_state.wa_idx = 0
+                                st.session_state.wa_done = False
+                                st.session_state.wa_sent_fingerprint = current_fp
+                                try:
+                                    _mk_att_n = len(temp_paths)
+                                    _mk_sample = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in final_targets[:5]]
+                                    track_current_action(
+                                        "whatsapp_send",
+                                        summary_ar=f"بدء إرسال حملة واتساب (ماركتنج): {len(final_targets)} عميل" + (f" — مع {_mk_att_n} مرفق" if _mk_att_n else ""),
+                                        summary_en=f"Started WhatsApp marketing campaign: {len(final_targets)} clients" + (f" — with {_mk_att_n} attachment(s)" if _mk_att_n else ""),
+                                        target=f"{len(final_targets)} عميل",
+                                        details={"mode": "marketing", "total": len(final_targets), "attachments": _mk_att_n, "smart_mode": bool(st.session_state.get('wa_smart_mode', False)), "sample": _mk_sample},
+                                        page_override="whatsapp_marketing",
+                                    )
+                                except Exception:
+                                    pass
+                                st.rerun()
+
+        if is_mobile_app and st.session_state.get("_mobile_wa_last_queue_mkt"):
+            _render_mobile_quick_send_list(
+                st.session_state.get("_mobile_wa_last_queue_mkt", []),
+                mkt_mobile_wa_pkg,
+                is_ar,
+                "mkt",
+            )
 
 
         # ══════════════════════════════════════════════════════════

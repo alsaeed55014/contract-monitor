@@ -2775,6 +2775,13 @@ if 'force_logout_inactive' not in st.session_state:
 query_params = st.query_params
 if query_params.get('mobile_app') == '1':
     st.session_state['_is_mobile_app'] = True
+if query_params.get('wa_apps'):
+    _wa_apps_raw = str(query_params.get('wa_apps', '')).strip()
+    st.session_state['_mobile_wa_apps'] = [
+        a.strip() for a in _wa_apps_raw.split(',') if a.strip() and a.strip() != 'none'
+    ]
+if query_params.get('wa_pkg'):
+    st.session_state['_mobile_wa_pkg'] = str(query_params.get('wa_pkg', '')).strip()
 
 if query_params.get('logout') == 'inactive' and not st.session_state.get('_is_mobile_app'):
     st.session_state.user = None
