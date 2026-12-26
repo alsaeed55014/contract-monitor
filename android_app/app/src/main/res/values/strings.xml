@@ -31,4 +31,21 @@
     <string name="file_chooser_title">اختر ملف السيرة الذاتية أو المستند</string>
     <string name="permission_storage_denied">يرجى السماح بصلاحية التخزين لحفظ الملفات</string>
     <string name="connection_restored">عاد الاتصال بالإنترنت • جاري التحديث...</string>
+
+    <!-- Live Alerts & Persistent Background Service -->
+    <string name="alerts_channel_name">تنبيهات العمال والطلبات • Live Alerts</string>
+    <string name="alerts_channel_desc">إشعارات فورية بصوت تنبيه عند تسجيل عامل جديد أو طلب عميل جديد</string>
+    <string name="monitor_channel_name">خدمة استقبال الإشعارات • Alert Service</string>
+    <string name="monitor_channel_desc">تبقي الاتصال نشطاً في الخلفية لاستقبال الإشعارات وسماع الصوت في أي وقت</string>
+    <string name="monitor_service_title">Philippine Labor Supply</string>
+    <string name="monitor_service_text">متصل لاستقبال الإشعارات الفورية • Active for live alerts</string>
+    <string name="test_alert_title">🔔 تجربة صوت الإشعارات</string>
+    <string name="test_alert_body">الإشعارات الصوتية مفعّلة وتعمل بنجاح على هذا الهاتف ✅</string>
+    <string name="revoked_title">⚠️ تم تسجيل الخروج تلقائياً</string>
+    <string name="revoked_deleted">تم حذف حسابك من قِبل الإدارة.</string>
+    <string name="revoked_password_changed">تم تغيير كلمة المرور من قِبل الإدارة. يرجى تسجيل الدخول بكلمة المرور الجديدة.</string>
+    <string name="battery_dialog_title">تفعيل الإشعارات في الخلفية 🔔</string>
+    <string name="battery_dialog_msg">لاستقبال الإشعارات وسماع صوت التنبيه في أي وقت (حتى عند إغلاق الشاشة)، يُنصح باستثناء التطبيق من قيود البطارية.</string>
+    <string name="battery_dialog_allow">السماح الآن</string>
+    <string name="battery_dialog_later">لاحقاً</string>
 </resources>

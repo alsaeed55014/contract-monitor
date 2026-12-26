@@ -62,6 +62,13 @@ try:
         CLOUD_SYNC_STATE as _LOGIN_CLOUD_STATE,
         CLOUD_SYNC_LOCK as _LOGIN_CLOUD_STATE_LOCK,
     )
+    from src.logic.mobile_session import (
+        create_mobile_token as _create_mobile_token,
+        verify_mobile_token as _verify_mobile_token,
+        validate_active_session as _validate_active_session,
+        invalidate_cloud_users_cache as _invalidate_mobile_users_cache,
+        build_notification_snapshot as _build_mobile_notif_snapshot,
+    )
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
@@ -88,6 +95,13 @@ except ImportError:
         merge_login_logs as _merge_login_logs,
         CLOUD_SYNC_STATE as _LOGIN_CLOUD_STATE,
         CLOUD_SYNC_LOCK as _LOGIN_CLOUD_STATE_LOCK,
+    )
+    from logic.mobile_session import (
+        create_mobile_token as _create_mobile_token,
+        verify_mobile_token as _verify_mobile_token,
+        validate_active_session as _validate_active_session,
+        invalidate_cloud_users_cache as _invalidate_mobile_users_cache,
+        build_notification_snapshot as _build_mobile_notif_snapshot,
     )
 
 try:
@@ -361,6 +375,11 @@ class AuthManager:
             users[target]["password"] = self.hash_password(new_password)
             return True, True
         ok, _ = self._run_mutation(_apply)
+        if ok:
+            try:
+                _invalidate_mobile_users_cache()
+            except Exception:
+                pass
         return ok
 
     def delete_user(self, username):
@@ -392,6 +411,10 @@ class AuthManager:
         ok, result = self._run_mutation(_apply)
         if not ok:
             return False, result
+        try:
+            _invalidate_mobile_users_cache()
+        except Exception:
+            pass
         return True, result
 
     def update_role(self, username, new_role):
@@ -2705,11 +2728,111 @@ if 'force_logout_inactive' not in st.session_state:
 
 # Handle forced logout from inactivity (triggered by JS reload with ?logout=inactive)
 query_params = st.query_params
-if query_params.get('logout') == 'inactive':
+if query_params.get('mobile_app') == '1':
+    st.session_state['_is_mobile_app'] = True
+
+if query_params.get('logout') == 'inactive' and not st.session_state.get('_is_mobile_app'):
     st.session_state.user = None
     st.session_state.force_logout_inactive = False
     st.query_params.clear()
     st.rerun()
+
+def _emit_android_bridge_js(js_body: str) -> None:
+    """Safely invoke Android WebView bridge methods (harmless no-op on desktop browsers)."""
+    nonce = int(time.time() * 1000)
+    st.html(
+        f"""<script>
+/* pls_bridge_{nonce} */
+(function() {{
+    try {{
+        var br = window.AndroidBridge || (window.parent && window.parent.AndroidBridge) || (window.top && window.top.AndroidBridge);
+        if (!br) return;
+        {js_body}
+    }} catch(e) {{}}
+}})();
+</script>""",
+        unsafe_allow_javascript=True,
+    )
+
+# Ultra-lightweight headless background monitor mode for the Android Foreground Service.
+# Checks live Admin user revocation (deleted / password changed) & streams new worker/customer
+# notification snapshots every 20 seconds without loading the heavy dashboard UI or spamming login history.
+if query_params.get('bg_monitor') == '1':
+    st.session_state['_is_mobile_app'] = True
+    _bg_token = str(query_params.get('mt', '') or '').strip()
+    if not _bg_token:
+        _emit_android_bridge_js('if (br.onMobileSessionRevoked) br.onMobileSessionRevoked("invalid");')
+        st.stop()
+
+    st.markdown(
+        "<style>html,body,.stApp{background:#000000 !important;color:#000000 !important;}"
+        "header,footer,#MainMenu,[data-testid='stToolbar'],[data-testid='stDecoration']{display:none !important;}</style>",
+        unsafe_allow_html=True,
+    )
+
+    @st.fragment(run_every="20s")
+    def _android_bg_monitor_tick():
+        _bg_user, _bg_err = _verify_mobile_token(
+            _bg_token,
+            st.session_state.auth,
+            force_cloud=False,
+            max_age_sec=20.0,
+        )
+        if _bg_err in ("deleted", "password_changed", "invalid"):
+            _reason_js = json.dumps(_bg_err)
+            _emit_android_bridge_js(
+                f'if (br.onMobileSessionRevoked) br.onMobileSessionRevoked({_reason_js});'
+            )
+            return
+        if _bg_user is not None:
+            try:
+                _snap = _build_mobile_notif_snapshot(st.session_state.db)
+                _snap_js = json.dumps(json.dumps(_snap, ensure_ascii=False))
+                _emit_android_bridge_js(
+                    f'if (br.onNotificationSnapshot) br.onNotificationSnapshot({_snap_js});'
+                    f'if (br.onMonitorHeartbeat) br.onMonitorHeartbeat();'
+                )
+            except Exception as _bg_ex:
+                print(f"[MOBILE_BG] snapshot error: {_bg_ex}")
+                _emit_android_bridge_js('if (br.onMonitorHeartbeat) br.onMonitorHeartbeat();')
+        else:
+            # Transient error: keep alive and report heartbeat without falsely revoking
+            _emit_android_bridge_js('if (br.onMonitorHeartbeat) br.onMonitorHeartbeat();')
+
+    _android_bg_monitor_tick()
+    st.stop()
+
+# Mobile persistent session auto-restore via signed ?mt=<token> (Android app only;
+# desktop browsers without ?mt keep explicit manual login unchanged).
+if st.session_state.user is None and query_params.get('mt'):
+    _mt_val = str(query_params.get('mt', '') or '').strip()
+    st.session_state['_is_mobile_app'] = True
+    _restored_user, _mt_err = _verify_mobile_token(
+        _mt_val,
+        st.session_state.auth,
+        force_cloud=True,
+    )
+    try:
+        del st.query_params['mt']
+    except Exception:
+        pass
+    if _restored_user is not None:
+        st.session_state.user = _restored_user
+        st.session_state['_auth_pw_hash'] = str(_restored_user.get('password', '') or '')
+        st.session_state.last_login_time = time.time()
+        st.session_state.show_welcome = False
+        st.session_state['_pending_mobile_login_record'] = True
+        st.session_state['_pending_mobile_login'] = {
+            'u': _restored_user['username'],
+            'token': _create_mobile_token(_restored_user['username'], st.session_state['_auth_pw_hash']),
+            'display_name': (
+                f"{_restored_user.get('first_name_ar', '')} {_restored_user.get('father_name_ar', '')}".strip()
+                or _restored_user['username']
+            ),
+        }
+    elif _mt_err in ('deleted', 'password_changed', 'invalid'):
+        st.session_state['_mobile_revoked_reason'] = _mt_err
+        st.session_state['_pending_mobile_revoke'] = _mt_err
 
 # 5. Apply Dynamic Styles Based on Language
 st.markdown(get_css(st.session_state.lang), unsafe_allow_html=True)
@@ -4909,7 +5032,30 @@ if ('Notification' in window && Notification.permission === 'default') {
 """, unsafe_allow_javascript=True)
 
     lang = st.session_state.lang
-    
+
+    # Notify Android app cleanly after explicit logout or Admin revocation (runs post-rerun so JS always executes)
+    if st.session_state.pop("_pending_mobile_logout", False):
+        _emit_android_bridge_js('if (br.onMobileLogout) br.onMobileLogout();')
+    _pending_rev = st.session_state.pop("_pending_mobile_revoke", None)
+    if _pending_rev:
+        _emit_android_bridge_js(
+            f'if (br.onMobileSessionRevoked) br.onMobileSessionRevoked({json.dumps(str(_pending_rev))});'
+        )
+
+    _revoked_reason = st.session_state.pop("_mobile_revoked_reason", None)
+    if _revoked_reason == "deleted":
+        st.error(
+            "⚠️ تم تسجيل الخروج تلقائياً: تم حذف حسابك من قِبل الإدارة."
+            if lang == "ar"
+            else "⚠️ Automatically logged out: Your account was removed by an administrator."
+        )
+    elif _revoked_reason == "password_changed":
+        st.warning(
+            "⚠️ تم تسجيل الخروج تلقائياً: تم تغيير كلمة المرور من قِبل الإدارة. يرجى الدخول بكلمة المرور الجديدة."
+            if lang == "ar"
+            else "⚠️ Automatically logged out: Your password was changed by an administrator. Please sign in with the new password."
+        )
+
     # 2026 Luxury Flag Icons
     sa_icon = '<img src="https://cdn.jsdelivr.net/gh/lipis/flag-icons@7.2.0/flags/4x3/sa.svg" style="width:24px; vertical-align:middle; border-radius:3px; margin:0 4px; box-shadow:0 0 8px rgba(0,0,0,0.4);">'
     ph_icon = '<img src="https://cdn.jsdelivr.net/gh/lipis/flag-icons@7.2.0/flags/4x3/ph.svg" style="width:24px; vertical-align:middle; border-radius:3px; margin:0 4px; box-shadow:0 0 8px rgba(0,0,0,0.4);">'
@@ -4982,9 +5128,22 @@ if ('Notification' in window && Notification.permission === 'default') {
                     if user:
                         user['username'] = u.lower().strip()
                         st.session_state.user = user
+                        st.session_state['_auth_pw_hash'] = str(user.get('password', '') or '')
                         st.session_state.last_login_time = time.time()
                         record_login_event(user['username'], user)
                         st.session_state.show_welcome = True
+
+                        # Queue signed persistent session token for Android app (no-op on desktop browsers)
+                        _mob_token = _create_mobile_token(user['username'], st.session_state['_auth_pw_hash'])
+                        if _mob_token:
+                            st.session_state['_pending_mobile_login'] = {
+                                'u': user['username'],
+                                'token': _mob_token,
+                                'display_name': (
+                                    f"{user.get('first_name_ar', '')} {user.get('father_name_ar', '')}".strip()
+                                    or user['username']
+                                ),
+                            }
 
                         # Queue writing/clearing remembered login for THIS
                         # browser. The update runs on the dashboard so it works
@@ -5026,6 +5185,43 @@ def silent_notification_monitor():
     if not st.session_state.get('user'):
         return
 
+    # Live Admin revocation check (every 20s, shared 20s cloud cache):
+    # Immediately logs out the user if Admin deleted their account or changed their password.
+    try:
+        _cur_u = st.session_state.get('user') or {}
+        _cur_uname = str(_cur_u.get('username', '') or '').strip().lower()
+        _cur_pw_hash = str(st.session_state.get('_auth_pw_hash') or _cur_u.get('password', '') or '')
+        if _cur_uname:
+            _still_valid, _rev_reason, _latest_u = _validate_active_session(
+                _cur_uname,
+                _cur_pw_hash,
+                st.session_state.auth,
+                max_age_sec=20.0,
+            )
+            if not _still_valid and _rev_reason in ("deleted", "password_changed"):
+                try:
+                    record_logout_event(_cur_uname, st.session_state.get("login_session_id"), auto=True)
+                except Exception:
+                    pass
+                st.session_state.user = None
+                st.session_state.pop('_auth_pw_hash', None)
+                st.session_state['_mobile_revoked_reason'] = _rev_reason
+                st.session_state['_pending_mobile_revoke'] = _rev_reason
+                _emit_android_bridge_js(
+                    f'if (br.onMobileSessionRevoked) br.onMobileSessionRevoked({json.dumps(_rev_reason)});'
+                )
+                try:
+                    st.rerun(scope="app")
+                except TypeError:
+                    st.rerun()
+                return
+            elif _latest_u is not None:
+                # Keep role/permissions/profile freshly synchronized
+                st.session_state.user['role'] = _latest_u.get('role', st.session_state.user.get('role'))
+                st.session_state.user['permissions'] = _latest_u.get('permissions', st.session_state.user.get('permissions', []))
+    except Exception as _val_ex:
+        print(f"[SESSION_CHECK] live validation skipped: {_val_ex}")
+
     # Keep the session alive in online-users + login history, and auto-close
     # records of browsers that were closed without pressing logout.
     try:
@@ -5056,6 +5252,17 @@ document.addEventListener('click', function() {
 
     # 1. Run the check
     check_notifications()
+
+    # 1b. Push live per-device notification snapshot to Android app (fires native heads-up notification + sound)
+    try:
+        _mob_snap = _build_mobile_notif_snapshot(st.session_state.db)
+        _mob_snap_js = json.dumps(json.dumps(_mob_snap, ensure_ascii=False))
+        _emit_android_bridge_js(
+            f'if (br.onNotificationSnapshot) br.onNotificationSnapshot({_mob_snap_js});'
+            f'if (br.onMonitorHeartbeat) br.onMonitorHeartbeat();'
+        )
+    except Exception:
+        pass
     
     # 2. Trigger Immediate Audio/Push if needed (Inside the fragment for zero-latency)
     if st.session_state.get('notif_triggered'):
@@ -5099,6 +5306,7 @@ document.addEventListener('click', function() {
     # 3. Sound Test Diagnostic
     if st.session_state.get('test_sound'):
         st.toast("🔔 Testing Notification Sound...")
+        _emit_android_bridge_js('if (br.testNotificationSound) br.testNotificationSound();')
         st.components.v1.html("""
 <script>
 (async function(){
@@ -5167,9 +5375,9 @@ def check_notifications():
         return '🏁'
 
     try:
-        # Get current data counts directly from Google Sheets
-        df_workers = st.session_state.db.fetch_data()
-        df_customers = st.session_state.db.fetch_customer_requests()
+        # Get current data counts directly from Google Sheets (30s fast notification cache)
+        df_workers = st.session_state.db.fetch_data(is_notif_check=True)
+        df_customers = st.session_state.db.fetch_customer_requests(is_notif_check=True)
 
         current_worker_count = len(df_workers) if not df_workers.empty else 0
         current_cust_count = len(df_customers) if not df_customers.empty else 0
@@ -5995,10 +6203,13 @@ def reconcile_open_login_sessions(grace_seconds=LOGIN_SESSION_GRACE_SECONDS, for
 def inject_browser_close_logout_script(username):
     """Inject JavaScript that signals logout when the browser tab/window is closed or hidden.
     Uses sendBeacon (most reliable on unload) with beforeunload/pagehide fallback."""
+    if st.session_state.get("_is_mobile_app"):
+        return
     safe_user = str(username).replace("\\", "\\\\").replace('"', '\\"')
     script = f"""
     <script>
     (function() {{
+        if (window.AndroidBridge || (window.parent && window.parent.AndroidBridge)) return;
         var username = "{safe_user}";
         function signalLogout() {{
             try {{
@@ -6745,6 +6956,21 @@ def dashboard():
     if _pending_remember:
         _emit_remember_update(_pending_remember)
 
+    # Record restored mobile login once and hand signed persistent session token to Android app
+    if st.session_state.pop("_pending_mobile_login_record", False):
+        try:
+            record_login_event(user.get("username", ""), user)
+        except Exception:
+            pass
+    _pending_mob = st.session_state.pop("_pending_mobile_login", None)
+    if _pending_mob and _pending_mob.get("token"):
+        _emit_android_bridge_js(
+            f'if (br.onMobileLoginSuccess) br.onMobileLoginSuccess('
+            f'{json.dumps(_pending_mob.get("u", ""))}, '
+            f'{json.dumps(_pending_mob.get("token", ""))}, '
+            f'{json.dumps(_pending_mob.get("display_name", ""))});'
+        )
+
     # --- 1. Ready for Welcome Animation ---
     
     # --- 2. Welcome Message ---
@@ -7038,6 +7264,8 @@ def dashboard():
                     st.session_state.get("login_session_id"),
                 )
             st.session_state.user = None
+            st.session_state.pop('_auth_pw_hash', None)
+            st.session_state['_pending_mobile_logout'] = True
             # If this login had "remember me" enabled, hand the saved username
             # + persist flag to the login screen through query params so it
             # renders prefilled & checked again even when custom cookies are
@@ -9692,6 +9920,20 @@ def render_permissions_content():
                 st.session_state.auth.update_profile(selected_user, new_f_ar, new_fa_ar, new_f_en, new_fa_en)
                 if new_pass:
                     st.session_state.auth.update_password(selected_user, new_pass)
+                    # If the currently logged-in Admin changed their own password, update this device's hash/token
+                    _cur_u_name = str((st.session_state.get("user") or {}).get("username", "")).strip().lower()
+                    if str(selected_user).strip().lower() == _cur_u_name:
+                        _new_pw_hash = st.session_state.auth.hash_password(new_pass)
+                        st.session_state['_auth_pw_hash'] = _new_pw_hash
+                        st.session_state.user['password'] = _new_pw_hash
+                        st.session_state['_pending_mobile_login'] = {
+                            'u': _cur_u_name,
+                            'token': _create_mobile_token(_cur_u_name, _new_pw_hash),
+                            'display_name': (
+                                f"{st.session_state.user.get('first_name_ar', '')} {st.session_state.user.get('father_name_ar', '')}".strip()
+                                or _cur_u_name
+                            ),
+                        }
                 
                 try:
                     _activity_track(
@@ -11888,11 +12130,13 @@ if st.session_state.get('user'):
 
 # ========== 🕑 نظام الخروج التلقائي بعد 30 دقيقة من عدم الاستخدام (JavaScript-based) ==========
 # يعتمد على JavaScript لتتبع نشاط المستخدم وإعادة التحميل عند الخمول
-if st.session_state.get('user'):
+# معطّل تلقائياً داخل تطبيق الجوال حتى يبقى المستخدم متصلاً ويستقبل الإشعارات دائماً
+if st.session_state.get('user') and not st.session_state.get('_is_mobile_app'):
     is_wa_running = str(st.session_state.get('wa_running', False)).lower()
     st.markdown(f"""
     <script>
     (function() {{
+        if (window.AndroidBridge || (window.parent && window.parent.AndroidBridge)) return;
         var INACTIVITY_TIMEOUT = 30 * 60 * 1000; // 30 دقيقة بالمليثاني
         var WARNING_TIME = 2 * 60 * 1000;        // تحذير قبل دقيقتين
         var IS_SENDING = {is_wa_running};         // هل الإرسال جارٍ

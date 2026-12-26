@@ -1,0 +1,119 @@
+package com.alsaeed.philippinelaborsupply
+
+import android.content.Context
+import android.content.SharedPreferences
+
+object SessionStore {
+
+    private const val PREFS_NAME = "pls_persistent_session"
+    private const val KEY_TOKEN = "mobile_token"
+    private const val KEY_USERNAME = "mobile_username"
+    private const val KEY_DISPLAY_NAME = "mobile_display_name"
+    private const val KEY_LAST_WORKER_COUNT = "last_worker_count"
+    private const val KEY_LAST_CUST_COUNT = "last_cust_count"
+    private const val KEY_SEEN_IDS = "seen_notif_ids"
+    private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
+
+    @Volatile
+    var isMainActivityForeground: Boolean = false
+
+    @Volatile
+    var lastHeartbeatAt: Long = 0L
+
+    private val lock = Any()
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun saveSession(context: Context, username: String, token: String, displayName: String) {
+        synchronized(lock) {
+            val cleanUser = username.trim().lowercase()
+            val cleanToken = token.trim()
+            if (cleanUser.isEmpty() || cleanToken.isEmpty()) return
+
+            val p = prefs(context)
+            val prevUser = p.getString(KEY_USERNAME, null)
+            val editor = p.edit()
+                .putString(KEY_USERNAME, cleanUser)
+                .putString(KEY_TOKEN, cleanToken)
+                .putString(KEY_DISPLAY_NAME, displayName.trim().ifEmpty { cleanUser })
+
+            // If a different user logs in, reset per-device notification watermarks
+            if (prevUser != null && prevUser != cleanUser) {
+                editor.putInt(KEY_LAST_WORKER_COUNT, -1)
+                editor.putInt(KEY_LAST_CUST_COUNT, -1)
+                editor.remove(KEY_SEEN_IDS)
+            }
+            editor.apply()
+        }
+    }
+
+    fun clearSession(context: Context) {
+        synchronized(lock) {
+            prefs(context).edit()
+                .remove(KEY_TOKEN)
+                .remove(KEY_USERNAME)
+                .remove(KEY_DISPLAY_NAME)
+                .remove(KEY_LAST_WORKER_COUNT)
+                .remove(KEY_LAST_CUST_COUNT)
+                .remove(KEY_SEEN_IDS)
+                .apply()
+            lastHeartbeatAt = 0L
+        }
+    }
+
+    fun getToken(context: Context): String? =
+        prefs(context).getString(KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
+
+    fun getUsername(context: Context): String? =
+        prefs(context).getString(KEY_USERNAME, null)?.takeIf { it.isNotBlank() }
+
+    fun getDisplayName(context: Context): String? =
+        prefs(context).getString(KEY_DISPLAY_NAME, null)?.takeIf { it.isNotBlank() }
+
+    fun isLoggedIn(context: Context): Boolean = getToken(context) != null
+
+    fun getLastWorkerCount(context: Context): Int =
+        prefs(context).getInt(KEY_LAST_WORKER_COUNT, -1)
+
+    fun setLastWorkerCount(context: Context, count: Int) {
+        prefs(context).edit().putInt(KEY_LAST_WORKER_COUNT, count).apply()
+    }
+
+    fun getLastCustomerCount(context: Context): Int =
+        prefs(context).getInt(KEY_LAST_CUST_COUNT, -1)
+
+    fun setLastCustomerCount(context: Context, count: Int) {
+        prefs(context).edit().putInt(KEY_LAST_CUST_COUNT, count).apply()
+    }
+
+    fun isNotifSeen(context: Context, notifId: String): Boolean {
+        synchronized(lock) {
+            val raw = prefs(context).getString(KEY_SEEN_IDS, "") ?: ""
+            if (raw.isEmpty()) return false
+            return raw.split("|").contains(notifId)
+        }
+    }
+
+    fun markNotifSeen(context: Context, notifId: String) {
+        synchronized(lock) {
+            val p = prefs(context)
+            val current = (p.getString(KEY_SEEN_IDS, "") ?: "")
+                .split("|")
+                .filter { it.isNotBlank() }
+                .toMutableList()
+            if (!current.contains(notifId)) {
+                current.add(notifId)
+            }
+            val trimmed = if (current.size > 80) current.takeLast(80) else current
+            p.edit().putString(KEY_SEEN_IDS, trimmed.joinToString("|")).apply()
+        }
+    }
+
+    fun wasBatteryPromptShown(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BATTERY_PROMPT_SHOWN, false)
+
+    fun setBatteryPromptShown(context: Context) {
+        prefs(context).edit().putBoolean(KEY_BATTERY_PROMPT_SHOWN, true).apply()
+    }
+}

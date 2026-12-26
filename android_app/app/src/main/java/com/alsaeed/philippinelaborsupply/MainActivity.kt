@@ -3,13 +3,14 @@ package com.alsaeed.philippinelaborsupply
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -23,6 +24,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
@@ -45,6 +47,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.AppCompatButton
 import androidx.core.app.NotificationCompat
@@ -79,6 +82,7 @@ class MainActivity : AppCompatActivity() {
     private var lastBackPressedAt: Long = 0L
     private var hasMainFrameError: Boolean = false
     private var isSplashDismissed: Boolean = false
+    private var revokedReceiverRegistered: Boolean = false
 
     @Volatile
     private var isWebPageAtTop: Boolean = true
@@ -91,6 +95,13 @@ class MainActivity : AppCompatActivity() {
 
     private val splashTimeoutRunnable = Runnable {
         dismissSplash()
+    }
+
+    private val sessionRevokedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val reason = intent?.getStringExtra(NotificationHelper.EXTRA_REVOKE_REASON) ?: "password_changed"
+            handleLocalSessionRevoked(reason, reloadWebView = true)
+        }
     }
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -133,7 +144,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Optional: download notifications work when granted */ }
+    ) { /* Live alert notifications & sound work immediately once granted */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -141,12 +152,19 @@ class MainActivity : AppCompatActivity() {
 
         configureSystemBars()
         bindViews()
-        createDownloadNotificationChannel()
+        NotificationHelper.createChannels(this)
         requestNotificationPermissionIfNeeded()
         configureSwipeRefresh()
         configureWebView()
         configureBackNavigation()
         registerNetworkObserver()
+        registerRevokedReceiver()
+
+        // If user is already logged in on this device, keep background monitor ready
+        if (SessionStore.isLoggedIn(this)) {
+            NotificationMonitorService.startIfLoggedIn(this)
+            MonitorWatchdogWorker.schedule(this)
+        }
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
@@ -154,6 +172,36 @@ class MainActivity : AppCompatActivity() {
         } else {
             loadAppUrl()
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // If session was revoked while app was backgrounded, force reload to clean login screen
+        if (!SessionStore.isLoggedIn(this) && webView.url?.contains("mt=") == true) {
+            webView.loadUrl(buildLaunchUrl())
+        }
+    }
+
+    private fun buildLaunchUrl(): String {
+        val token = SessionStore.getToken(this)
+        return if (!token.isNullOrBlank()) {
+            "${BuildConfig.APP_URL}/?mobile_app=1&mt=${Uri.encode(token)}"
+        } else {
+            "${BuildConfig.APP_URL}/?mobile_app=1"
+        }
+    }
+
+    private fun registerRevokedReceiver() {
+        if (revokedReceiverRegistered) return
+        val filter = IntentFilter(NotificationHelper.ACTION_SESSION_REVOKED)
+        ContextCompat.registerReceiver(
+            this,
+            sessionRevokedReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        revokedReceiverRegistered = true
     }
 
     private fun configureSystemBars() {
@@ -188,7 +236,6 @@ class MainActivity : AppCompatActivity() {
                 try {
                     startActivity(Intent(Settings.ACTION_SETTINGS))
                 } catch (_: Exception) {
-                    // Ignore if settings unavailable
                 }
             }
         }
@@ -204,7 +251,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, R.color.surface_card)
         )
 
-        // Only allow pull-to-refresh when both WebView and Streamlit's inner scroll container are at the very top
+        // Only allow pull-to-refresh when both WebView and Streamlit inner scroll container are at the very top
         swipeRefresh.setOnChildScrollUpCallback { _, _ ->
             !isWebPageAtTop || webView.scrollY > 0
         }
@@ -215,11 +262,7 @@ class MainActivity : AppCompatActivity() {
                 showOfflineScreen(isNoInternet = true)
             } else {
                 hasMainFrameError = false
-                if (webView.url.isNullOrBlank() || webView.url == "about:blank") {
-                    webView.loadUrl(BuildConfig.APP_URL)
-                } else {
-                    webView.reload()
-                }
+                webView.loadUrl(buildLaunchUrl())
             }
         }
     }
@@ -245,7 +288,7 @@ class MainActivity : AppCompatActivity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
-        // Keep standard Chrome Mobile UA (removing "; wv" token so Streamlit & external web tools behave smoothly)
+        // Keep standard Chrome Mobile UA (removing "; wv" token so Streamlit behaves smoothly)
         val defaultUa = settings.userAgentString
         if (!defaultUa.isNullOrBlank()) {
             settings.userAgentString = defaultUa.replace("; wv)", ")").replace("Version/4.0 ", "")
@@ -285,7 +328,6 @@ class MainActivity : AppCompatActivity() {
                 if (!hasMainFrameError && url != null && url != "about:blank") {
                     hideOfflineScreen()
                     injectNativeAppEnhancements()
-                    // Safety timeout in case Streamlit WebSocket takes longer on cold start
                     mainHandler.removeCallbacks(splashTimeoutRunnable)
                     mainHandler.postDelayed(splashTimeoutRunnable, 8000L)
                 }
@@ -299,7 +341,6 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
                     val code = error?.errorCode ?: 0
-                    // Ignore transient cancellations caused by redirects or external intents
                     if (code == WebViewClient.ERROR_UNKNOWN && request.url?.scheme != "https" && request.url?.scheme != "http") {
                         return
                     }
@@ -329,7 +370,6 @@ class MainActivity : AppCompatActivity() {
                 callback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                // Cancel any previously unresolved chooser callback to avoid WebView lockup
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = callback
 
@@ -361,7 +401,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Handle target="_blank" links (e.g. WhatsApp links, Google Sheets, PDF previews)
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -433,7 +472,7 @@ class MainActivity : AppCompatActivity() {
         splashStatusText.setText(R.string.loading_system)
         mainHandler.removeCallbacks(splashTimeoutRunnable)
         mainHandler.postDelayed(splashTimeoutRunnable, 15000L)
-        webView.loadUrl(BuildConfig.APP_URL)
+        webView.loadUrl(buildLaunchUrl())
     }
 
     private fun retryConnection() {
@@ -445,12 +484,7 @@ class MainActivity : AppCompatActivity() {
         hideOfflineScreen()
         topProgressBar.visibility = View.VISIBLE
         topProgressBar.progress = 20
-        val currentUrl = webView.url
-        if (currentUrl.isNullOrBlank() || currentUrl == "about:blank") {
-            webView.loadUrl(BuildConfig.APP_URL)
-        } else {
-            webView.reload()
-        }
+        webView.loadUrl(buildLaunchUrl())
     }
 
     private fun showOfflineScreen(isNoInternet: Boolean) {
@@ -484,10 +518,54 @@ class MainActivity : AppCompatActivity() {
             .start()
     }
 
-    /**
-     * Inject CSS + lightweight scroll/download/ready bridge so the hosted Streamlit app
-     * feels indistinguishable from a native luxury Android app.
-     */
+    private fun handleLocalSessionRevoked(reason: String, reloadWebView: Boolean) {
+        SessionStore.clearSession(this)
+        MonitorWatchdogWorker.cancel(this)
+        NotificationMonitorService.stop(this)
+
+        val msgRes = if (reason == "deleted") R.string.revoked_deleted else R.string.revoked_password_changed
+        Toast.makeText(this, msgRes, Toast.LENGTH_LONG).show()
+
+        if (reloadWebView) {
+            webView.loadUrl("${BuildConfig.APP_URL}/?mobile_app=1")
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun promptBatteryOptimizationExemptionOnce() {
+        if (SessionStore.wasBatteryPromptShown(this)) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            SessionStore.setBatteryPromptShown(this)
+            return
+        }
+        SessionStore.setBatteryPromptShown(this)
+
+        try {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.battery_dialog_title)
+                .setMessage(R.string.battery_dialog_msg)
+                .setPositiveButton(R.string.battery_dialog_allow) { _, _ ->
+                    try {
+                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.battery_dialog_later, null)
+                .show()
+        } catch (_: Exception) {
+        }
+    }
+
+    // Inject CSS + lightweight scroll/download/ready bridge so the hosted Streamlit app
+    // feels indistinguishable from a native luxury Android app.
     private fun injectNativeAppEnhancements() {
         val js = """
             (function() {
@@ -505,7 +583,6 @@ class MainActivity : AppCompatActivity() {
                         document.head.appendChild(style);
                     }
 
-                    // Track top scroll across window + Streamlit's inner scrollable containers
                     if (!window.__plsScrollHooked) {
                         window.__plsScrollHooked = true;
                         var reportScroll = function() {
@@ -526,7 +603,6 @@ class MainActivity : AppCompatActivity() {
                         setInterval(reportScroll, 600);
                     }
 
-                    // Capture download attribute filename on anchor clicks (for Streamlit blob/data downloads)
                     if (!window.__plsDownloadHooked) {
                         window.__plsDownloadHooked = true;
                         document.addEventListener('click', function(ev) {
@@ -540,7 +616,6 @@ class MainActivity : AppCompatActivity() {
                         }, true);
                     }
 
-                    // Notify Android when Streamlit has actually rendered content so splash fades cleanly
                     if (!window.__plsReadyWatch) {
                         window.__plsReadyWatch = true;
                         var tries = 0;
@@ -562,14 +637,11 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
-    /**
-     * Route WhatsApp, phone, email, intent://, and external domains cleanly to native Android apps.
-     */
+    // Route WhatsApp, phone, email, intent://, and external domains cleanly to native Android apps.
     private fun handleUrlNavigation(rawUrl: String): Boolean {
         val url = rawUrl.trim()
         val lower = url.lowercase(Locale.ROOT)
 
-        // 1. WhatsApp deep links & web links -> launch WhatsApp app directly
         if (lower.startsWith("whatsapp://") ||
             lower.contains("://wa.me/") ||
             lower.endsWith("://wa.me") ||
@@ -581,12 +653,10 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // 2. Phone / SMS / Email
         if (lower.startsWith("tel:") || lower.startsWith("mailto:") || lower.startsWith("sms:")) {
             return openExternalIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
 
-        // 3. Android intent:// URIs
         if (lower.startsWith("intent://")) {
             return try {
                 val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
@@ -605,7 +675,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 4. Keep Streamlit app & its internal resources inside WebView
         val uri = Uri.parse(url)
         val host = uri.host?.lowercase(Locale.ROOT) ?: ""
         val appHost = Uri.parse(BuildConfig.APP_URL).host?.lowercase(Locale.ROOT) ?: ""
@@ -617,7 +686,6 @@ class MainActivity : AppCompatActivity() {
             return false
         }
 
-        // 5. External websites (e.g. Google Sheets links) open in system browser / matching app
         if (lower.startsWith("http://") || lower.startsWith("https://")) {
             return openExternalIntent(Intent(Intent.ACTION_VIEW, uri))
         }
@@ -626,14 +694,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openWhatsAppLink(rawUrl: String) {
-        // Rewrite desktop web.whatsapp.com/send links to api.whatsapp.com/send so native WhatsApp intercepts them
         val targetUrl = rawUrl.replace(
             Regex("^https?://web\\.whatsapp\\.com/send", RegexOption.IGNORE_CASE),
             "https://api.whatsapp.com/send"
         )
         val uri = Uri.parse(targetUrl)
 
-        // Prefer WhatsApp Messenger, then WhatsApp Business, then generic Android handler
         val preferredPackages = listOf("com.whatsapp", "com.whatsapp.w4b")
         for (pkg in preferredPackages) {
             if (isPackageInstalled(pkg)) {
@@ -645,12 +711,10 @@ class MainActivity : AppCompatActivity() {
                     startActivity(waIntent)
                     return
                 } catch (_: ActivityNotFoundException) {
-                    // Try next option
                 }
             }
         }
 
-        // Fallback to any registered handler (browser / alternate WhatsApp client)
         val genericIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -683,12 +747,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Unified download handler supporting:
-     * 1) HTTP/HTTPS files (Streamlit /media/ PDFs, Excel .xlsx, DOCX, PNGs) via DownloadManager
-     * 2) blob: URLs via injected JS FileReader bridge
-     * 3) data:...;base64,... URLs directly in Kotlin
-     */
     private fun handleFileDownload(
         url: String,
         userAgent: String?,
@@ -874,18 +932,6 @@ class MainActivity : AppCompatActivity() {
         return candidate
     }
 
-    private fun createDownloadNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                DOWNLOAD_CHANNEL_ID,
-                getString(R.string.download_notif_channel),
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
-        }
-    }
-
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -899,13 +945,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDownloadCompleteNotification(fileName: String, uri: Uri, mimeType: String) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
+        if (!NotificationHelper.canPostNotifications(this)) return
 
         val openIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)
@@ -919,7 +959,7 @@ class MainActivity : AppCompatActivity() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(this, DOWNLOAD_CHANNEL_ID)
+        val notification = NotificationCompat.Builder(this, NotificationHelper.DOWNLOAD_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_download)
             .setContentTitle(getString(R.string.download_notif_title))
             .setContentText("$fileName • ${getString(R.string.download_notif_tap)}")
@@ -939,7 +979,6 @@ class MainActivity : AppCompatActivity() {
             return sanitizeFileName(captured)
         }
 
-        // Parse RFC 5987 UTF-8 filenames first (preserves Arabic names cleanly)
         if (!contentDisposition.isNullOrBlank()) {
             val utf8Match = Regex("filename\\*\\s*=\\s*UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
                 .find(contentDisposition)
@@ -1024,7 +1063,7 @@ class MainActivity : AppCompatActivity() {
                     continue
                 }
                 if (item == "*/*") {
-                    return emptyList() // Allow all files cleanly
+                    return emptyList()
                 }
                 if (item.contains("/")) {
                     result.add(item)
@@ -1077,7 +1116,6 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onLost(network: Network) {
-                // Brief grace period avoids false offline flash while switching between Wi-Fi and mobile data
                 mainHandler.postDelayed({
                     if (!isNetworkAvailable()) {
                         showOfflineScreen(isNoInternet = true)
@@ -1089,7 +1127,6 @@ class MainActivity : AppCompatActivity() {
         try {
             cm.registerDefaultNetworkCallback(callback)
         } catch (_: Exception) {
-            // Safe fallback if system restricts network callbacks
         }
     }
 
@@ -1098,19 +1135,47 @@ class MainActivity : AppCompatActivity() {
         webView.saveState(outState)
     }
 
+    override fun onStart() {
+        super.onStart()
+        SessionStore.isMainActivityForeground = true
+        if (SessionStore.isLoggedIn(this)) {
+            NotificationMonitorService.notifyForegroundState(this, inForeground = true)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        webView.resumeTimers()
     }
 
     override fun onPause() {
         CookieManager.getInstance().flush()
-        webView.onPause()
+        // Do NOT freeze WebView timers aggressively when logged in so alerts remain responsive
+        if (!SessionStore.isLoggedIn(this)) {
+            webView.onPause()
+        }
         super.onPause()
+    }
+
+    override fun onStop() {
+        SessionStore.isMainActivityForeground = false
+        if (SessionStore.isLoggedIn(this)) {
+            NotificationMonitorService.notifyForegroundState(this, inForeground = false)
+            MonitorWatchdogWorker.schedule(this)
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        if (revokedReceiverRegistered) {
+            try {
+                unregisterReceiver(sessionRevokedReceiver)
+            } catch (_: Exception) {
+            }
+            revokedReceiverRegistered = false
+        }
         networkCallback?.let { cb ->
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -1157,9 +1222,60 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this@MainActivity, R.string.download_failed, Toast.LENGTH_LONG).show()
             }
         }
-    }
 
-    companion object {
-        private const val DOWNLOAD_CHANNEL_ID = "pls_downloads_channel"
+        @JavascriptInterface
+        fun onMobileLoginSuccess(username: String?, token: String?, displayName: String?) {
+            val u = username?.trim().orEmpty()
+            val tok = token?.trim().orEmpty()
+            val disp = displayName?.trim().orEmpty()
+            if (u.isEmpty() || tok.isEmpty()) return
+
+            mainHandler.post {
+                SessionStore.saveSession(this@MainActivity, u, tok, disp)
+                SessionStore.lastHeartbeatAt = System.currentTimeMillis()
+                NotificationMonitorService.startIfLoggedIn(this@MainActivity)
+                MonitorWatchdogWorker.schedule(this@MainActivity)
+                requestNotificationPermissionIfNeeded()
+                promptBatteryOptimizationExemptionOnce()
+            }
+        }
+
+        @JavascriptInterface
+        fun onMobileLogout() {
+            mainHandler.post {
+                SessionStore.clearSession(this@MainActivity)
+                MonitorWatchdogWorker.cancel(this@MainActivity)
+                NotificationMonitorService.stop(this@MainActivity)
+            }
+        }
+
+        @JavascriptInterface
+        fun onMobileSessionRevoked(reason: String?) {
+            val cleanReason = reason?.trim().orEmpty().ifEmpty { "password_changed" }
+            mainHandler.post {
+                handleLocalSessionRevoked(cleanReason, reloadWebView = false)
+            }
+        }
+
+        @JavascriptInterface
+        fun onNotificationSnapshot(jsonPayload: String?) {
+            SessionStore.lastHeartbeatAt = System.currentTimeMillis()
+            if (!jsonPayload.isNullOrBlank()) {
+                NotificationHelper.processSnapshot(applicationContext, jsonPayload)
+            }
+        }
+
+        @JavascriptInterface
+        fun onMonitorHeartbeat() {
+            SessionStore.lastHeartbeatAt = System.currentTimeMillis()
+        }
+
+        @JavascriptInterface
+        fun testNotificationSound() {
+            mainHandler.post {
+                requestNotificationPermissionIfNeeded()
+                NotificationHelper.playTestAlert(this@MainActivity)
+            }
+        }
     }
 }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.alsaeed.philippinelaborsupply"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         // Hosted Streamlit Web App URL (change here anytime if you migrate hosting)
         buildConfigField(
@@ -34,7 +34,6 @@ android {
                 "proguard-rules.pro"
             )
             // Sign release with debug key by default so GitHub Actions builds an immediately installable APK
-            // (replace with your own keystore if publishing to Google Play later)
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -65,4 +64,5 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.1")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("androidx.webkit:webkit:1.11.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 }
