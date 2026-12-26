@@ -3,6 +3,7 @@ import os
 import re
 import json
 import base64
+import hashlib
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import pdfplumber
@@ -66,6 +67,130 @@ BG_KEYS = [
     'cv_bg_left_cm', 'cv_bg_right_cm',
     'cv_bg_cv_scale', 'cv_bg_cv_align',
 ]
+
+# ── Persistent Letterhead Storage ────────────────────────────────────────────
+# The chosen background is saved on disk so it stays active after closing and
+# reopening the app (and across browser sessions), until "حذف الخلفية" is clicked.
+CV_BG_DIR = os.path.join(BASE_DIR, "cv_background")
+CV_BG_DATA_FILE = os.path.join(CV_BG_DIR, "letterhead.bin")
+CV_BG_META_FILE = os.path.join(CV_BG_DIR, "letterhead.json")
+_CV_BG_SETTING_KEYS = (
+    'cv_bg_header_px', 'cv_bg_footer_px',
+    'cv_bg_left_cm', 'cv_bg_right_cm',
+    'cv_bg_cv_scale', 'cv_bg_cv_align',
+)
+_CV_BG_OUTPUT_KEYS = [
+    'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
+    'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
+]
+_CV_BG_CLEAR_KEYS = BG_KEYS + list(_CV_BG_SETTING_KEYS) + _CV_BG_OUTPUT_KEYS + ['cv_bg_saved_sig']
+
+# All CV-derived state (source file, cleaned text, merged/extracted outputs).
+# Must be cleared whenever the uploaded CV changes or is removed, so results
+# from a previous CV can never be reused for a different one. The letterhead
+# background (BG_KEYS) is intentionally NOT part of this list.
+CV_STATE_KEYS = [
+    'cv_active_signature', 'cv_last_file_name', 'cv_file_name', 'cv_file_ext', 'cv_is_pdf',
+    'cv_original_text', 'cv_cleaned_text', 'cv_phones_count', 'cv_emails_count',
+    'cv_labels_count', 'cv_pdf_bytes', 'cv_cleaned_pdf_bytes',
+    'cv_image_bytes', 'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_image_boxes_per_frame',
+    'cv_detected_phones', 'cv_detected_emails', 'cv_ocr_done', 'cv_ocr_arabic_failed',
+    'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
+    'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
+]
+
+
+def _cv_clear_cv_state():
+    """Drop all state derived from the previously uploaded CV, keeping the background."""
+    for k in CV_STATE_KEYS:
+        st.session_state.pop(k, None)
+
+
+def _cv_bg_signature():
+    """Fingerprint of the active background file + its margin/display settings."""
+    bg_bytes = st.session_state.get('cv_bg_bytes')
+    if not bg_bytes:
+        return None
+    return {
+        "name": st.session_state.get('cv_bg_name', ''),
+        "ext": st.session_state.get('cv_bg_ext', ''),
+        "size": len(bg_bytes),
+        "sha1": hashlib.sha1(bg_bytes).hexdigest(),
+        "settings": {k: st.session_state.get(k) for k in _CV_BG_SETTING_KEYS},
+    }
+
+
+def _cv_bg_load_persisted():
+    """Load the disk-saved letterhead into session_state once per browser session."""
+    if st.session_state.get('cv_bg_loaded_from_disk'):
+        return
+    st.session_state.cv_bg_loaded_from_disk = True
+    if 'cv_bg_bytes' in st.session_state:
+        return
+    if not (os.path.isfile(CV_BG_DATA_FILE) and os.path.isfile(CV_BG_META_FILE)):
+        return
+    try:
+        with open(CV_BG_META_FILE, 'r', encoding='utf-8') as f:
+            meta = json.load(f)
+        with open(CV_BG_DATA_FILE, 'rb') as f:
+            raw = f.read()
+        if not raw:
+            return
+        st.session_state.cv_bg_bytes = raw
+        st.session_state.cv_bg_name = meta.get('name') or 'letterhead'
+        st.session_state.cv_bg_ext = meta.get('ext') or 'pdf'
+        settings = meta.get('settings') or {}
+        for k, default in (
+            ('cv_bg_header_px', 195), ('cv_bg_footer_px', 225),
+            ('cv_bg_left_cm', 1.0), ('cv_bg_right_cm', 1.0),
+            ('cv_bg_cv_scale', 1.0), ('cv_bg_cv_align', 'center'),
+        ):
+            st.session_state[k] = settings.get(k, default)
+        st.session_state.cv_bg_saved_sig = meta.get('signature') or _cv_bg_signature()
+    except Exception:
+        # Ignore a damaged store; the UI stays usable and can accept a new upload.
+        for k in _CV_BG_CLEAR_KEYS:
+            st.session_state.pop(k, None)
+
+
+def _cv_bg_save_persisted():
+    """Write the active letterhead + settings to disk only when they change."""
+    sig = _cv_bg_signature()
+    if sig is None:
+        return
+    if (st.session_state.get('cv_bg_saved_sig') == sig
+            and os.path.isfile(CV_BG_DATA_FILE)
+            and os.path.isfile(CV_BG_META_FILE)):
+        return
+    try:
+        os.makedirs(CV_BG_DIR, exist_ok=True)
+        tmp_data = CV_BG_DATA_FILE + '.tmp'
+        with open(tmp_data, 'wb') as f:
+            f.write(st.session_state.cv_bg_bytes)
+        os.replace(tmp_data, CV_BG_DATA_FILE)
+        tmp_meta = CV_BG_META_FILE + '.tmp'
+        with open(tmp_meta, 'w', encoding='utf-8') as f:
+            json.dump(
+                {"signature": sig, "settings": sig["settings"], "name": sig["name"], "ext": sig["ext"]},
+                f, ensure_ascii=False, indent=2,
+            )
+        os.replace(tmp_meta, CV_BG_META_FILE)
+        st.session_state.cv_bg_saved_sig = sig
+    except OSError:
+        st.warning("⚠️ " + ("تعذر حفظ الخلفية بشكل دائم على القرص." if st.session_state.get('lang') == 'ar' else "Could not persist the background to disk."))
+
+
+def _cv_bg_clear_persisted():
+    """Remove the saved letterhead from disk (only called by the remove button)."""
+    for path in (CV_BG_DATA_FILE, CV_BG_META_FILE, CV_BG_DATA_FILE + '.tmp', CV_BG_META_FILE + '.tmp'):
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+    st.session_state.cv_bg_saved_sig = None
+    st.session_state.cv_bg_loaded_from_disk = True
+
 
 # Supported Image Extensions
 IMAGE_EXTS = ["jpg", "jpeg", "png", "webp", "bmp", "tiff", "jfif"]
@@ -497,14 +622,21 @@ def _render_background_uploader(is_ar: bool):
     Renders the background template upload section.
     Returns True when a valid background has been stored in session_state.
     """
+    _cv_bg_load_persisted()
+
     st.markdown("---")
     st.subheader("🖼️ " + ("رفع خلفية الورقة المؤسسية" if is_ar else "Upload Letterhead Background"))
     st.caption(
-        "ارفع ورقة الشركة (PDF أو صورة) لتظهر السيرة الذاتية المنظفة فوقها مع مراعاة الترويسة والذيل." if is_ar else
-        "Upload a company letterhead (PDF or image) to overlay the cleaned CV on it, respecting header & footer."
+        "ارفع ورقة الشركة (PDF أو صورة) لتظهر السيرة الذاتية المنظفة فوقها مع مراعاة الترويسة والذيل. تبقى الخلفية محفوظة بعد إغلاق التطبيق حتى تضغط «حذف الخلفية»." if is_ar else
+        "Upload a company letterhead (PDF or image) to overlay the cleaned CV on it, respecting header & footer. It stays saved after closing the app until you click 'Remove background'."
     )
 
     bg_uploader_col, bg_preview_col = st.columns([1, 1])
+
+    # Clear the file_uploader widget selection after "Remove background":
+    # widget state can only be removed before the widget is instantiated.
+    if st.session_state.pop('cv_bg_reset_uploader', False):
+        st.session_state.pop('cv_bg_uploader', None)
 
     with bg_uploader_col:
         bg_file = st.file_uploader(
@@ -514,14 +646,19 @@ def _render_background_uploader(is_ar: bool):
             help="PDF أو JPG أو PNG..." if is_ar else "PDF or JPG or PNG..."
         )
 
+        if bg_file is None and "cv_bg_bytes" in st.session_state:
+            st.success(
+                "✅ " + (f"الخلفية الحالية: {st.session_state.cv_bg_name} — محفوظة دائماً حتى تضغط «حذف الخلفية»." if is_ar else
+                         f"Active background: {st.session_state.cv_bg_name} — saved until you click 'Remove background'.")
+            )
+
         if bg_file is not None:
+            raw = bg_file.getvalue()
             new_name = bg_file.name
-            if st.session_state.get("cv_bg_name") != new_name:
-                for k in BG_KEYS + ['cv_bg_header_px', 'cv_bg_footer_px', 'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images', 'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images']:
+            ext = new_name.split(".")[-1].lower()
+            if st.session_state.get("cv_bg_name") != new_name or st.session_state.get("cv_bg_bytes") != raw:
+                for k in _CV_BG_CLEAR_KEYS:
                     st.session_state.pop(k, None)
-            if "cv_bg_bytes" not in st.session_state:
-                raw = bg_file.getvalue()
-                ext = new_name.split(".")[-1].lower()
                 st.session_state.cv_bg_bytes = raw
                 st.session_state.cv_bg_ext = ext
                 st.session_state.cv_bg_name = new_name
@@ -626,8 +763,10 @@ def _render_background_uploader(is_ar: bool):
                 "🗑️ " + ("حذف الخلفية" if is_ar else "Remove background"),
                 key="cv_bg_remove_btn"
             ):
-                for k in BG_KEYS + ['cv_bg_header_px', 'cv_bg_footer_px', 'cv_bg_left_cm', 'cv_bg_right_cm', 'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images', 'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images']:
+                for k in _CV_BG_CLEAR_KEYS:
                     st.session_state.pop(k, None)
+                st.session_state.cv_bg_reset_uploader = True
+                _cv_bg_clear_persisted()
                 st.rerun()
 
     with bg_preview_col:
@@ -652,6 +791,7 @@ def _render_background_uploader(is_ar: bool):
                 ("الذيل" if is_ar else "Footer") + f": {f_px}px"
             )
 
+    _cv_bg_save_persisted()
     return "cv_bg_bytes" in st.session_state
 
 
@@ -3724,11 +3864,17 @@ def _render_merge_section(is_ar: bool):
                 st.warning("⚠️ " + ("يرجى رفع ورقة الخلفية أولاً." if is_ar else "Please upload background first."))
                 return
 
-            # Get CV bytes
-            if "cv_image_bytes" in st.session_state:
+            # Always recompute from the CURRENT uploaded CV; discard any output
+            # cached from a previous CV before starting.
+            for k in ('cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images'):
+                st.session_state.pop(k, None)
+
+            if "cv_image_bytes" in st.session_state and st.session_state.cv_image_bytes:
                 cv_bytes = st.session_state.cv_image_bytes
-            elif "cv_pdf_bytes" in st.session_state:
+                cv_is_pdf = False
+            elif "cv_pdf_bytes" in st.session_state and st.session_state.cv_pdf_bytes:
                 cv_bytes = st.session_state.cv_pdf_bytes
+                cv_is_pdf = True
             else:
                 st.warning("⚠️ " + ("يرجى رفع السيرة الذاتية أولاً." if is_ar else "Please upload CV first."))
                 return
@@ -3739,8 +3885,6 @@ def _render_merge_section(is_ar: bool):
             footer_px = min(int(st.session_state.get("cv_bg_footer_px", 80)), 1000)
             left_cm = st.session_state.get("cv_bg_left_cm", 1.0)
             right_cm = st.session_state.get("cv_bg_right_cm", 1.0)
-
-            cv_is_pdf = ('cv_pdf_bytes' in st.session_state and cv_bytes == st.session_state.get('cv_pdf_bytes'))
             with st.spinner("⏳ " + ("جارٍ استخراج وتنسيق النص وصورة البروفيل بالعربية..." if is_ar else "Extracting text and profile in Arabic...")):
                 # 1. Extract text lines (handles both PDF direct extraction and OCR)
                 raw_lines = extract_cv_text_lines(cv_bytes, is_pdf=cv_is_pdf)
@@ -4894,39 +5038,57 @@ def render_cv_privacy_cleaner_content():
 
     st.divider()
 
+    # Clear the CV uploader widget selection after "Clear & Start Fresh"
+    # (widget state can only be removed before the widget is instantiated).
+    if st.session_state.pop('cv_reset_main_uploader', False):
+        st.session_state.pop('cv_main_uploader', None)
+
     # File uploader supporting PDF and ALL image formats
     uploaded_file = st.file_uploader(
         t("cv_upload_label", lang),
         type=["pdf"] + IMAGE_EXTS + DOC_EXTS,
-        help=t("cv_upload_help", lang)
+        help=t("cv_upload_help", lang),
+        key="cv_main_uploader"
     )
+
+    # When the CV uploader is cleared ("×"), drop all cached CV results so a
+    # previous CV's shape/text/photo can never leak into the next CV.
+    if uploaded_file is None and st.session_state.get('cv_active_signature'):
+        _cv_clear_cv_state()
+        st.rerun()
 
     if uploaded_file is not None:
         file_ext = uploaded_file.name.split('.')[-1].lower() if '.' in uploaded_file.name else ''
         is_pdf = file_ext == "pdf"
         is_image = file_ext in IMAGE_EXTS
         is_doc = file_ext in DOC_EXTS
+        raw_bytes = uploaded_file.getvalue()
 
-        # Clear old session state when a new CV file is uploaded.
-        # IMPORTANT: do NOT clear anything in BG_KEYS so the uploaded
-        # letterhead background and its margin/scale/align settings are kept.
-        if st.session_state.get('cv_last_file_name') != uploaded_file.name:
-            for k in [
-                'cv_original_text', 'cv_cleaned_text', 'cv_phones_count', 'cv_emails_count',
-                'cv_labels_count', 'cv_file_ext', 'cv_file_name', 'cv_last_file_name',
-                'cv_pdf_bytes', 'cv_cleaned_pdf_bytes', 'cv_image_bytes',
-                'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_image_boxes_per_frame', 'cv_detected_phones',
-                'cv_detected_emails', 'cv_ocr_done',
-                'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
-                'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
-            ]:
-                st.session_state.pop(k, None)
-
+        # Clear ALL CV-derived state whenever the actual uploaded CV changes
+        # (including a same-name re-upload with different content). The letterhead
+        # background in BG_KEYS is never touched.
+        cv_signature = (uploaded_file.name, hashlib.sha1(raw_bytes).hexdigest())
+        if st.session_state.get('cv_active_signature') != cv_signature:
+            _cv_clear_cv_state()
             st.session_state.cv_last_file_name = uploaded_file.name
             st.session_state.cv_file_ext = file_ext
             st.session_state.cv_file_name = uploaded_file.name
+            st.session_state.cv_active_signature = cv_signature
 
-        raw_bytes = uploaded_file.getvalue()
+        # Make the source bytes strictly match the currently uploaded file type:
+        # never keep a stale PDF/image source from a previous CV alongside the new one.
+        if is_pdf:
+            st.session_state.cv_pdf_bytes = raw_bytes
+            st.session_state.pop('cv_image_bytes', None)
+            st.session_state.cv_is_pdf = True
+        elif is_image:
+            st.session_state.cv_image_bytes = raw_bytes
+            st.session_state.pop('cv_pdf_bytes', None)
+            st.session_state.cv_is_pdf = False
+        elif is_doc:
+            # Converted PDF (if available) is cached in cv_pdf_bytes until the CV changes.
+            st.session_state.pop('cv_image_bytes', None)
+            st.session_state.cv_is_pdf = bool(st.session_state.get('cv_pdf_bytes'))
 
         # Convert Word (.doc / .docx) to PDF so it can be cleaned & merged like a normal CV PDF
         if is_doc and 'cv_pdf_bytes' not in st.session_state:
@@ -4956,13 +5118,9 @@ def render_cv_privacy_cleaner_content():
                         else:
                             st.error("فشل تحويل ملف وورد إلى PDF" if is_ar else "Failed to convert Word file to PDF")
 
-        # Use session state flag if available (persists across reruns), otherwise use local calculation
-        is_pdf = st.session_state.get('cv_is_pdf', file_ext == "pdf")
-
-        if is_pdf and 'cv_pdf_bytes' not in st.session_state:
-            st.session_state.cv_pdf_bytes = raw_bytes
-        elif is_image:
-            st.session_state.cv_image_bytes = raw_bytes
+        # Derive the processing type strictly from the current upload (or its
+        # Word->PDF conversion), never from a stale flag left by a previous CV.
+        is_pdf = bool(st.session_state.get('cv_is_pdf', False))
 
         col1, col2 = st.columns(2)
 
@@ -5094,17 +5252,8 @@ def render_cv_privacy_cleaner_content():
                     )
                 except Exception:
                     pass
-                for k in [
-                    'cv_original_text', 'cv_cleaned_text', 'cv_phones_count', 'cv_emails_count',
-                    'cv_labels_count', 'cv_file_ext', 'cv_file_name', 'cv_last_file_name',
-                    'cv_pdf_bytes', 'cv_cleaned_pdf_bytes', 'cv_image_bytes',
-                    'cv_cleaned_image_bytes', 'cv_image_boxes', 'cv_image_boxes_per_frame', 'cv_detected_phones',
-                    'cv_detected_emails', 'cv_ocr_done',
-                    'cv_merged_img_bytes', 'cv_merged_pdf_bytes', 'cv_merged_page_images',
-                    'cv_extracted_img_bytes', 'cv_extracted_pdf_bytes', 'cv_extracted_page_images',
-                    'cv_bg_header_px', 'cv_bg_footer_px', 'cv_bg_left_cm', 'cv_bg_right_cm',
-                ] + BG_KEYS:
-                    st.session_state.pop(k, None)
+                _cv_clear_cv_state()
+                st.session_state.cv_reset_main_uploader = True
                 st.rerun()
 
             # Clean File Button

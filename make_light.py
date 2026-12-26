@@ -21,7 +21,7 @@ INCLUDE_FILES = [
     ".streamlit/config.toml", "alsaeed.jpg",
     "bengali_data.json", "whatsapp_templates.json", "README.md",
 ]
-INCLUDE_DIRS = ["src", "fonts", "image"]  # __pycache__/*.log filtered below; .txt in image/ excluded
+INCLUDE_DIRS = ["src", "fonts", "image", "cv_background"]  # __pycache__/*.log filtered below; .txt in image/ excluded
 LOCAL_DATA_FILES = [
     "credentials.json", "service_account.json", "users.json",
     "state.json", "ignored_rows.json", "notification_state.json",

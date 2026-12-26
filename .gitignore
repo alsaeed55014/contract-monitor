@@ -40,6 +40,7 @@ data/*.csv
 !data/candidates_sample.xlsx
 ignored_rows.json
 state.json
+cv_background/
 legacy_attendance_php/
 attendance_system/
 archive_legacy/
