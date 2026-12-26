@@ -152,19 +152,73 @@ def render_pasha_export_button(df, label, filename, base_save_name, key=None):
             st.success("✅ " + ("تم الحفظ بنجاح" if st.session_state.get('lang') == 'ar' else "Saved Successfully"))
 
     else:
-        # Fallback to standard download for mobile/cloud
+        # Generate real openpyxl Excel bytes in memory
         towrite = io.BytesIO()
         df.to_excel(towrite, index=False, engine='openpyxl')
-        towrite.seek(0)
-        if st.download_button(
-            label=label,
-            data=towrite.getvalue(),
-            file_name=filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=key,
-            width='stretch'
-        ):
-            _log_export()
+        excel_bytes = towrite.getvalue()
+        is_ar = st.session_state.get('lang', 'ar') == 'ar'
+        is_mobile_app = bool(st.session_state.get('_is_mobile_app', False))
+        if not is_mobile_app:
+            try:
+                _h = st.context.headers if hasattr(st, "context") else {}
+                _ua = str(_h.get("User-Agent") or _h.get("user-agent") or "").lower()
+                if "plsandroidapp" in _ua:
+                    is_mobile_app = True
+            except Exception:
+                pass
+
+        if is_mobile_app:
+            # On Android APK: pass the exact Excel bytes directly via AndroidBridge so
+            # the file is ALWAYS saved full-size to Downloads (never 0.0B from /media/ expiry).
+            if st.button(label, key=key, width='stretch'):
+                import base64 as _b64
+                import json as _json
+                import time as _time
+                _b64_str = _b64.b64encode(excel_bytes).decode('ascii')
+                _mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                _data_uri = f"data:{_mime};base64,{_b64_str}"
+                _nonce = int(_time.time() * 1000)
+                st.html(
+                    f"""<script>
+/* dl_xl_{_nonce} */
+(function() {{
+    try {{
+        var br = window.AndroidBridge || (window.parent && window.parent.AndroidBridge) || (window.top && window.top.AndroidBridge);
+        if (br && br.saveBase64File) {{
+            br.saveBase64File({_json.dumps(_data_uri)}, {_json.dumps(str(filename))}, {_json.dumps(_mime)});
+        }}
+    }} catch(e) {{}}
+}})();
+</script>""",
+                    unsafe_allow_javascript=True,
+                )
+                _log_export(saved_path=f"Android/Downloads/{filename}")
+                st.toast(f"✅ {'جاري حفظ الملف' if is_ar else 'Saving file'}: {filename} ({max(1, len(excel_bytes)//1024)} KB)")
+        else:
+            if st.download_button(
+                label=label,
+                data=excel_bytes,
+                file_name=filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=key,
+                width='stretch'
+            ):
+                _log_export()
+
+        # Direct 1-tap transfer into WhatsApp Marketing (no need to download & re-upload Excel!)
+        if df is not None and not df.empty:
+            _direct_key = f"{key or filename}_direct_wa_mkt"
+            _direct_lbl = (
+                f"🚀 إرسال مباشر لواتساب ماركتنج ({len(df)})"
+                if is_ar else
+                f"🚀 Send Directly to WhatsApp Marketing ({len(df)})"
+            )
+            if st.button(_direct_lbl, key=_direct_key, width='stretch'):
+                st.session_state["_wa_direct_import_df"] = df.copy()
+                st.session_state["_wa_direct_import_source"] = str(filename)
+                st.session_state["page"] = "whatsapp_marketing"
+                _log_export(saved_path="Direct -> WhatsApp Marketing")
+                st.rerun()
     st.markdown('</div>', unsafe_allow_html=True)
 
 def create_pasha_whatsapp_excel(df, lang='ar'):

@@ -1142,8 +1142,20 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> {
-                runWithLegacyStoragePermission {
-                    enqueueHttpDownload(url, userAgent, guessedName, resolvedMime)
+                val lowerUrl = url.lowercase(Locale.ROOT)
+                val appHost = Uri.parse(BuildConfig.APP_URL).host?.lowercase(Locale.ROOT) ?: ""
+                val urlHost = Uri.parse(url).host?.lowercase(Locale.ROOT) ?: ""
+                val isSameStreamlitMedia = (urlHost == appHost) ||
+                    urlHost.endsWith(".streamlit.app") ||
+                    lowerUrl.contains("/media/")
+                if (isSameStreamlitMedia) {
+                    // Fetch inside WebView's own authenticated session so Streamlit Cloud /media/ downloads
+                    // never lose cookies or save empty 0.0B files!
+                    fetchBlobViaJavascript(url, guessedName, resolvedMime)
+                } else {
+                    runWithLegacyStoragePermission {
+                        enqueueHttpDownload(url, userAgent, guessedName, resolvedMime)
+                    }
                 }
             }
             else -> {
@@ -1205,9 +1217,13 @@ class MainActivity : AppCompatActivity() {
 
         val js = """
             (function() {
-                fetch('$safeBlobUrl')
-                    .then(function(res) { return res.blob(); })
+                fetch('$safeBlobUrl', { credentials: 'include' })
+                    .then(function(res) {
+                        if (!res.ok) throw new Error('HTTP ' + res.status);
+                        return res.blob();
+                    })
                     .then(function(blob) {
+                        if (!blob || blob.size === 0) throw new Error('Empty file');
                         var reader = new FileReader();
                         reader.onloadend = function() {
                             if (window.AndroidBridge && window.AndroidBridge.saveBase64File) {
@@ -1237,17 +1253,30 @@ class MainActivity : AppCompatActivity() {
                 if (commaIndex == -1) throw IllegalArgumentException("Invalid data URI")
 
                 val header = dataUri.substring(0, commaIndex)
-                val base64Payload = dataUri.substring(commaIndex + 1)
+                val base64Payload = dataUri.substring(commaIndex + 1).trim()
                 val headerMime = header.removePrefix("data:").substringBefore(";").ifBlank { rawMimeType }
                 val finalMime = resolveDownloadMimeType(rawFileName, headerMime)
                 val finalFileName = ensureFileExtension(rawFileName, finalMime)
                 val bytes = Base64.decode(base64Payload, Base64.DEFAULT)
 
+                // Never save an empty 0-byte file or an HTML error/redirect page masquerading as Excel/PDF!
+                if (bytes.isEmpty()) {
+                    throw IllegalStateException("Empty download payload (0 bytes)")
+                }
+                val lowerName = finalFileName.lowercase(Locale.ROOT)
+                if (lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls") || lowerName.endsWith(".pdf") || lowerName.endsWith(".docx")) {
+                    val head = String(bytes, 0, minOf(bytes.size, 64), Charsets.UTF_8).trim().lowercase(Locale.ROOT)
+                    if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+                        throw IllegalStateException("Server returned HTML instead of binary file")
+                    }
+                }
+
                 val savedUri = writeBytesToDownloads(bytes, finalFileName, finalMime)
+                val sizeKb = maxOf(1, bytes.size / 1024)
                 mainHandler.post {
                     Toast.makeText(
                         this,
-                        getString(R.string.download_saved, finalFileName),
+                        "${getString(R.string.download_saved, finalFileName)} ($sizeKb KB)",
                         Toast.LENGTH_LONG
                     ).show()
                     if (savedUri != null) {

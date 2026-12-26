@@ -1041,6 +1041,29 @@ def render_whatsapp_page():
     if 'wa_emp_running' not in st.session_state: st.session_state.wa_emp_running = False
     if 'wa_emp_idx' not in st.session_state: st.session_state.wa_emp_idx = 0
 
+    # Handle 1-tap direct import from Dashboard / Search / Matching ("إرسال مباشر لواتساب ماركتنج")
+    _direct_wa_df = st.session_state.pop("_wa_direct_import_df", None)
+    _direct_wa_src = st.session_state.pop("_wa_direct_import_source", "")
+    if _direct_wa_df is not None and not getattr(_direct_wa_df, "empty", True):
+        _direct_targets = _worker_df_to_wa_targets(_direct_wa_df, st.session_state.wa_history)
+        if _direct_targets:
+            st.session_state.wa_review_targets = _direct_targets
+            st.session_state.wa_data = _direct_wa_df
+            st.session_state.wa_from_worker_db = True
+            st.session_state.wa_done = False
+            st.session_state.wa_running = False
+            st.session_state.wa_mode_selection = (
+                "📱 واتساب ماركتنج (2026)" if is_ar else "📱 WhatsApp Marketing (2026)"
+            )
+            st.session_state["_wa_direct_import_banner"] = (
+                f"✅ تم نقل {len(_direct_targets)} رقم مباشرة من ({_direct_wa_src or 'اللوحة الرئيسية'}) إلى قائمة الإرسال — جاهز للإرسال الآن!"
+                if is_ar else
+                f"✅ Loaded {len(_direct_targets)} contacts directly from ({_direct_wa_src or 'Dashboard'}) — ready to send!"
+            )
+
+    if st.session_state.get("_wa_direct_import_banner"):
+        st.success(st.session_state.pop("_wa_direct_import_banner"))
+
     st.markdown('<div class="programmer-signature-neon">By: Alsaeed Alwazzan</div>', unsafe_allow_html=True)
     st.caption("build b1016-mobile-wa")
 
