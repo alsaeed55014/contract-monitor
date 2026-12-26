@@ -74,10 +74,10 @@ jobs:
             echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
             echo "SIGNING_MODE=permanent-release-keystore" >> "$GITHUB_ENV"
-            echo "Using permanent Release Keystore from GitHub Secrets (seamless in-place upgrades enabled!)."
+            echo "::notice::Using permanent Release Keystore from GitHub Secrets (seamless in-place upgrades enabled!)."
           else
             echo "SIGNING_MODE=ephemeral-debug-keystore" >> "$GITHUB_ENV"
-            echo "Release keystore secrets not set yet; falling back to debug keystore."
+            echo "::warning::Release keystore secrets not set yet; falling back to debug keystore."
           fi
 
       - name: Build Android APK (Release - ready to install)
