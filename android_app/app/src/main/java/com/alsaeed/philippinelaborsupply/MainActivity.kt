@@ -1011,10 +1011,8 @@ class MainActivity : AppCompatActivity() {
         return "$fileName.${extensionForMime(mimeType)}"
     }
 
-    /**
-     * Convert Streamlit acceptTypes (which may contain ".pdf", ".docx", ".xlsx", "image/*")
-     * into valid Android MIME types so the system file picker never disables CV/Excel files.
-     */
+    // Convert Streamlit acceptTypes (e.g. ".pdf", ".docx", ".xlsx", "image/*")
+    // into valid Android MIME types so the system file picker never disables CV/Excel files.
     private fun resolveMimeTypes(acceptTypes: Array<String>): List<String> {
         val result = linkedSetOf<String>()
         val mimeMap = MimeTypeMap.getSingleton()
