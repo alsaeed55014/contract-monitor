@@ -2784,6 +2784,162 @@ def parse_cv_for_template(raw_lines):
     }
 
 
+def parse_cv_for_source_design(raw_lines):
+    """Parse CV lines preserving the source document's own section order.
+
+    This is a source-layout-aware variant of :func:`parse_cv_for_template`.
+    Differences (default parser left untouched):
+      - Sections are returned in the order they appear in the source, not
+        reordered into sidebar/main columns.
+      - Recognizes 'Educational Background' as an education section and
+        'Tertiary'/'Secondary'/'Primary' as education sub-headings, so they
+        render as headings instead of falling into ``general``/personal.
+      - Header/address/contact lines below the name are kept as a header
+        block (contact lines are still dropped for privacy).
+    Returns: {'name': str, 'sections': [{'key','title','entries':[(text,bullet,date)]}]}
+    """
+    # Extended aliases local to this source-layout path (default parser untouched).
+    _SRC_ALIASES = {
+        'educational background': 'education',
+        'education background': 'education',
+        'academic background': 'education',
+        'tertiary': 'edu_level',
+        'secondary': 'edu_level',
+        'primary': 'edu_level',
+        'contact': 'contact', 'contacts': 'contact', 'contact info': 'contact',
+        'contact information': 'contact', 'contact details': 'contact',
+        'التواصل': 'contact', 'بيانات التواصل': 'contact', 'معلومات التواصل': 'contact',
+        'الاتصال': 'contact', 'معلومات الاتصال': 'contact',
+    }
+    _SRC_TITLES = {
+        'education': 'التعليم والمؤهلات',
+        'edu_level': '',
+        'contact': '__drop__',
+    }
+
+    # 1. Pre-clean raw lines (same cleaning as parse_cv_for_template).
+    raw_entries = []
+    for raw in (raw_lines or []):
+        raw_s = str(raw or '').strip()
+        if not raw_s:
+            continue
+        date_str = ''
+        main_part = raw_s
+        if '\t' in raw_s:
+            parts = [p.strip() for p in raw_s.split('\t') if p.strip()]
+            if len(parts) >= 2 and _is_date_span(parts[-1]):
+                date_str = parts[-1]
+                main_part = ' '.join(parts[:-1])
+            elif len(parts) >= 2 and _is_date_span(parts[0]):
+                date_str = parts[0]
+                main_part = ' '.join(parts[1:])
+        had_bullet = bool(_RAW_BULLET_START_RE.match(main_part))
+        s = _clean_cv_line(main_part)
+        if date_str:
+            date_str = _clean_cv_line(date_str)
+        if not s and not date_str:
+            continue
+        if s and _cv_line_is_junk(s) and not date_str:
+            continue
+        raw_entries.append((s, had_bullet, date_str))
+
+    raw_entries = _merge_multiline_headings(raw_entries)
+
+    # 2. Detect candidate name.
+    cand_name = ''
+    for text, had_bullet, date_str in raw_entries[:30]:
+        if date_str or had_bullet:
+            continue
+        if _detect_cv_section(text) is not None:
+            break
+        if _is_plausible_name_line(text):
+            cand_name = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', text.strip(), flags=re.IGNORECASE).strip()
+            break
+    if not cand_name:
+        for text, had_bullet, date_str in raw_entries[:30]:
+            if date_str or had_bullet:
+                continue
+            if re.match(r'^(?:full\s+)?name\s*[:\-]\s*\S', text, re.IGNORECASE):
+                cand = re.sub(r'^(?:full\s+)?name\s*[:\-]\s*', '', text.strip(), flags=re.IGNORECASE).strip()
+                if _is_plausible_name_line(cand):
+                    cand_name = cand
+                    break
+
+    # 3. Walk entries in source order, building ordered sections.
+    sections = []
+    current = None  # current section dict
+
+    def _ensure(key, title):
+        nonlocal current
+        if key == 'contact':
+            current = None
+            return None
+        for sec in sections:
+            if sec['key'] == key:
+                current = sec
+                if not sec.get('title') and title:
+                    sec['title'] = title
+                return sec
+        sec = {'key': key, 'title': title or '', 'entries': []}
+        sections.append(sec)
+        current = sec
+        return sec
+
+    def _current():
+        if current is None:
+            return None
+        return current
+
+    for text, had_bullet, date_str in raw_entries:
+        if cand_name and not date_str and _same_cv_text(text, cand_name):
+            continue
+        if not date_str:
+            norm = _normalize_cv_heading(text)
+            key = None
+            if norm:
+                key = _SRC_ALIASES.get(norm)
+                if key is None:
+                    det = _detect_cv_section(text)
+                    if det is not None and det[0] != '__skip__':
+                        key = det[0]
+            if key == '__skip__':
+                current = None
+                continue
+            if key is not None:
+                title = text if key in ('edu_level', 'custom') else (_SRC_TITLES.get(key, ''))
+                _ensure(key, title)
+                continue
+        sec = _current()
+        if sec is None:
+            continue  # inside dropped CONTACT section
+        sec['entries'].append((text, had_bullet, date_str))
+
+    # Translate titles + entry text to Arabic (batch, like parse_cv_for_template).
+    # The candidate name stays strictly untranslated.
+    payload = []
+    refs = []
+    for si, sec in enumerate(sections):
+        t = sec.get('title') or ''
+        if t:
+            refs.append((si, 'title'))
+            payload.append(t)
+        for ei, (text, _b, _d) in enumerate(sec['entries']):
+            refs.append((si, 'entry', ei))
+            payload.append(text)
+    translated = translate_lines_to_arabic(payload) if payload else []
+    for ref, tr in zip(refs, translated):
+        tr = _clean_render_text(str(tr or '')).strip()
+        si = ref[0]
+        if ref[1] == 'title':
+            sections[si]['title'] = tr
+        else:
+            ei = ref[2]
+            text, _b, _d = sections[si]['entries'][ei]
+            sections[si]['entries'][ei] = (tr, _b, _d)
+
+    return {'name': cand_name.strip() if cand_name else 'APPLICANT', 'sections': sections}
+
+
 def parse_and_structure_cv(raw_lines):
     """Backward-compatible wrapper returning (display_name, display_title, badge_str, doc_sections)."""
     parsed = parse_cv_for_template(raw_lines)
@@ -3133,6 +3289,164 @@ def extract_cv_text_lines(cv_bytes, is_pdf=False):
         _ocr_image_bytes(cv_bytes, "cv.jpg")
 
     return lines
+
+
+# ── Source-CV design model & analysis ───────────────────────────────────────
+# Lets the Arabic extraction be rendered on the letterhead using the source
+# CV's own visual design/layout (accent bands, decorative strip, framed photo,
+# text alignment, column structure) instead of the fixed cream-sidebar template.
+from dataclasses import dataclass, field
+
+
+@dataclass
+class SourceCvDesign:
+    """Primitives describing the source CV's own visual design/layout.
+
+    Extracted from the source CV pixels (image) or first-page geometry (PDF),
+    so the Arabic extraction can be rendered on the letterhead using the
+    source CV's design instead of the fixed two-column cream-sidebar template.
+    """
+    layout: str = 'single_column'          # 'single_column' | 'two_column'
+    sidebar_side: str | None = None        # 'left' | 'right' | None
+    sidebar_color: tuple[int, int, int] | None = None
+    text_align: str = 'left'               # 'left' | 'right' | 'center'
+    body_left_x: int | None = None         # body text left edge in source px
+    body_right_x: int | None = None        # body text right edge in source px
+    src_w: int = 0                         # source page width in px
+    src_h: int = 0                         # source page height in px
+    top_band: dict | None = None           # {'color':(r,g,b),'y0','y1','x0','x1'}
+    tapered_strip: dict | None = None      # {'y0','y1','lefts':[..],'rights':[..]}
+    photo_box: tuple[int, int, int, int] | None = None   # (x0,y0,x1,y1)
+    photo_frame: tuple[int, int, int, int] | None = None # rect around photo
+    name_box: tuple[int, int, int, int] | None = None    # candidate name region
+    paper_base: bool = True                # source is on white/paper background
+    has_design: bool = False               # True when a distinct non-plain design exists
+
+
+def _is_chromatic(rgb, tol=22):
+    r, g, b = rgb
+    return max(r, g, b) - min(r, g, b) > tol
+
+
+def _is_near_white(rgb, thr=30):
+    r, g, b = rgb
+    return abs(r - 255) <= thr and abs(g - 255) <= thr and abs(b - 255) <= thr
+
+
+def _analyze_source_design_from_image(pil_img: Image.Image) -> SourceCvDesign:
+    """Analyze a rendered source CV page image and return its design primitives."""
+    arr = np.array(pil_img.convert("RGB")).astype(np.int16)
+    h, w = arr.shape[:2]
+    design = SourceCvDesign(src_w=w, src_h=h)
+
+    # ── Top full-width accent band ──────────────────────────────────────
+    top_band = None
+    y = 0
+    band_limit = min(h, 45)
+    while y < band_limit:
+        row = arr[y]
+        nonwhite = np.array([not _is_near_white(c) for c in row])
+        chroma = np.array([_is_chromatic(c) for c in row])
+        if nonwhite.mean() > 0.55 and chroma.mean() > 0.55:
+            start = y
+            while y < min(h, band_limit + 15) and np.array([not _is_near_white(c) for c in arr[y]]).mean() > 0.35:
+                y += 1
+            xs = np.where(nonwhite)[0]
+            if len(xs):
+                top_band = {
+                    'color': tuple(int(v) for v in np.median(row[xs], axis=0)),
+                    'y0': start, 'y1': y - 1, 'x0': int(xs.min()), 'x1': int(xs.max()),
+                }
+                design.top_band = top_band
+                break
+        y += 1
+
+    # ── Tapered decorative strip right below the band ───────────────────
+    if top_band is not None:
+        strip_start = top_band['y1'] + 1
+        lefts, rights = [], []
+        for yy in range(strip_start, min(h, strip_start + 35)):
+            row = arr[yy]
+            chroma = np.array([_is_chromatic(c) for c in row])
+            nw = chroma & np.array([not _is_near_white(c) for c in row])
+            if nw.mean() > 0.04:
+                xs = np.where(nw)[0]
+                lefts.append(int(xs.min())); rights.append(int(xs.max()))
+        if len(lefts) >= 2:
+            design.tapered_strip = {
+                'y0': strip_start, 'y1': strip_start + len(lefts) - 1,
+                'left': min(lefts), 'right': max(rights),
+                'lefts': lefts, 'rights': rights,
+            }
+
+    # ── Face / photo box ────────────────────────────────────────────────
+    try:
+        face_info = _detect_face_skin_box(pil_img)
+        if face_info:
+            box = _photo_box_around_face(pil_img, face_info)
+            if box:
+                design.photo_box = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+    except Exception:
+        pass
+
+    # rectangular frame around the photo (thin gray L/rect offset from photo)
+    if design.photo_box:
+        px0, py0, px1, py1 = design.photo_box
+        design.photo_frame = (max(0, px0 - 6), max(0, py0 - 6), min(w - 1, px1 + 6), min(h - 1, py1 + 6))
+
+    # ── Body text extent below header/photo ─────────────────────────────
+    text_top = design.photo_box[3] if design.photo_box else int(h * 0.30)
+    lum = arr.mean(axis=2)
+    dark = lum < 150
+    if design.photo_box:
+        px0, py0, px1, py1 = design.photo_box
+        dark[py0:py1 + 1, px0:px1 + 1] = False
+    dark[:max(300, int(text_top))] = False
+    body_region = dark[int(h * 0.28):, :]
+    cols = np.where(body_region.any(axis=0))[0]
+    if len(cols):
+        design.body_left_x = int(cols.min())
+        design.body_right_x = int(cols.max())
+        if design.body_left_x < w * 0.22:
+            design.text_align = 'left'
+        elif design.body_left_x > w * 0.55:
+            design.text_align = 'right'
+
+    # ── Two-column gutter detection ─────────────────────────────────────
+    body_dark = dark[int(h * 0.30):int(h * 0.90), :]
+    col_sums = body_dark.sum(axis=0)
+    best_gap = None
+    for x in range(int(w * 0.25), int(w * 0.75)):
+        if col_sums[x] == 0 and col_sums[max(0, x - 3):x + 4].sum() == 0:
+            left_n = int(col_sums[:x].sum()); right_n = int(col_sums[x + 1:].sum())
+            if left_n > 50 and right_n > 50:
+                if best_gap is None or (left_n + right_n) > best_gap[0]:
+                    best_gap = (left_n + right_n, x)
+    if best_gap is not None:
+        design.layout = 'two_column'
+        design.sidebar_side = 'left' if best_gap[1] < w * 0.5 else 'right'
+
+    design.has_design = (
+        design.top_band is not None
+        or design.tapered_strip is not None
+        or design.photo_box is not None
+        or design.layout == 'two_column'
+    )
+    return design
+
+
+def _analyze_source_design(cv_bytes, is_pdf=False):
+    """Return a SourceCvDesign for the CV's first page (image or PDF)."""
+    try:
+        if is_pdf and FITZ_AVAILABLE:
+            pil_img = _pdf_page_to_image(cv_bytes, dpi=150, page_index=0)
+        else:
+            frames = _image_all_frames(cv_bytes)
+            pil_img = frames[0].convert("RGB") if frames else Image.open(io.BytesIO(cv_bytes)).convert("RGB")
+        return _analyze_source_design_from_image(pil_img)
+    except Exception as e:
+        print(f"Error analyzing source CV design: {e}")
+        return SourceCvDesign()
 
 
 # ── Reference Two-Column Arabic CV Template Palette ─────────────────────────
@@ -3499,6 +3813,205 @@ def _build_column_blocks(sections, col_left: int, col_right: int, fonts: dict,
             blocks.extend(sec_items[1:])
 
     return blocks
+
+
+def _draw_source_design_primitives(draw: ImageDraw.ImageDraw, design: SourceCvDesign,
+                                   content_left: int, content_right: int, content_w: int,
+                                   content_top: int, content_bottom: int,
+                                   profile_img_bytes: bytes | None) -> int:
+    """Draw the source CV's graphic design primitives onto the letterhead page.
+
+    Maps source coordinates (0..src_w, 0..src_h) into the letterhead content
+    area. Draws the accent band, tapered decorative strip and a frame around
+    the profile photo (with the photo placed inside). Returns the y just below
+    the drawn design zone so body text can start underneath it. Never paints
+    the source's white paper rectangle.
+    """
+    src_w = design.src_w or 1
+    src_h = design.src_h or 1
+    sy = (content_bottom - content_top) / float(src_h)
+
+    def sx(x):
+        return content_left + int(round((x / float(src_w)) * content_w))
+
+    zone_bottom = content_top
+
+    # ── Top accent band (full width of content area) ────────────────────
+    if design.top_band:
+        tb = design.top_band
+        y0 = content_top + int(round(tb['y0'] * sy))
+        y1 = content_top + int(round(tb['y1'] * sy))
+        draw.rectangle([(content_left, y0), (content_right, y1)], fill=tb['color'])
+        zone_bottom = max(zone_bottom, y1 + int(round(6 * sy)))
+
+    # ── Tapered decorative strip below the band ─────────────────────────
+    if design.tapered_strip:
+        ts = design.tapered_strip
+        strip_color = (238, 218, 168)  # light gold/beige like the source strip
+        for i in range(len(ts['lefts'])):
+            yy = content_top + int(round((ts['y0'] + i) * sy))
+            x0 = sx(ts['lefts'][i])
+            x1 = sx(ts['rights'][i])
+            if x1 > x0:
+                draw.line([(x0, yy), (x1, yy)], fill=strip_color, width=1)
+        zone_bottom = max(zone_bottom, content_top + int(round((ts['y1'] + 1) * sy)))
+
+    # ── Photo frame + profile photo ─────────────────────────────────────
+    photo_rect = None
+    photo_img = None
+    if design.photo_box and profile_img_bytes:
+        px0, py0, px1, py1 = design.photo_box
+        fx0 = sx(px0); fy0 = content_top + int(round(py0 * sy))
+        fx1 = sx(px1); fy1 = content_top + int(round(py1 * sy))
+        if fx1 > fx0 and fy1 > fy0:
+            frame_col = (150, 150, 150)
+            draw.rectangle([(fx0 - 2, fy0 - 2), (fx1 + 2, fy1 + 2)], outline=frame_col, width=1)
+            try:
+                pimg = Image.open(io.BytesIO(profile_img_bytes)).convert("RGB")
+                pimg = pimg.resize((max(1, fx1 - fx0), max(1, fy1 - fy0)), Image.LANCZOS)
+                draw.rectangle([(fx0, fy0), (fx1, fy1)], fill=(255, 255, 255))
+                photo_rect = (fx0, fy0, fx1, fy1)
+                photo_img = pimg
+            except Exception:
+                photo_rect = None
+                photo_img = None
+            zone_bottom = max(zone_bottom, fy1 + int(round(10 * sy)))
+
+    # expose paste targets on the draw object for the caller
+    draw.photo_rect = photo_rect
+    draw.photo_img = photo_img
+    return zone_bottom
+
+
+def _render_source_design_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, footer_px,
+                                              profile_img_bytes=None, source_design=None,
+                                              left_cm=1.0, right_cm=1.0):
+    """
+    Render the Arabic-extracted CV on the letterhead using the source CV's own
+    visual design/layout instead of the fixed cream-sidebar template.
+
+    - Draws source accent band / tapered strip / framed photo (photo pasted inside).
+    - Keeps candidate name untranslated; drops the contact section.
+    - Renders translated sections in source order (Arabic right-aligned/RTL).
+    - Paginates over letterhead pages; keeps letterhead header/footer visible;
+      never paints the source's white paper rectangle.
+    Returns: (page_png_bytes_list, pdf_bytes_with_all_pages)
+    """
+    if bg_ext == 'pdf':
+        bg_template = _pdf_page_to_image(bg_bytes, dpi=150)
+    else:
+        bg_template = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+    bg_w, bg_h = bg_template.size
+
+    line_y = _detect_horizontal_line_position(bg_template)
+    cm_to_px = max(32.0, bg_w / 21.0)
+    content_left = max(int(round(left_cm * cm_to_px)), int(round(bg_w * 0.03)))
+    content_right = bg_w - max(int(round(right_cm * cm_to_px)), int(round(bg_w * 0.03)))
+    content_w = max(240, content_right - content_left)
+    base_sf = max(0.6, min(2.0, content_w / 1120.0))
+
+    content_top = int(header_px)
+    if line_y is not None and line_y < int(bg_h * 0.38):
+        content_top = max(content_top, int(line_y) + int(round(12 * base_sf)))
+    content_top = min(content_top, int(bg_h * 0.42))
+    content_top = max(content_top, int(round(20 * base_sf)))
+    content_bottom = bg_h - int(footer_px) - int(round(18 * base_sf))
+    if content_bottom < content_top + int(round(300 * base_sf)):
+        content_bottom = content_top + int(round(300 * base_sf))
+
+    parsed = parse_cv_for_source_design(text_lines)
+    cand_name = parsed['name']
+    sections = parsed['sections']
+
+    fonts = _get_cv_template_fonts(base_sf)
+    heading_font = fonts['bar']
+    body_font = fonts['body']
+    name_font = fonts['name']
+
+    pages = []
+    page_idx = 0
+    sec_idx = 0
+    max_pages = 20
+
+    while page_idx < max_pages and (page_idx == 0 or sec_idx < len(sections)):
+        page_img = bg_template.copy()
+        draw = ImageDraw.Draw(page_img)
+
+        cur_y = content_top
+
+        if page_idx == 0 and source_design and source_design.has_design:
+            zone_bottom = _draw_source_design_primitives(
+                draw, design=source_design,
+                content_left=content_left, content_right=content_right,
+                content_w=content_w, content_top=content_top,
+                content_bottom=content_bottom, profile_img_bytes=profile_img_bytes,
+            )
+            photo_rect = getattr(draw, 'photo_rect', None)
+            photo_img = getattr(draw, 'photo_img', None)
+            if photo_rect and photo_img is not None:
+                fx0, fy0, fx1, fy1 = photo_rect
+                page_img.paste(photo_img, (fx0, fy0))
+            cur_y = zone_bottom
+
+        # Candidate name (UNTRANSLATED) just below the design zone, bold.
+        if page_idx == 0 and cand_name:
+            prep = prepare_arabic_text(cand_name)
+            if prep:
+                bb = draw.textbbox((0, 0), prep, font=name_font)
+                tw = bb[2] - bb[0]
+                th = bb[3] - bb[1]
+                nx = content_right - tw
+                ny = cur_y if cur_y > content_top else content_top + int(round(10 * base_sf))
+                draw.text((int(nx), int(ny)), prep, fill=(30, 30, 30), font=name_font)
+                cur_y = ny + th + int(round(14 * base_sf))
+
+        # Render sections in source order.
+        drawn_any = False
+        lh = max(16, int(round(24 * base_sf)))
+        gap = int(round(14 * base_sf))
+        while sec_idx < len(sections):
+            sec = sections[sec_idx]
+            title = sec.get('title') or _CV_SECTION_TITLES.get(sec['key'], '')
+            if title:
+                tprep = prepare_arabic_text(title)
+                if tprep:
+                    tbb = draw.textbbox((0, 0), tprep, font=heading_font)
+                    th = tbb[3] - tbb[1]
+                    tx = content_right - (tbb[2] - tbb[0])
+                    if cur_y + th > content_bottom:
+                        break
+                    draw.text((int(tx), int(cur_y)), tprep, fill=(40, 40, 40), font=heading_font)
+                    cur_y += th + int(round(8 * base_sf))
+            for text, _bul, _dt in sec['entries']:
+                t = prepare_arabic_text(text)
+                if not t:
+                    continue
+                wlines = wrap_arabic_text(t, body_font, content_w - int(round(10 * base_sf)), draw) or [t]
+                for wl in wlines:
+                    if cur_y + lh > content_bottom:
+                        break
+                    wbb = draw.textbbox((0, 0), wl, font=body_font)
+                    tw = wbb[2] - wbb[0]
+                    tx = content_right - tw
+                    draw.text((int(tx), int(cur_y)), wl, fill=(55, 55, 55), font=body_font)
+                    cur_y += lh
+                if cur_y + lh > content_bottom:
+                    break
+            cur_y += gap
+            sec_idx += 1
+            drawn_any = True
+            if cur_y > content_bottom:
+                break
+
+        pages.append(page_img)
+        page_idx += 1
+        if sec_idx >= len(sections):
+            break
+        if not drawn_any:
+            break
+
+    png_list, pdf_bytes = _pil_images_to_png_list_and_pdf(pages)
+    return png_list, pdf_bytes
 
 
 def _render_text_on_background_pages(text_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img_bytes=None, left_cm=1.0, right_cm=1.0):
@@ -3906,12 +4419,28 @@ def _render_merge_section(is_ar: bool):
                 # 3. Extract candidate profile photo (from PDF objects or image crop)
                 profile_img = _extract_profile_image(cv_bytes, is_pdf=cv_is_pdf)
 
-                # 4. Render onto letterhead background (RTL two-column corporate Arabic template)
-                #    Paginated: text from ALL CV pages flows over as many letterhead pages as needed.
-                extracted_page_pngs, merged_pdf_bytes = _render_text_on_background_pages(
-                    cleaned_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img,
-                    left_cm=left_cm, right_cm=right_cm
-                )
+                # 4. Analyze the source CV's own design/layout so the Arabic
+                #    extraction can be rendered on the letterhead using the
+                #    source design instead of the fixed cream-sidebar template.
+                source_design = _analyze_source_design(cv_bytes, is_pdf=cv_is_pdf)
+                use_source_design = bool(source_design and source_design.has_design)
+
+                # 5. Render onto letterhead background.
+                #    Paginated: text from ALL CV pages flows over as many letterhead
+                #    pages as needed. Uses the source CV's own design when it has
+                #    a distinct layout (accent band, strip, framed photo, columns);
+                #    otherwise falls back to the reference two-column template.
+                if use_source_design:
+                    extracted_page_pngs, merged_pdf_bytes = _render_source_design_on_background_pages(
+                        cleaned_lines, bg_bytes, bg_ext, header_px, footer_px,
+                        profile_img, source_design=source_design,
+                        left_cm=left_cm, right_cm=right_cm,
+                    )
+                else:
+                    extracted_page_pngs, merged_pdf_bytes = _render_text_on_background_pages(
+                        cleaned_lines, bg_bytes, bg_ext, header_px, footer_px, profile_img,
+                        left_cm=left_cm, right_cm=right_cm
+                    )
                 st.session_state.cv_extracted_img_bytes = extracted_page_pngs[0] if extracted_page_pngs else b""
                 st.session_state.cv_extracted_pdf_bytes = merged_pdf_bytes
                 st.session_state.cv_extracted_page_images = extracted_page_pngs
