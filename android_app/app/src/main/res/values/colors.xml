@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Exact Web App 2026 Luxury Executive Palette (from app.py) -->
+    <color name="luxury_gold">#D4AF37</color>
+    <color name="luxury_gold_light">#F2D57E</color>
+    <color name="deep_gold">#B8860B</color>
+    <color name="luxury_navy">#001F3F</color>
+    <color name="solid_dark">#0A0A0A</color>
+    <color name="status_bar_dark">#000B17</color>
+    <color name="pure_black">#000000</color>
+    <color name="surface_card">#161B26</color>
+    <color name="text_main">#F4F4F4</color>
+    <color name="text_dim">#A0A0A0</color>
+    <color name="accent_green">#00FF41</color>
+    <color name="whatsapp_green">#25D366</color>
+    <color name="danger_red">#C62828</color>
+</resources>

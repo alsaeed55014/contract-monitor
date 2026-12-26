@@ -1,0 +1,1167 @@
+package com.alsaeed.philippinelaborsupply
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ActivityNotFoundException
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.Base64
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.AppCompatButton
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URLDecoder
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var swipeRefresh: SwipeRefreshLayout
+    private lateinit var webView: WebView
+    private lateinit var topProgressBar: ProgressBar
+    private lateinit var splashOverlay: LinearLayout
+    private lateinit var splashStatusText: TextView
+    private lateinit var offlineOverlay: FrameLayout
+    private lateinit var offlineTitleAr: TextView
+    private lateinit var offlineTitleEn: TextView
+    private lateinit var offlineMessage: TextView
+    private lateinit var btnRetry: AppCompatButton
+    private lateinit var btnNetworkSettings: AppCompatButton
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var lastBackPressedAt: Long = 0L
+    private var hasMainFrameError: Boolean = false
+    private var isSplashDismissed: Boolean = false
+
+    @Volatile
+    private var isWebPageAtTop: Boolean = true
+
+    @Volatile
+    private var lastCapturedDownloadName: String? = null
+
+    private var pendingDownloadAction: (() -> Unit)? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val splashTimeoutRunnable = Runnable {
+        dismissSplash()
+    }
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        if (result.resultCode != RESULT_OK || result.data == null) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        val data = result.data!!
+        val uris = mutableListOf<Uri>()
+        val clipData = data.clipData
+        if (clipData != null && clipData.itemCount > 0) {
+            for (i in 0 until clipData.itemCount) {
+                clipData.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+
+        callback.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingDownloadAction
+        pendingDownloadAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            Toast.makeText(this, R.string.permission_storage_denied, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Optional: download notifications work when granted */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        configureSystemBars()
+        bindViews()
+        createDownloadNotificationChannel()
+        requestNotificationPermissionIfNeeded()
+        configureSwipeRefresh()
+        configureWebView()
+        configureBackNavigation()
+        registerNetworkObserver()
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState)
+            dismissSplash()
+        } else {
+            loadAppUrl()
+        }
+    }
+
+    private fun configureSystemBars() {
+        window.statusBarColor = ContextCompat.getColor(this, R.color.status_bar_dark)
+        window.navigationBarColor = ContextCompat.getColor(this, R.color.pure_black)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+    }
+
+    private fun bindViews() {
+        swipeRefresh = findViewById(R.id.swipeRefresh)
+        webView = findViewById(R.id.webView)
+        topProgressBar = findViewById(R.id.topProgressBar)
+        splashOverlay = findViewById(R.id.splashOverlay)
+        splashStatusText = findViewById(R.id.splashStatusText)
+        offlineOverlay = findViewById(R.id.offlineOverlay)
+        offlineTitleAr = findViewById(R.id.offlineTitleAr)
+        offlineTitleEn = findViewById(R.id.offlineTitleEn)
+        offlineMessage = findViewById(R.id.offlineMessage)
+        btnRetry = findViewById(R.id.btnRetry)
+        btnNetworkSettings = findViewById(R.id.btnNetworkSettings)
+
+        btnRetry.setOnClickListener {
+            retryConnection()
+        }
+
+        btnNetworkSettings.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_SETTINGS))
+                } catch (_: Exception) {
+                    // Ignore if settings unavailable
+                }
+            }
+        }
+    }
+
+    private fun configureSwipeRefresh() {
+        swipeRefresh.setColorSchemeColors(
+            ContextCompat.getColor(this, R.color.luxury_gold),
+            ContextCompat.getColor(this, R.color.luxury_gold_light),
+            ContextCompat.getColor(this, R.color.deep_gold)
+        )
+        swipeRefresh.setProgressBackgroundColorSchemeColor(
+            ContextCompat.getColor(this, R.color.surface_card)
+        )
+
+        // Only allow pull-to-refresh when both WebView and Streamlit's inner scroll container are at the very top
+        swipeRefresh.setOnChildScrollUpCallback { _, _ ->
+            !isWebPageAtTop || webView.scrollY > 0
+        }
+
+        swipeRefresh.setOnRefreshListener {
+            if (!isNetworkAvailable()) {
+                swipeRefresh.isRefreshing = false
+                showOfflineScreen(isNoInternet = true)
+            } else {
+                hasMainFrameError = false
+                if (webView.url.isNullOrBlank() || webView.url == "about:blank") {
+                    webView.loadUrl(BuildConfig.APP_URL)
+                } else {
+                    webView.reload()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        webView.setBackgroundColor(Color.parseColor("#000000"))
+
+        val settings = webView.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.allowFileAccess = true
+        settings.allowContentAccess = true
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(true)
+        settings.loadWithOverviewMode = true
+        settings.useWideViewPort = true
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
+        settings.setSupportZoom(false)
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+
+        // Keep standard Chrome Mobile UA (removing "; wv" token so Streamlit & external web tools behave smoothly)
+        val defaultUa = settings.userAgentString
+        if (!defaultUa.isNullOrBlank()) {
+            settings.userAgentString = defaultUa.replace("; wv)", ")").replace("Version/4.0 ", "")
+        }
+
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+
+        webView.addJavascriptInterface(AndroidWebBridge(), "AndroidBridge")
+
+        webView.webViewClient = object : WebViewClient() {
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val url = request?.url?.toString() ?: return false
+                return handleUrlNavigation(url)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                hasMainFrameError = false
+                if (url != null && url != "about:blank") {
+                    topProgressBar.visibility = View.VISIBLE
+                    topProgressBar.progress = 15
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                swipeRefresh.isRefreshing = false
+                topProgressBar.visibility = View.GONE
+                CookieManager.getInstance().flush()
+
+                if (!hasMainFrameError && url != null && url != "about:blank") {
+                    hideOfflineScreen()
+                    injectNativeAppEnhancements()
+                    // Safety timeout in case Streamlit WebSocket takes longer on cold start
+                    mainHandler.removeCallbacks(splashTimeoutRunnable)
+                    mainHandler.postDelayed(splashTimeoutRunnable, 8000L)
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val code = error?.errorCode ?: 0
+                    // Ignore transient cancellations caused by redirects or external intents
+                    if (code == WebViewClient.ERROR_UNKNOWN && request.url?.scheme != "https" && request.url?.scheme != "http") {
+                        return
+                    }
+                    hasMainFrameError = true
+                    swipeRefresh.isRefreshing = false
+                    topProgressBar.visibility = View.GONE
+                    dismissSplash()
+                    showOfflineScreen(isNoInternet = !isNetworkAvailable())
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                if (newProgress in 1..99) {
+                    topProgressBar.visibility = View.VISIBLE
+                    topProgressBar.progress = newProgress
+                } else {
+                    topProgressBar.visibility = View.GONE
+                }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                // Cancel any previously unresolved chooser callback to avoid WebView lockup
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+
+                val acceptTypes = fileChooserParams?.acceptTypes ?: emptyArray()
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+
+                val resolvedMimeTypes = resolveMimeTypes(acceptTypes)
+                val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    if (resolvedMimeTypes.isNotEmpty()) {
+                        putExtra(Intent.EXTRA_MIME_TYPES, resolvedMimeTypes.toTypedArray())
+                    }
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                }
+
+                val chooser = Intent.createChooser(
+                    contentIntent,
+                    getString(R.string.file_chooser_title)
+                )
+
+                return try {
+                    fileChooserLauncher.launch(chooser)
+                    true
+                } catch (_: Exception) {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                    false
+                }
+            }
+
+            // Handle target="_blank" links (e.g. WhatsApp links, Google Sheets, PDF previews)
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val tempWebView = WebView(this@MainActivity)
+                tempWebView.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView?,
+                        req: WebResourceRequest?
+                    ): Boolean {
+                        val targetUrl = req?.url?.toString()
+                        if (!targetUrl.isNullOrBlank()) {
+                            if (!handleUrlNavigation(targetUrl)) {
+                                webView.loadUrl(targetUrl)
+                            }
+                        }
+                        tempWebView.destroy()
+                        return true
+                    }
+                }
+                transport.webView = tempWebView
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            handleFileDownload(url, userAgent, contentDisposition, mimeType)
+        }
+    }
+
+    private fun configureBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (offlineOverlay.visibility == View.VISIBLE) {
+                    handleDoubleBackToExit()
+                    return
+                }
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    handleDoubleBackToExit()
+                }
+            }
+        })
+    }
+
+    private fun handleDoubleBackToExit() {
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressedAt < 2000L) {
+            finish()
+        } else {
+            lastBackPressedAt = now
+            Toast.makeText(this, R.string.press_back_again, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun loadAppUrl() {
+        if (!isNetworkAvailable()) {
+            dismissSplash()
+            showOfflineScreen(isNoInternet = true)
+            return
+        }
+        hasMainFrameError = false
+        hideOfflineScreen()
+        splashStatusText.setText(R.string.loading_system)
+        mainHandler.removeCallbacks(splashTimeoutRunnable)
+        mainHandler.postDelayed(splashTimeoutRunnable, 15000L)
+        webView.loadUrl(BuildConfig.APP_URL)
+    }
+
+    private fun retryConnection() {
+        if (!isNetworkAvailable()) {
+            Toast.makeText(this, R.string.offline_title_ar, Toast.LENGTH_SHORT).show()
+            return
+        }
+        hasMainFrameError = false
+        hideOfflineScreen()
+        topProgressBar.visibility = View.VISIBLE
+        topProgressBar.progress = 20
+        val currentUrl = webView.url
+        if (currentUrl.isNullOrBlank() || currentUrl == "about:blank") {
+            webView.loadUrl(BuildConfig.APP_URL)
+        } else {
+            webView.reload()
+        }
+    }
+
+    private fun showOfflineScreen(isNoInternet: Boolean) {
+        if (isNoInternet) {
+            offlineTitleAr.setText(R.string.offline_title_ar)
+            offlineTitleEn.setText(R.string.offline_title_en)
+            offlineMessage.setText(R.string.offline_description)
+        } else {
+            offlineTitleAr.setText(R.string.error_title_ar)
+            offlineTitleEn.setText(R.string.error_title_en)
+            offlineMessage.setText(R.string.error_description)
+        }
+        offlineOverlay.visibility = View.VISIBLE
+    }
+
+    private fun hideOfflineScreen() {
+        offlineOverlay.visibility = View.GONE
+    }
+
+    private fun dismissSplash() {
+        if (isSplashDismissed) return
+        isSplashDismissed = true
+        mainHandler.removeCallbacks(splashTimeoutRunnable)
+        splashOverlay.animate()
+            .alpha(0f)
+            .setDuration(280L)
+            .withEndAction {
+                splashOverlay.visibility = View.GONE
+                splashOverlay.alpha = 1f
+            }
+            .start()
+    }
+
+    /**
+     * Inject CSS + lightweight scroll/download/ready bridge so the hosted Streamlit app
+     * feels indistinguishable from a native luxury Android app.
+     */
+    private fun injectNativeAppEnhancements() {
+        val js = """
+            (function() {
+                try {
+                    if (!document.getElementById('pls-native-style')) {
+                        var style = document.createElement('style');
+                        style.id = 'pls-native-style';
+                        style.innerHTML = [
+                            'html, body { background-color: #000000 !important; overscroll-behavior-y: contain; }',
+                            'footer, #MainMenu, [data-testid="stToolbar"], [data-testid="stDecoration"],',
+                            '[data-testid="manage-app-button"], .stDeployButton, [class*="viewerBadge"],',
+                            '[class*="StatusWidget"] { display: none !important; visibility: hidden !important; }',
+                            'header[data-testid="stHeader"] { background: transparent !important; }'
+                        ].join('\n');
+                        document.head.appendChild(style);
+                    }
+
+                    // Track top scroll across window + Streamlit's inner scrollable containers
+                    if (!window.__plsScrollHooked) {
+                        window.__plsScrollHooked = true;
+                        var reportScroll = function() {
+                            var winTop = window.scrollY || document.documentElement.scrollTop || 0;
+                            var c1 = document.querySelector('[data-testid="stAppViewContainer"]');
+                            var c2 = document.querySelector('section.main');
+                            var c3 = document.querySelector('[data-testid="stSidebarContent"]');
+                            var t1 = c1 ? c1.scrollTop : 0;
+                            var t2 = c2 ? c2.scrollTop : 0;
+                            var t3 = c3 ? c3.scrollTop : 0;
+                            var atTop = (winTop <= 2 && t1 <= 2 && t2 <= 2 && t3 <= 2);
+                            if (window.AndroidBridge && window.AndroidBridge.updateScrollTop) {
+                                window.AndroidBridge.updateScrollTop(atTop);
+                            }
+                        };
+                        document.addEventListener('scroll', reportScroll, true);
+                        window.addEventListener('scroll', reportScroll, true);
+                        setInterval(reportScroll, 600);
+                    }
+
+                    // Capture download attribute filename on anchor clicks (for Streamlit blob/data downloads)
+                    if (!window.__plsDownloadHooked) {
+                        window.__plsDownloadHooked = true;
+                        document.addEventListener('click', function(ev) {
+                            var a = ev.target && ev.target.closest ? ev.target.closest('a[download], a[href^="blob:"], a[href^="data:"]') : null;
+                            if (a && window.AndroidBridge && window.AndroidBridge.setPendingDownloadName) {
+                                var fname = a.getAttribute('download') || '';
+                                if (fname) {
+                                    window.AndroidBridge.setPendingDownloadName(fname);
+                                }
+                            }
+                        }, true);
+                    }
+
+                    // Notify Android when Streamlit has actually rendered content so splash fades cleanly
+                    if (!window.__plsReadyWatch) {
+                        window.__plsReadyWatch = true;
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                            tries++;
+                            var appRoot = document.querySelector('[data-testid="stAppViewContainer"]') || document.querySelector('.stApp');
+                            var hasContent = appRoot && appRoot.innerText && appRoot.innerText.trim().length > 0;
+                            if (hasContent || tries >= 25) {
+                                clearInterval(timer);
+                                if (window.AndroidBridge && window.AndroidBridge.onAppReady) {
+                                    window.AndroidBridge.onAppReady();
+                                }
+                            }
+                        }, 250);
+                    }
+                } catch (e) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    /**
+     * Route WhatsApp, phone, email, intent://, and external domains cleanly to native Android apps.
+     */
+    private fun handleUrlNavigation(rawUrl: String): Boolean {
+        val url = rawUrl.trim()
+        val lower = url.lowercase(Locale.ROOT)
+
+        // 1. WhatsApp deep links & web links -> launch WhatsApp app directly
+        if (lower.startsWith("whatsapp://") ||
+            lower.contains("://wa.me/") ||
+            lower.endsWith("://wa.me") ||
+            lower.contains("://api.whatsapp.com/") ||
+            lower.contains("://chat.whatsapp.com/") ||
+            lower.contains("://web.whatsapp.com/send")
+        ) {
+            openWhatsAppLink(url)
+            return true
+        }
+
+        // 2. Phone / SMS / Email
+        if (lower.startsWith("tel:") || lower.startsWith("mailto:") || lower.startsWith("sms:")) {
+            return openExternalIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }
+
+        // 3. Android intent:// URIs
+        if (lower.startsWith("intent://")) {
+            return try {
+                val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (intent.resolveActivity(packageManager) != null) {
+                    startActivity(intent)
+                } else {
+                    val fallbackUrl = intent.getStringExtra("browser_fallback_url")
+                    if (!fallbackUrl.isNullOrBlank()) {
+                        openExternalIntent(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)))
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                true
+            }
+        }
+
+        // 4. Keep Streamlit app & its internal resources inside WebView
+        val uri = Uri.parse(url)
+        val host = uri.host?.lowercase(Locale.ROOT) ?: ""
+        val appHost = Uri.parse(BuildConfig.APP_URL).host?.lowercase(Locale.ROOT) ?: ""
+        if (host == appHost ||
+            host.endsWith(".streamlit.app") ||
+            host.endsWith(".streamlit.io") ||
+            host == "accounts.google.com"
+        ) {
+            return false
+        }
+
+        // 5. External websites (e.g. Google Sheets links) open in system browser / matching app
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return openExternalIntent(Intent(Intent.ACTION_VIEW, uri))
+        }
+
+        return false
+    }
+
+    private fun openWhatsAppLink(rawUrl: String) {
+        // Rewrite desktop web.whatsapp.com/send links to api.whatsapp.com/send so native WhatsApp intercepts them
+        val targetUrl = rawUrl.replace(
+            Regex("^https?://web\\.whatsapp\\.com/send", RegexOption.IGNORE_CASE),
+            "https://api.whatsapp.com/send"
+        )
+        val uri = Uri.parse(targetUrl)
+
+        // Prefer WhatsApp Messenger, then WhatsApp Business, then generic Android handler
+        val preferredPackages = listOf("com.whatsapp", "com.whatsapp.w4b")
+        for (pkg in preferredPackages) {
+            if (isPackageInstalled(pkg)) {
+                val waIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    startActivity(waIntent)
+                    return
+                } catch (_: ActivityNotFoundException) {
+                    // Try next option
+                }
+            }
+        }
+
+        // Fallback to any registered handler (browser / alternate WhatsApp client)
+        val genericIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (!openExternalIntent(genericIntent)) {
+            Toast.makeText(this, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun isPackageInstalled(packageName: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openExternalIntent(intent: Intent): Boolean {
+        return try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Unified download handler supporting:
+     * 1) HTTP/HTTPS files (Streamlit /media/ PDFs, Excel .xlsx, DOCX, PNGs) via DownloadManager
+     * 2) blob: URLs via injected JS FileReader bridge
+     * 3) data:...;base64,... URLs directly in Kotlin
+     */
+    private fun handleFileDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        val guessedName = extractFileName(url, contentDisposition, mimeType)
+        val resolvedMime = resolveDownloadMimeType(guessedName, mimeType)
+
+        when {
+            url.startsWith("blob:", ignoreCase = true) -> {
+                fetchBlobViaJavascript(url, guessedName, resolvedMime)
+            }
+            url.startsWith("data:", ignoreCase = true) -> {
+                runWithLegacyStoragePermission {
+                    saveDataUriToDownloads(url, guessedName, resolvedMime)
+                }
+            }
+            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> {
+                runWithLegacyStoragePermission {
+                    enqueueHttpDownload(url, userAgent, guessedName, resolvedMime)
+                }
+            }
+            else -> {
+                Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun runWithLegacyStoragePermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            action()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            action()
+        } else {
+            pendingDownloadAction = action
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    private fun enqueueHttpDownload(
+        url: String,
+        userAgent: String?,
+        fileName: String,
+        mimeType: String
+    ) {
+        try {
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setMimeType(mimeType)
+                val cookies = CookieManager.getInstance().getCookie(url)
+                if (!cookies.isNullOrBlank()) {
+                    addRequestHeader("Cookie", cookies)
+                }
+                if (!userAgent.isNullOrBlank()) {
+                    addRequestHeader("User-Agent", userAgent)
+                }
+                setTitle(fileName)
+                setDescription(getString(R.string.app_name))
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, getString(R.string.download_started, fileName), Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.download_failed, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun fetchBlobViaJavascript(blobUrl: String, fileName: String, mimeType: String) {
+        val safeBlobUrl = blobUrl.replace("\\", "\\\\").replace("'", "\\'")
+        val safeFileName = fileName.replace("\\", "\\\\").replace("'", "\\'")
+        val safeMime = mimeType.replace("\\", "\\\\").replace("'", "\\'")
+
+        val js = """
+            (function() {
+                fetch('$safeBlobUrl')
+                    .then(function(res) { return res.blob(); })
+                    .then(function(blob) {
+                        var reader = new FileReader();
+                        reader.onloadend = function() {
+                            if (window.AndroidBridge && window.AndroidBridge.saveBase64File) {
+                                window.AndroidBridge.saveBase64File(
+                                    reader.result || '',
+                                    '$safeFileName',
+                                    blob.type || '$safeMime'
+                                );
+                            }
+                        };
+                        reader.readAsDataURL(blob);
+                    })
+                    .catch(function() {
+                        if (window.AndroidBridge && window.AndroidBridge.onDownloadError) {
+                            window.AndroidBridge.onDownloadError();
+                        }
+                    });
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun saveDataUriToDownloads(dataUri: String, rawFileName: String, rawMimeType: String) {
+        ioExecutor.execute {
+            try {
+                val commaIndex = dataUri.indexOf(',')
+                if (commaIndex == -1) throw IllegalArgumentException("Invalid data URI")
+
+                val header = dataUri.substring(0, commaIndex)
+                val base64Payload = dataUri.substring(commaIndex + 1)
+                val headerMime = header.removePrefix("data:").substringBefore(";").ifBlank { rawMimeType }
+                val finalMime = resolveDownloadMimeType(rawFileName, headerMime)
+                val finalFileName = ensureFileExtension(rawFileName, finalMime)
+                val bytes = Base64.decode(base64Payload, Base64.DEFAULT)
+
+                val savedUri = writeBytesToDownloads(bytes, finalFileName, finalMime)
+                mainHandler.post {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.download_saved, finalFileName),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    if (savedUri != null) {
+                        showDownloadCompleteNotification(finalFileName, savedUri, finalMime)
+                    }
+                }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    Toast.makeText(this, R.string.download_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun writeBytesToDownloads(bytes: ByteArray, fileName: String, mimeType: String): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = uniqueFile(dir, fileName)
+            FileOutputStream(outFile).use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            FileProvider.getUriForFile(this, "${BuildConfig.APPLICATION_ID}.fileprovider", outFile)
+        }
+    }
+
+    private fun uniqueFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val base = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "${base}_$counter$ext")
+            counter++
+        }
+        return candidate
+    }
+
+    private fun createDownloadNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                DOWNLOAD_CHANNEL_ID,
+                getString(R.string.download_notif_channel),
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun showDownloadCompleteNotification(fileName: String, uri: Uri, mimeType: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+
+        val openIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            fileName.hashCode(),
+            Intent.createChooser(openIntent, fileName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(this, DOWNLOAD_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .setContentTitle(getString(R.string.download_notif_title))
+            .setContentText("$fileName • ${getString(R.string.download_notif_tap)}")
+            .setColor(ContextCompat.getColor(this, R.color.luxury_gold))
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify((System.currentTimeMillis() and 0x7FFFFFFF).toInt(), notification)
+    }
+
+    private fun extractFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+        val captured = lastCapturedDownloadName
+        lastCapturedDownloadName = null
+        if (!captured.isNullOrBlank()) {
+            return sanitizeFileName(captured)
+        }
+
+        // Parse RFC 5987 UTF-8 filenames first (preserves Arabic names cleanly)
+        if (!contentDisposition.isNullOrBlank()) {
+            val utf8Match = Regex("filename\\*\\s*=\\s*UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)
+            if (utf8Match != null) {
+                val decoded = try {
+                    URLDecoder.decode(utf8Match.groupValues[1].trim().trim('"'), "UTF-8")
+                } catch (_: Exception) {
+                    utf8Match.groupValues[1]
+                }
+                if (decoded.isNotBlank()) return sanitizeFileName(decoded)
+            }
+
+            val stdMatch = Regex("filename\\s*=\\s*\"?([^\";\\r\\n]+)\"?", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)
+            if (stdMatch != null && stdMatch.groupValues[1].isNotBlank()) {
+                return sanitizeFileName(stdMatch.groupValues[1].trim())
+            }
+        }
+
+        if (url.startsWith("http", ignoreCase = true)) {
+            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            if (!guessed.isNullOrBlank() && guessed != "downloadfile.bin") {
+                return sanitizeFileName(guessed)
+            }
+        }
+
+        val timestamp = System.currentTimeMillis()
+        val ext = extensionForMime(mimeType)
+        return "document_$timestamp.$ext"
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+        return if (cleaned.isNotBlank()) cleaned else "document_${System.currentTimeMillis()}.pdf"
+    }
+
+    private fun resolveDownloadMimeType(fileName: String, rawMime: String?): String {
+        val lower = fileName.lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".xlsx") -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            lower.endsWith(".xls") -> "application/vnd.ms-excel"
+            lower.endsWith(".csv") -> "text/csv"
+            lower.endsWith(".docx") -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            lower.endsWith(".doc") -> "application/msword"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            !rawMime.isNullOrBlank() && rawMime != "application/octet-stream" -> rawMime
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun extensionForMime(mimeType: String?): String {
+        return when (mimeType?.lowercase(Locale.ROOT)) {
+            "application/pdf" -> "pdf"
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+            "application/vnd.ms-excel" -> "xls"
+            "text/csv" -> "csv"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+            "application/msword" -> "doc"
+            "image/png" -> "png"
+            "image/jpeg" -> "jpg"
+            else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
+        }
+    }
+
+    private fun ensureFileExtension(fileName: String, mimeType: String): String {
+        if (fileName.contains('.')) return fileName
+        return "$fileName.${extensionForMime(mimeType)}"
+    }
+
+    /**
+     * Convert Streamlit acceptTypes (which may contain ".pdf", ".docx", ".xlsx", "image/*")
+     * into valid Android MIME types so the system file picker never disables CV/Excel files.
+     */
+    private fun resolveMimeTypes(acceptTypes: Array<String>): List<String> {
+        val result = linkedSetOf<String>()
+        val mimeMap = MimeTypeMap.getSingleton()
+
+        for (raw in acceptTypes) {
+            for (token in raw.split(",")) {
+                val item = token.trim().lowercase(Locale.ROOT)
+                if (item.isBlank()) {
+                    continue
+                }
+                if (item == "*/*") {
+                    return emptyList() // Allow all files cleanly
+                }
+                if (item.contains("/")) {
+                    result.add(item)
+                } else {
+                    val ext = item.removePrefix(".")
+                    when (ext) {
+                        "pdf" -> result.add("application/pdf")
+                        "xlsx" -> result.add("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        "xls" -> result.add("application/vnd.ms-excel")
+                        "csv" -> {
+                            result.add("text/csv")
+                            result.add("text/comma-separated-values")
+                        }
+                        "docx" -> result.add("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                        "doc" -> result.add("application/msword")
+                        "png" -> result.add("image/png")
+                        "jpg", "jpeg" -> result.add("image/jpeg")
+                        "webp" -> result.add("image/webp")
+                        else -> {
+                            mimeMap.getMimeTypeFromExtension(ext)?.let { result.add(it) }
+                        }
+                    }
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun registerNetworkObserver() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post {
+                    if (offlineOverlay.visibility == View.VISIBLE) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.connection_restored,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        retryConnection()
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                // Brief grace period avoids false offline flash while switching between Wi-Fi and mobile data
+                mainHandler.postDelayed({
+                    if (!isNetworkAvailable()) {
+                        showOfflineScreen(isNoInternet = true)
+                    }
+                }, 1200L)
+            }
+        }
+        networkCallback = callback
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+        } catch (_: Exception) {
+            // Safe fallback if system restricts network callbacks
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        webView.saveState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.onResume()
+    }
+
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        webView.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        networkCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        ioExecutor.shutdown()
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    private inner class AndroidWebBridge {
+
+        @JavascriptInterface
+        fun onAppReady() {
+            mainHandler.post { dismissSplash() }
+        }
+
+        @JavascriptInterface
+        fun updateScrollTop(isAtTop: Boolean) {
+            isWebPageAtTop = isAtTop
+        }
+
+        @JavascriptInterface
+        fun setPendingDownloadName(name: String?) {
+            if (!name.isNullOrBlank()) {
+                lastCapturedDownloadName = name
+            }
+        }
+
+        @JavascriptInterface
+        fun saveBase64File(dataUri: String, fileName: String, mimeType: String) {
+            mainHandler.post {
+                runWithLegacyStoragePermission {
+                    saveDataUriToDownloads(dataUri, sanitizeFileName(fileName), mimeType)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onDownloadError() {
+            mainHandler.post {
+                Toast.makeText(this@MainActivity, R.string.download_failed, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    companion object {
+        private const val DOWNLOAD_CHANNEL_ID = "pls_downloads_channel"
+    }
+}

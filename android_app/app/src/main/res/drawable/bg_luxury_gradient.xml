@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- Exact match to web app .stApp radial-gradient(circle at top right, #001F3F, #000000) -->
+    <gradient
+        android:centerColor="#06101F"
+        android:centerX="0.88"
+        android:centerY="0.10"
+        android:endColor="#000000"
+        android:gradientRadius="520dp"
+        android:startColor="#001F3F"
+        android:type="radial" />
+</shape>

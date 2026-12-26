@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- English App Name requested by user: توريد عمالة فلبينية -->
+    <string name="app_name">Philippine Labor Supply</string>
+    <string name="app_subtitle_ar">توريد العمالة الفلبينية</string>
+    <string name="app_credit">Programmed by Alsaeed Alwazzan</string>
+
+    <!-- Splash & Loading -->
+    <string name="loading_system">جاري تحميل النظام... • Loading System...</string>
+    <string name="waking_server">جاري تشغيل الخادم السحابي... • Waking Server...</string>
+
+    <!-- Offline / Error Screen -->
+    <string name="offline_title_ar">لا يوجد اتصال بالإنترنت</string>
+    <string name="offline_title_en">No Internet Connection</string>
+    <string name="offline_description">يرجى التحقق من اتصال الواي فاي أو بيانات الجوال ثم إعادة المحاولة.\nPlease check your internet connection and try again.</string>
+    <string name="error_title_ar">تعذّر الاتصال بالخادم</string>
+    <string name="error_title_en">Unable to Reach Server</string>
+    <string name="error_description">حدث خطأ مؤقت أثناء تحميل الصفحة. تأكد من الإنترنت وأعد المحاولة.\nA temporary connection error occurred. Please retry.</string>
+    <string name="btn_retry">إعادة المحاولة  •  Retry</string>
+    <string name="btn_network_settings">إعدادات الشبكة  •  Network Settings</string>
+
+    <!-- Interactive Messages -->
+    <string name="press_back_again">اضغط مرة أخرى للخروج • Press back again to exit</string>
+    <string name="download_started">جاري تنزيل الملف: %1$s</string>
+    <string name="download_saved">تم حفظ الملف في التنزيلات: %1$s</string>
+    <string name="download_failed">تعذّر تنزيل الملف. حاول مرة أخرى.</string>
+    <string name="download_notif_channel">التنزيلات • Downloads</string>
+    <string name="download_notif_title">اكتمل التنزيل • Download Complete</string>
+    <string name="download_notif_tap">اضغط لفتح الملف • Tap to open</string>
+    <string name="whatsapp_not_found">تطبيق واتساب غير مثبّت على هذا الجهاز</string>
+    <string name="file_chooser_title">اختر ملف السيرة الذاتية أو المستند</string>
+    <string name="permission_storage_denied">يرجى السماح بصلاحية التخزين لحفظ الملفات</string>
+    <string name="connection_restored">عاد الاتصال بالإنترنت • جاري التحديث...</string>
+</resources>
