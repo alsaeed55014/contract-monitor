@@ -734,6 +734,18 @@ def get_css(lang='ar'):
             position: relative !important;
         }}
 
+        div[data-testid="stCheckbox"] label[data-baseweb="checkbox"] > span:first-of-type {{
+            order: 1 !important;
+            flex-shrink: 0 !important;
+            width: 22px !important;
+            height: 22px !important;
+            min-width: 22px !important;
+            min-height: 22px !important;
+            border-radius: 6px !important;
+            border-width: 2px !important;
+            margin: 0 !important;
+        }}
+
         div[data-testid="stCheckbox"] label div[data-testid="stWidgetLabel"],
         div[data-testid="stCheckbox"] label div[data-testid="stMarkdownContainer"] {{
             order: 2 !important;
@@ -1271,10 +1283,9 @@ def get_css(lang='ar'):
             font-weight: bold !important;
         }}
 
-        /* Neon Glow Around Inputs - Supports BOTH Streamlit 1.69 (stTextInputRootElement) & Legacy (data-baseweb) */
+        /* Neon Glow Around Inputs - Supports BOTH Streamlit 1.54 (BaseWeb) & 1.69 (React Aria) with ONE clean border */
         div[data-testid="stForm"] div[data-testid="stTextInputRootElement"],
-        div[data-testid="stForm"] div[data-baseweb="input"],
-        div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+        div[data-testid="stForm"] div[data-baseweb="input"] {{
             display: flex !important;
             flex-direction: row !important;
             align-items: center !important;
@@ -1282,7 +1293,7 @@ def get_css(lang='ar'):
             min-height: 48px !important;
             padding: 0 10px !important;
             background: rgba(12, 22, 38, 0.92) !important;
-            border: 1.5px solid rgba(255, 255, 255, 0.52) !important;
+            border: 1.5px solid rgba(255, 255, 255, 0.55) !important;
             border-radius: 12px !important;
             overflow: hidden !important;
             /* Layered shadows for a 'halo' light effect */
@@ -1292,9 +1303,18 @@ def get_css(lang='ar'):
             transition: all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
         }}
 
+        /* Inner BaseWeb base-input stays transparent & borderless so 1.54 never shows double borders */
+        div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+            flex: 1 1 auto !important;
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            padding: 0 !important;
+            min-height: 0 !important;
+        }}
+
         div[data-testid="stForm"] div[data-testid="stTextInputRootElement"]:focus-within,
-        div[data-testid="stForm"] div[data-baseweb="input"]:focus-within,
-        div[data-testid="stForm"] div[data-baseweb="base-input"]:focus-within {{
+        div[data-testid="stForm"] div[data-baseweb="input"]:focus-within {{
             box-shadow: 0 0 25px rgba(255, 255, 255, 0.7), 
                         0 0 45px rgba(255, 255, 255, 0.28), 
                         inset 0 0 10px rgba(255, 255, 255, 0.12) !important;
@@ -1357,6 +1377,10 @@ def get_css(lang='ar'):
             color: #FFFFFF !important;
             text-shadow: none !important;
             transform: none !important;
+            cursor: pointer !important;
+            pointer-events: auto !important;
+            position: relative !important;
+            z-index: 5 !important;
         }}
 
         div[data-testid="stForm"] div[data-testid="stTextInput"] button:hover,
@@ -1935,15 +1959,20 @@ def get_css(lang='ar'):
                 font-weight: bold !important;
             }}
 
-            /* Login Input Fields Mobile Overrides (Pure White text on Luxury Dark background — Streamlit 1.69 + Legacy) */
+            /* Login Input Fields Mobile Overrides (Pure White text on Luxury Dark background — Single clean border) */
             div[data-testid="stForm"] div[data-testid="stTextInputRootElement"],
-            div[data-testid="stForm"] div[data-baseweb="input"],
-            div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+            div[data-testid="stForm"] div[data-baseweb="input"] {{
                 background: rgba(12, 22, 38, 0.94) !important;
                 border: 1.5px solid rgba(255, 255, 255, 0.6) !important;
                 border-radius: 12px !important;
                 min-height: 48px !important;
                 box-shadow: 0 0 15px rgba(212, 175, 55, 0.25) !important;
+            }}
+            div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+                background: transparent !important;
+                border: none !important;
+                box-shadow: none !important;
+                min-height: 0 !important;
             }}
             div[data-testid="stForm"] .stTextInput input,
             div[data-testid="stForm"] div[data-testid="stTextInput"] input,
@@ -3168,10 +3197,9 @@ if st.session_state.get('_is_mobile_app'):
                 background: linear-gradient(180deg, #B8860B, #F2D57E) !important;
                 border-radius: 10px !important;
             }
-            /* Force pure white username & password text & sleek dark boxes inside mobile app (Streamlit 1.69 + Legacy) */
+            /* Force pure white username & password text & sleek dark boxes inside mobile app (Single clean border) */
             div[data-testid="stForm"] div[data-testid="stTextInputRootElement"],
-            div[data-testid="stForm"] div[data-baseweb="input"],
-            div[data-testid="stForm"] div[data-baseweb="base-input"] {
+            div[data-testid="stForm"] div[data-baseweb="input"] {
                 display: flex !important;
                 flex-direction: row !important;
                 align-items: center !important;
@@ -3182,6 +3210,13 @@ if st.session_state.get('_is_mobile_app'):
                 border: 1.5px solid rgba(255, 255, 255, 0.62) !important;
                 border-radius: 12px !important;
                 box-shadow: 0 0 15px rgba(255, 255, 255, 0.2) !important;
+            }
+            div[data-testid="stForm"] div[data-baseweb="base-input"] {
+                background: transparent !important;
+                border: none !important;
+                box-shadow: none !important;
+                min-height: 0 !important;
+                padding: 0 !important;
             }
             div[data-testid="stForm"] input:not([type="checkbox"]),
             div[data-testid="stForm"] input[data-testid="stTextInputField"] {
@@ -5414,12 +5449,19 @@ if ('Notification' in window && Notification.permission === 'default') {
     setTimeout(doAutofill, 2500);
     setTimeout(doAutofill, 4000);
     try {
-        var obs = new MutationObserver(function() { doAutofill(); });
+        var obsTimer = null;
+        var obs = new MutationObserver(function() {
+            if (obsTimer) return;
+            obsTimer = setTimeout(function() {
+                obsTimer = null;
+                doAutofill();
+            }, 150);
+        });
         if (document.body) {
             obs.observe(document.body, { childList: true, subtree: true });
         }
     } catch(e) {}
-    try { setInterval(doAutofill, 800); } catch(e) {}
+    try { setInterval(doAutofill, 1500); } catch(e) {}
 })();
 </script>
 """, unsafe_allow_javascript=True)
@@ -5453,10 +5495,15 @@ if ('Notification' in window && Notification.permission === 'default') {
             if lang == "ar"
             else "⚠️ Automatically logged out: Your password was changed by an administrator. Please sign in with the new password."
         )
-    elif st.session_state.get("_is_mobile_app") and not _did_explicit_logout and not _pending_rev:
-        # Self-healing persistent mobile login: if Streamlit Cloud restarted or WebSocket
-        # reconnected without ?mt= while Android STILL holds the user's saved session token,
-        # automatically restore the session immediately without asking the user to log in again!
+    elif (
+        st.session_state.get("_is_mobile_app")
+        and not _did_explicit_logout
+        and not _pending_rev
+        and not st.session_state.get("_mobile_auto_restore_tried")
+    ):
+        # Self-healing persistent mobile login: attempt ONCE per fresh session if Streamlit Cloud
+        # restarted without ?mt= while Android holds the user's saved session token.
+        st.session_state["_mobile_auto_restore_tried"] = True
         _emit_android_bridge_js(
             'var tok = (br.getSavedMobileToken ? br.getSavedMobileToken() : "") || ""; '
             'if (!tok) { try { tok = window.localStorage.getItem("_pls_mt") || ""; } catch(e) {} } '
@@ -5531,6 +5578,13 @@ if ('Notification' in window && Notification.permission === 'default') {
                 else:
                     login_loader = show_loading_hourglass()
                     user = st.session_state.auth.authenticate(u, p.strip())
+                    if not user:
+                        # Refresh users from cloud once in case password was just updated or added
+                        try:
+                            st.session_state.auth.load_users()
+                            user = st.session_state.auth.authenticate(u, p.strip())
+                        except Exception:
+                            pass
                     login_loader.empty()
                     if user:
                         user['username'] = u.lower().strip()
@@ -5578,7 +5632,7 @@ if ('Notification' in window && Notification.permission === 'default') {
     col1, col2, col3 = st.columns([0.5, 2, 0.5]) 
     with col2:
         render_login_box("main")
-        st.caption("build b1017")
+        st.caption("build b1018")
     st.markdown('</div>', unsafe_allow_html=True)
         
 
