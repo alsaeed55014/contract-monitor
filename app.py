@@ -655,6 +655,7 @@ def get_css(lang='ar'):
     <style>
         /* Modern 2026 Luxury Executive Design System */
         @import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400;500;700&family=Inter:wght@300;400;500;600;700&family=Cinzel:wght@500;700&family=Alex+Brush&family=Cairo:wght@400;600;700&family=My+Soul&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap');
         
         :root {{
             --luxury-gold: #D4AF37;
@@ -673,6 +674,39 @@ def get_css(lang='ar'):
             box-sizing: border-box !important;
         }}
 
+        /* Keep Streamlit Skip-to-content link visually hidden even if Emotion CSSOM lags */
+        a[data-testid="stSkipToContent"] {{
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            padding: 0 !important;
+            margin: -1px !important;
+            overflow: hidden !important;
+            clip: rect(0, 0, 0, 0) !important;
+            clip-path: inset(50%) !important;
+            white-space: nowrap !important;
+            border: 0 !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+        }}
+
+        /* Guarantee Material Symbols Rounded ligatures (eye icon, sidebar toggle, chevrons) */
+        [data-testid="stIconMaterial"] {{
+            font-family: 'Material Symbols Rounded' !important;
+            font-weight: normal !important;
+            font-style: normal !important;
+            line-height: 1 !important;
+            letter-spacing: normal !important;
+            text-transform: none !important;
+            display: inline-block !important;
+            white-space: nowrap !important;
+            word-wrap: normal !important;
+            direction: ltr !important;
+            -webkit-font-feature-settings: 'liga' !important;
+            font-feature-settings: 'liga' !important;
+            -webkit-font-smoothing: antialiased !important;
+        }}
+
         html, body, .stApp {{
             direction: {direction} !important;
         }}
@@ -687,23 +721,22 @@ def get_css(lang='ar'):
             direction: {direction} !important;
         }}
 
-        /* Fix Checkbox Spacing - Icon at start, Text at end */
+        /* Fix Checkbox Spacing & Guarantee Visible Checkbox Box (Streamlit 1.69 React Aria + Legacy BaseWeb) */
         div[data-testid="stCheckbox"] label {{
-            display: flex !important;
+            display: inline-flex !important;
             flex-direction: row !important;
             align-items: center !important;
-            gap: 15px !important;
-            width: 100% !important;
+            gap: 12px !important;
+            width: auto !important;
+            max-width: 100% !important;
             justify-content: flex-start !important;
+            cursor: pointer !important;
+            position: relative !important;
         }}
 
-        div[data-testid="stCheckbox"] label div:first-child {{
-            order: 1 !important;
-        }}
-        
+        div[data-testid="stCheckbox"] label div[data-testid="stWidgetLabel"],
         div[data-testid="stCheckbox"] label div[data-testid="stMarkdownContainer"] {{
             order: 2 !important;
-            flex-grow: 1 !important;
             text-align: {checkbox_text_align} !important;
         }}
 
@@ -711,6 +744,69 @@ def get_css(lang='ar'):
             margin: 0 !important;
             font-family: 'Cairo', sans-serif !important;
             font-size: 0.95rem !important;
+        }}
+
+        /* Pure-CSS3 bulletproof box for Login "هل تريد حفظ الدخول" checkbox (zero :has(), works on every Android WebView) */
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] {{
+            display: flex !important;
+            align-items: center !important;
+            justify-content: flex-start !important;
+            width: 100% !important;
+            min-height: 36px !important;
+            padding: 4px 2px !important;
+        }}
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
+            order: 1 !important;
+            flex: 0 0 22px !important;
+            width: 22px !important;
+            height: 22px !important;
+            min-width: 22px !important;
+            min-height: 22px !important;
+            border-radius: 6px !important;
+            border: 2px solid rgba(255, 255, 255, 0.85) !important;
+            background-color: rgba(16, 28, 48, 0.94) !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            box-shadow: 0 0 10px rgba(255, 255, 255, 0.25) !important;
+            margin: 0 !important;
+            transition: all 0.2s ease !important;
+        }}
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label[data-selected="true"] > div:first-of-type:not([data-testid="stWidgetLabel"]),
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"][data-selected="true"] label > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
+            background-color: #D4AF37 !important;
+            border-color: #F2D57E !important;
+            box-shadow: 0 0 14px rgba(212, 175, 55, 0.75) !important;
+        }}
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label > div:first-of-type:not([data-testid="stWidgetLabel"]) svg {{
+            width: 14px !important;
+            height: 14px !important;
+            fill: none !important;
+            stroke: #000000 !important;
+            stroke-width: 3px !important;
+            stroke-linecap: round !important;
+            stroke-linejoin: round !important;
+        }}
+
+        /* Modern browser bonus rule (isolated so older WebViews never drop rules above) */
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label:has(input[type="checkbox"]:checked) > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
+            background-color: #D4AF37 !important;
+            border-color: #F2D57E !important;
+            box-shadow: 0 0 14px rgba(212, 175, 55, 0.75) !important;
+        }}
+        div[data-testid="stCheckbox"] label > div:first-of-type:not([data-testid="stWidgetLabel"]):not(:has(> div)) {{
+            order: 1 !important;
+            flex: 0 0 20px !important;
+            width: 20px !important;
+            height: 20px !important;
+            min-width: 20px !important;
+            min-height: 20px !important;
+            border-radius: 5px !important;
+            border: 1.8px solid rgba(255, 255, 255, 0.65) !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            margin: 0 !important;
         }}
 
         /* Custom Premium Scrollbar */
@@ -1145,6 +1241,26 @@ def get_css(lang='ar'):
             margin: 0 auto 40px auto !important;
         }}
 
+        /* Clean vertical rhythm inside login/data forms even if Emotion CSSOM lags */
+        div[data-testid="stForm"] > div[data-testid="stVerticalBlock"] {{
+            display: flex !important;
+            flex-direction: column !important;
+            gap: 14px !important;
+            width: 100% !important;
+        }}
+
+        /* Hide auto-injected heading anchor links (🔗) inside forms */
+        div[data-testid="stForm"] [data-testid="stHeaderActionElements"],
+        div[data-testid="stForm"] h3 a {{
+            display: none !important;
+        }}
+
+        /* Keep collapsed login username/password labels hidden even if Emotion lags */
+        [class*="st-key-user_main_"] label[data-testid="stWidgetLabel"],
+        [class*="st-key-pass_main_"] label[data-testid="stWidgetLabel"] {{
+            display: none !important;
+        }}
+
         /* White Neon Text Effect */
         div[data-testid="stForm"] h3, 
         div[data-testid="stForm"] label,
@@ -1155,43 +1271,123 @@ def get_css(lang='ar'):
             font-weight: bold !important;
         }}
 
-        /* Neon Glow Around Inputs - ENHANCED HALO EFFECT */
-        div[data-testid="stForm"] div[data-baseweb="input"] {{
-            background: rgba(255, 255, 255, 0.05) !important;
-            border: 1px solid rgba(255, 255, 255, 0.4) !important;
+        /* Neon Glow Around Inputs - Supports BOTH Streamlit 1.69 (stTextInputRootElement) & Legacy (data-baseweb) */
+        div[data-testid="stForm"] div[data-testid="stTextInputRootElement"],
+        div[data-testid="stForm"] div[data-baseweb="input"],
+        div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+            display: flex !important;
+            flex-direction: row !important;
+            align-items: center !important;
+            width: 100% !important;
+            min-height: 48px !important;
+            padding: 0 10px !important;
+            background: rgba(12, 22, 38, 0.92) !important;
+            border: 1.5px solid rgba(255, 255, 255, 0.52) !important;
             border-radius: 12px !important;
+            overflow: hidden !important;
             /* Layered shadows for a 'halo' light effect */
             box-shadow: 0 0 15px rgba(255, 255, 255, 0.2), 
-                        0 0 30px rgba(255, 255, 255, 0.1), 
+                        0 0 30px rgba(255, 255, 255, 0.08), 
                         inset 0 0 5px rgba(255, 255, 255, 0.1) !important;
-            transition: all 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
+            transition: all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
         }}
 
-        div[data-testid="stForm"] div[data-baseweb="input"]:focus-within {{
+        div[data-testid="stForm"] div[data-testid="stTextInputRootElement"]:focus-within,
+        div[data-testid="stForm"] div[data-baseweb="input"]:focus-within,
+        div[data-testid="stForm"] div[data-baseweb="base-input"]:focus-within {{
             box-shadow: 0 0 25px rgba(255, 255, 255, 0.7), 
-                        0 0 45px rgba(255, 255, 255, 0.3), 
-                        inset 0 0 10px rgba(255, 255, 255, 0.1) !important;
+                        0 0 45px rgba(255, 255, 255, 0.28), 
+                        inset 0 0 10px rgba(255, 255, 255, 0.12) !important;
             border-color: #FFFFFF !important;
             transform: scale(1.01) !important;
         }}
 
-        div[data-testid="stForm"] .stTextInput input {{
+        div[data-testid="stForm"] .stTextInput input,
+        div[data-testid="stForm"] div[data-testid="stTextInput"] input,
+        div[data-testid="stForm"] input[data-testid="stTextInputField"] {{
+            flex: 1 1 auto !important;
+            min-width: 0 !important;
+            width: 100% !important;
+            height: 44px !important;
+            padding: 8px 10px !important;
             text-align: center !important;
             background: transparent !important;
             border: none !important;
-            color: white !important;
-            text-shadow: 0 0 2px rgba(255, 255, 255, 0.5) !important;
+            outline: none !important;
+            box-shadow: none !important;
+            color: #FFFFFF !important;
+            -webkit-text-fill-color: #FFFFFF !important;
+            caret-color: #FFFFFF !important;
+            font-weight: 700 !important;
+            font-size: 16px !important;
+            text-shadow: none !important;
+        }}
+
+        div[data-testid="stForm"] .stTextInput input::placeholder,
+        div[data-testid="stForm"] input[data-testid="stTextInputField"]::placeholder {{
+            color: rgba(255, 255, 255, 0.8) !important;
+            -webkit-text-fill-color: rgba(255, 255, 255, 0.8) !important;
+            opacity: 1 !important;
+        }}
+
+        div[data-testid="stForm"] input:not([type="checkbox"]):-webkit-autofill,
+        div[data-testid="stForm"] input:not([type="checkbox"]):-webkit-autofill:focus {{
+            -webkit-text-fill-color: #FFFFFF !important;
+            box-shadow: 0 0 0 1000px #0C1626 inset !important;
+            transition: background-color 5000s ease-in-out 0s !important;
+        }}
+
+        /* Password eye icon & clear buttons inside text inputs: clean, inline, borderless */
+        div[data-testid="stForm"] div[data-testid="stTextInput"] button,
+        div[data-testid="stForm"] button[aria-label*="password" i] {{
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            border-radius: 8px !important;
+            width: 36px !important;
+            min-width: 36px !important;
+            height: 36px !important;
+            min-height: 36px !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            flex: 0 0 auto !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            color: #FFFFFF !important;
+            text-shadow: none !important;
+            transform: none !important;
+        }}
+
+        div[data-testid="stForm"] div[data-testid="stTextInput"] button:hover,
+        div[data-testid="stForm"] button[aria-label*="password" i]:hover {{
+            background: rgba(255, 255, 255, 0.12) !important;
+            border: none !important;
+            box-shadow: none !important;
+            transform: none !important;
+        }}
+
+        div[data-testid="stForm"] div[data-testid="stTextInput"] button svg,
+        div[data-testid="stForm"] div[data-testid="stTextInput"] button [data-testid="stIconMaterial"],
+        div[data-testid="stForm"] button[aria-label*="password" i] svg,
+        div[data-testid="stForm"] button[aria-label*="password" i] [data-testid="stIconMaterial"] {{
+            color: #FFFFFF !important;
+            fill: #FFFFFF !important;
+            font-size: 20px !important;
+            opacity: 0.92 !important;
         }}
 
         /* Checkbox Neon Alignment */
-        div[data-testid="stForm"] .stCheckbox label p {{
+        div[data-testid="stForm"] .stCheckbox label p,
+        div[data-testid="stForm"] div[data-testid="stCheckbox"] label p {{
             color: #FFFFFF !important;
             text-shadow: 0 0 8px #FFF !important;
             font-size: 0.95rem !important;
         }}
 
-        /* Buttons Neon Halo - LARGE WHITE GLOW */
-        div[data-testid="stForm"] button {{
+        /* Submit & Action Buttons Neon Halo (explicitly excludes password-eye icon button) */
+        div[data-testid="stForm"] div[data-testid="stFormSubmitButton"] button,
+        div[data-testid="stForm"] .stButton button {{
             background: rgba(255, 255, 255, 0.1) !important;
             border: 1.5px solid rgba(255, 255, 255, 0.4) !important;
             color: white !important;
@@ -1205,7 +1401,8 @@ def get_css(lang='ar'):
             text-shadow: 0 0 5px #FFF !important;
         }}
 
-        div[data-testid="stForm"] button:hover {{
+        div[data-testid="stForm"] div[data-testid="stFormSubmitButton"] button:hover,
+        div[data-testid="stForm"] .stButton button:hover {{
             background: rgba(255, 255, 255, 0.2) !important;
             box-shadow: 0 0 25px rgba(255, 255, 255, 0.8), 
                         0 0 60px rgba(255, 255, 255, 0.4), 
@@ -1738,30 +1935,37 @@ def get_css(lang='ar'):
                 font-weight: bold !important;
             }}
 
-            /* Login Input Fields Mobile Overrides (Pure White text on Luxury Dark background) */
+            /* Login Input Fields Mobile Overrides (Pure White text on Luxury Dark background — Streamlit 1.69 + Legacy) */
+            div[data-testid="stForm"] div[data-testid="stTextInputRootElement"],
             div[data-testid="stForm"] div[data-baseweb="input"],
             div[data-testid="stForm"] div[data-baseweb="base-input"] {{
-                background: rgba(12, 22, 38, 0.92) !important;
-                border: 1.5px solid rgba(255, 255, 255, 0.55) !important;
+                background: rgba(12, 22, 38, 0.94) !important;
+                border: 1.5px solid rgba(255, 255, 255, 0.6) !important;
+                border-radius: 12px !important;
+                min-height: 48px !important;
                 box-shadow: 0 0 15px rgba(212, 175, 55, 0.25) !important;
             }}
             div[data-testid="stForm"] .stTextInput input,
-            div[data-testid="stForm"] div[data-testid="stTextInput"] input {{
+            div[data-testid="stForm"] div[data-testid="stTextInput"] input,
+            div[data-testid="stForm"] input[data-testid="stTextInputField"] {{
                 color: #FFFFFF !important;
                 -webkit-text-fill-color: #FFFFFF !important;
                 caret-color: #FFFFFF !important;
                 background: transparent !important;
+                border: none !important;
                 text-shadow: none !important;
                 font-weight: 700 !important;
             }}
             div[data-testid="stForm"] .stTextInput input::placeholder,
-            div[data-testid="stForm"] div[data-testid="stTextInput"] input::placeholder {{
-                color: rgba(255, 255, 255, 0.78) !important;
-                -webkit-text-fill-color: rgba(255, 255, 255, 0.78) !important;
+            div[data-testid="stForm"] div[data-testid="stTextInput"] input::placeholder,
+            div[data-testid="stForm"] input[data-testid="stTextInputField"]::placeholder {{
+                color: rgba(255, 255, 255, 0.8) !important;
+                -webkit-text-fill-color: rgba(255, 255, 255, 0.8) !important;
                 opacity: 1 !important;
             }}
             div[data-testid="stForm"] .stTextInput button svg,
-            div[data-testid="stForm"] div[data-testid="stTextInput"] button svg {{
+            div[data-testid="stForm"] div[data-testid="stTextInput"] button svg,
+            div[data-testid="stForm"] div[data-testid="stTextInput"] button [data-testid="stIconMaterial"] {{
                 color: #FFFFFF !important;
                 fill: #FFFFFF !important;
             }}
@@ -2964,30 +3168,57 @@ if st.session_state.get('_is_mobile_app'):
                 background: linear-gradient(180deg, #B8860B, #F2D57E) !important;
                 border-radius: 10px !important;
             }
-            /* Force pure white username & password text & placeholders inside mobile app */
+            /* Force pure white username & password text & sleek dark boxes inside mobile app (Streamlit 1.69 + Legacy) */
+            div[data-testid="stForm"] div[data-testid="stTextInputRootElement"],
             div[data-testid="stForm"] div[data-baseweb="input"],
             div[data-testid="stForm"] div[data-baseweb="base-input"] {
+                display: flex !important;
+                flex-direction: row !important;
+                align-items: center !important;
+                width: 100% !important;
+                min-height: 48px !important;
+                padding: 0 10px !important;
                 background: rgba(12, 22, 38, 0.94) !important;
-                border: 1.5px solid rgba(255, 255, 255, 0.6) !important;
+                border: 1.5px solid rgba(255, 255, 255, 0.62) !important;
+                border-radius: 12px !important;
+                box-shadow: 0 0 15px rgba(255, 255, 255, 0.2) !important;
             }
-            div[data-testid="stForm"] input,
-            div[data-testid="stTextInput"] input {
+            div[data-testid="stForm"] input:not([type="checkbox"]),
+            div[data-testid="stForm"] input[data-testid="stTextInputField"] {
+                color: #FFFFFF !important;
+                -webkit-text-fill-color: #FFFFFF !important;
+                caret-color: #FFFFFF !important;
+                background: transparent !important;
+                border: none !important;
+            }
+            div[data-testid="stTextInput"] input,
+            input[data-testid="stTextInputField"] {
                 color: #FFFFFF !important;
                 -webkit-text-fill-color: #FFFFFF !important;
                 caret-color: #FFFFFF !important;
             }
-            div[data-testid="stForm"] input::placeholder,
-            div[data-testid="stTextInput"] input::placeholder {
+            div[data-testid="stForm"] input:not([type="checkbox"])::placeholder,
+            div[data-testid="stTextInput"] input::placeholder,
+            input[data-testid="stTextInputField"]::placeholder {
                 color: rgba(255, 255, 255, 0.82) !important;
                 -webkit-text-fill-color: rgba(255, 255, 255, 0.82) !important;
                 opacity: 1 !important;
             }
-            div[data-testid="stForm"] input:-webkit-autofill,
-            div[data-testid="stForm"] input:-webkit-autofill:focus {
+            div[data-testid="stForm"] input:not([type="checkbox"]):-webkit-autofill,
+            div[data-testid="stForm"] input:not([type="checkbox"]):-webkit-autofill:focus {
                 -webkit-text-fill-color: #FFFFFF !important;
                 box-shadow: 0 0 0 1000px #0C1626 inset !important;
             }
-            div[data-testid="stForm"] button[aria-label*="password" i] svg {
+            div[data-testid="stForm"] button[aria-label*="password" i],
+            div[data-testid="stForm"] div[data-testid="stTextInput"] button {
+                background: transparent !important;
+                border: none !important;
+                box-shadow: none !important;
+                color: #FFFFFF !important;
+            }
+            div[data-testid="stForm"] button[aria-label*="password" i] svg,
+            div[data-testid="stForm"] button[aria-label*="password" i] [data-testid="stIconMaterial"],
+            div[data-testid="stForm"] div[data-testid="stTextInput"] button [data-testid="stIconMaterial"] {
                 fill: #FFFFFF !important;
                 color: #FFFFFF !important;
             }
@@ -5347,7 +5578,7 @@ if ('Notification' in window && Notification.permission === 'default') {
     col1, col2, col3 = st.columns([0.5, 2, 0.5]) 
     with col2:
         render_login_box("main")
-        st.caption("build b1013a")
+        st.caption("build b1017")
     st.markdown('</div>', unsafe_allow_html=True)
         
 
