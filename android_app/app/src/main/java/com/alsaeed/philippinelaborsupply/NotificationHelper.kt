@@ -21,7 +21,9 @@ import org.json.JSONObject
 
 object NotificationHelper {
 
-    const val ALERT_CHANNEL_ID = "pls_alerts_channel_v2"
+    // Bumped to v3 to force fresh channel settings (loud sound + vibration) on devices
+    // that may have the older channel created with muted/default settings.
+    const val ALERT_CHANNEL_ID = "pls_alerts_channel_v3"
     const val SERVICE_CHANNEL_ID = "pls_monitor_service_v1"
     const val DOWNLOAD_CHANNEL_ID = "pls_downloads_channel"
     const val SERVICE_NOTIFICATION_ID = 202601
@@ -46,7 +48,7 @@ object NotificationHelper {
 
         // 1. High-priority live alerts channel with custom loud luxury bell chime & vibration
         val audioAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setUsage(AudioAttributes.USAGE_ALARM)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
 
@@ -59,9 +61,10 @@ object NotificationHelper {
             enableLights(true)
             lightColor = Color.parseColor("#D4AF37")
             enableVibration(true)
-            vibrationPattern = longArrayOf(0L, 280L, 140L, 280L)
+            vibrationPattern = longArrayOf(0L, 350L, 150L, 350L, 150L, 500L)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             setSound(getChimeUri(context), audioAttrs)
+            setShowBadge(true)
         }
         nm.createNotificationChannel(alertsChannel)
 
@@ -246,14 +249,10 @@ object NotificationHelper {
     }
 
     fun playChimeIfAudible(context: Context) {
-        try {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (am.ringerMode == AudioManager.RINGER_MODE_NORMAL) {
-                playChimeAudio(context)
-            }
-        } catch (_: Exception) {
-            playChimeAudio(context)
-        }
+        // Always play the alert chime for new requests/updates (best effort).
+        // The notification channel also carries the sound; this direct playback is an
+        // extra guarantee on devices that suppress channel sounds in some states.
+        playChimeAudio(context)
     }
 
     fun playChimeAudio(context: Context) {
@@ -261,7 +260,7 @@ object NotificationHelper {
             val mp = MediaPlayer()
             mp.setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )
@@ -279,7 +278,10 @@ object NotificationHelper {
                 }
                 true
             }
-            mp.setOnPreparedListener { player -> player.start() }
+            mp.setOnPreparedListener { player ->
+                try { player.setVolume(1.0f, 1.0f) } catch (_: Exception) {}
+                player.start()
+            }
             mp.prepareAsync()
         } catch (_: Exception) {
             // Ignore audio playback errors if device blocks audio focus

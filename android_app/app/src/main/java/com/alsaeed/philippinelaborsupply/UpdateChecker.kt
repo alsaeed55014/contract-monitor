@@ -82,6 +82,8 @@ object UpdateChecker {
                 if (SessionStore.getLastNotifiedApkCode(appCtx) < remoteCode) {
                     SessionStore.setLastNotifiedApkCode(appCtx, remoteCode)
                     NotificationHelper.showApkUpdateNotification(appCtx, remoteName, downloadUrl)
+                    // Play loud alert so the user notices the update immediately
+                    NotificationHelper.playChimeIfAudible(appCtx)
                 }
 
                 if (onUpdateAvailable != null) {
