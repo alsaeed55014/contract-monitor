@@ -450,14 +450,21 @@ class MainActivity : AppCompatActivity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
-        // Keep standard Chrome Mobile UA + durable PLSAndroidApp marker & detected WhatsApp apps
-        // so Streamlit Cloud ALWAYS recognizes the Android app even if query params are cleared
+        // Keep standard Chrome Mobile UA + durable PLSAndroidApp marker & short WhatsApp codes.
+        // CRITICAL: NEVER include the word "whatsapp" (e.g. "com.whatsapp") in User-Agent —
+        // Streamlit Cloud's bot/prerender proxy matches "whatsapp" as the WhatsApp link-preview
+        // crawler and serves a dead static script-stripped HTML snapshot where no buttons work!
         val defaultUa = settings.userAgentString.orEmpty()
             .replace("; wv)", ")")
             .replace("Version/4.0 ", "")
         val waCodes = WhatsAppHelper.getInstalledCodesParam(this)
-        val waPkg = WhatsAppHelper.resolveEffectivePackage(this).orEmpty()
-        settings.userAgentString = "$defaultUa PLSAndroidApp/${BuildConfig.VERSION_NAME} WA_APPS($waCodes) WA_PKG($waPkg)".trim()
+        val waSelCode = when (WhatsAppHelper.resolveEffectivePackage(this)) {
+            WhatsAppHelper.PKG_WHATSAPP -> "wa"
+            WhatsAppHelper.PKG_WHATSAPP_BUSINESS -> "w4b"
+            else -> ""
+        }
+        val waSelPart = if (waSelCode.isNotEmpty()) " WA_SEL($waSelCode)" else ""
+        settings.userAgentString = "$defaultUa PLSAndroidApp/${BuildConfig.VERSION_NAME} WA_APPS($waCodes)$waSelPart".trim()
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)

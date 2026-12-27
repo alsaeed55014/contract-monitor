@@ -3097,6 +3097,12 @@ try:
         if _ua_apps_m and '_mobile_wa_apps' not in st.session_state:
             _parsed_apps = [a.strip() for a in _ua_apps_m.group(1).split(',') if a.strip() and a.strip() != 'none']
             st.session_state['_mobile_wa_apps'] = _parsed_apps
+        _ua_sel_m = re.search(r'WA_SEL\(([^)]*)\)', _req_ua)
+        if _ua_sel_m and not st.session_state.get('_mobile_wa_pkg'):
+            _sel_code = _ua_sel_m.group(1).strip().lower()
+            _sel_map = {'wa': 'com.whatsapp', 'w4b': 'com.whatsapp.w4b'}
+            if _sel_code in _sel_map:
+                st.session_state['_mobile_wa_pkg'] = _sel_map[_sel_code]
         _ua_pkg_m = re.search(r'WA_PKG\(([^)]*)\)', _req_ua)
         if _ua_pkg_m and not st.session_state.get('_mobile_wa_pkg'):
             _parsed_pkg = _ua_pkg_m.group(1).strip()
@@ -5701,153 +5707,7 @@ if ('Notification' in window && Notification.permission === 'default') {
     col1, col2, col3 = st.columns([0.5, 2, 0.5]) 
     with col2:
         render_login_box("main")
-        st.caption("build b1020")
-        if st.session_state.get("_is_mobile_app"):
-            _diag_ua = ""
-            try:
-                _hdrs = st.context.headers if hasattr(st, "context") else {}
-                _raw_ua = str(_hdrs.get("User-Agent") or _hdrs.get("user-agent") or "")
-                _m_chr = re.search(r"(Chrome/[\d.]+|Chromium/[\d.]+|HuaweiBrowser/[\d.]+|AppleWebKit/[\d.]+)", _raw_ua)
-                _m_and = re.search(r"(Android [^;)]+)", _raw_ua)
-                _m_app = re.search(r"(PLSAndroidApp/[^\s]+)", _raw_ua)
-                _parts = [m.group(1) for m in (_m_chr, _m_and, _m_app) if m]
-                _diag_ua = " | ".join(_parts) if _parts else _raw_ua[:90]
-            except Exception as _de:
-                _diag_ua = f"ua_err:{_de}"
-            st.markdown(
-                f'<div id="pls-mob-diag" style="font-size:11px;line-height:1.4;color:#F2D57E;background:rgba(0,0,0,0.75);'
-                f'border:1px solid rgba(212,175,55,0.4);border-radius:8px;padding:6px 8px;margin-top:6px;direction:ltr;'
-                f'text-align:left;font-family:monospace;word-break:break-all;">'
-                f'SRV: {_diag_ua}<br/><span id="pls-mob-diag-js">JS: waiting...</span></div>',
-                unsafe_allow_html=True,
-            )
-            st.html(
-                r"""
-<script>
-(function() {
-    var errs = [];
-    var touchCnt = 0;
-    var clickCnt = 0;
-    var lastTap = "-";
-    function hasReactOnClick(btn) {
-        if (!btn) return 0;
-        var ks = Object.keys(btn);
-        for (var i = 0; i < ks.length; i++) {
-            if (ks[i].indexOf("__reactProps") === 0) {
-                var p = btn[ks[i]];
-                if (p && typeof p.onClick === "function") return 1;
-            }
-        }
-        return 0;
-    }
-    function testInsertRule() {
-        var stEl = null;
-        try {
-            stEl = document.createElement("style");
-            stEl.appendChild(document.createTextNode(""));
-            (document.head || document.documentElement).appendChild(stEl);
-            if (!stEl.sheet || !stEl.sheet.insertRule) return 0;
-            stEl.sheet.insertRule(".pls-ir-t{display:inline}", 0);
-            var ok = (stEl.sheet.cssRules && stEl.sheet.cssRules.length === 1) ? 1 : 0;
-            return ok;
-        } catch (e) {
-            return 0;
-        } finally {
-            try { if (stEl && stEl.parentNode) stEl.parentNode.removeChild(stEl); } catch (e2) {}
-        }
-    }
-    function renderDiag() {
-        try {
-            var el = document.getElementById("pls-mob-diag-js");
-            if (!el) return;
-            var br = !!(window.AndroidBridge || (window.parent && window.parent.AndroidBridge) || (window.top && window.top.AndroidBridge));
-            var frm = (window.self !== window.top) ? 1 : 0;
-            var emoTags = document.querySelectorAll('style[data-emotion]');
-            var emoRules = 0;
-            for (var i = 0; i < emoTags.length; i++) {
-                try {
-                    emoRules += (emoTags[i].sheet && emoTags[i].sheet.cssRules) ? emoTags[i].sheet.cssRules.length : -1;
-                } catch (e) { emoRules -= 100; }
-            }
-            var allStyles = document.querySelectorAll("style");
-            var totalRules = 0;
-            for (var j = 0; j < allStyles.length; j++) {
-                try {
-                    if (allStyles[j].sheet && allStyles[j].sheet.cssRules) {
-                        totalRules += allStyles[j].sheet.cssRules.length;
-                    }
-                } catch (e) {}
-            }
-            var ir = testInsertRule();
-            var cb = document.querySelector('div[data-testid="stCheckbox"] input[type="checkbox"]');
-            var cbOp = cb ? window.getComputedStyle(cb).opacity : "?";
-            var rootEl = document.getElementById("root");
-            var rc = 0;
-            if (rootEl) {
-                var rks = Object.keys(rootEl);
-                for (var r = 0; r < rks.length; r++) {
-                    if (rks[r].indexOf("__reactContainer") === 0) { rc = 1; break; }
-                }
-            }
-            var subBtn = document.querySelector('div[data-testid="stFormSubmitButton"] button');
-            var eyeBtn = document.querySelector('button[aria-label*="password" i]');
-            var sc = hasReactOnClick(subBtn);
-            var ec = hasReactOnClick(eyeBtn);
-            var ho = (typeof Object.hasOwn === "function") ? 1 : 0;
-            var cl = (typeof structuredClone === "function") ? 1 : 0;
-            var ua = (navigator.userAgent || "").match(/(Chrome\/[\d.]+|Version\/[\d.]+|wv)/g);
-            el.textContent =
-                "JS:OK | br:" + (br ? 1 : 0) + " frm:" + frm +
-                " | ua:" + (ua ? ua.join(" ") : "?") +
-                " | emo:" + emoTags.length + "/" + emoRules +
-                " | sty:" + allStyles.length + "/" + totalRules +
-                " | ir:" + ir + " cbOp:" + cbOp +
-                " | rc:" + rc + " sc:" + sc + " ec:" + ec +
-                " | ho:" + ho + " cl:" + cl +
-                " | ts:" + touchCnt + " c:" + clickCnt + "(" + lastTap + ")" +
-                (errs.length ? " | ERR:" + errs.slice(0, 2).join(" ; ") : "");
-        } catch (e) {
-            try {
-                var el2 = document.getElementById("pls-mob-diag-js");
-                if (el2) el2.textContent = "DIAG_ERR:" + e;
-            } catch (e2) {}
-        }
-    }
-    if (!window.__plsDiagHooked) {
-        window.__plsDiagHooked = true;
-        window.addEventListener("error", function(ev) {
-            errs.push((ev.message || "err") + "@" + (ev.lineno || 0));
-            renderDiag();
-        }, true);
-        window.addEventListener("unhandledrejection", function(ev) {
-            errs.push("rej:" + (ev.reason ? String(ev.reason) : "?"));
-            renderDiag();
-        });
-        document.addEventListener("touchstart", function() {
-            touchCnt++;
-            renderDiag();
-        }, true);
-        document.addEventListener("click", function(ev) {
-            clickCnt++;
-            var t = ev.target;
-            var b = (t && t.closest) ? t.closest("button,input,label") : t;
-            var lbl = "";
-            if (b) {
-                lbl = (b.getAttribute("aria-label") || b.textContent || "").replace(/\s+/g, " ").trim().slice(0, 12);
-            }
-            lastTap = (b ? b.tagName : (t ? t.tagName : "?")) + ":" + lbl;
-            renderDiag();
-        }, true);
-    }
-    renderDiag();
-    setTimeout(renderDiag, 500);
-    setTimeout(renderDiag, 1500);
-    setTimeout(renderDiag, 3500);
-})();
-</script>
-""",
-                unsafe_allow_javascript=True,
-            )
+        st.caption("build b1021")
     st.markdown('</div>', unsafe_allow_html=True)
         
 
