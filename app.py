@@ -329,8 +329,39 @@ class AuthManager:
     def hash_password(self, password):
         return hashlib.sha256(str(password).encode()).hexdigest()
 
+    @staticmethod
+    def _strip_invisible(text):
+        if text is None:
+            return ""
+        return re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", "", str(text))
+
+    @staticmethod
+    def _normalize_digits(text):
+        trans = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+        return str(text).translate(trans)
+
+    def refresh_from_cloud(self):
+        """Synchronously pull the latest users from Google Sheets AppUsers (with local fallback)."""
+        try:
+            from src.logic.users_cloud import USERS_LOCK, pull_users
+            with USERS_LOCK:
+                cloud = pull_users()
+                if isinstance(cloud, dict) and cloud:
+                    merged, _ = self._build_cloud_merged(cloud)
+                    self.users = merged
+                    self._cloud_loaded = True
+                    self._cloud_sync_done.set()
+                    self._write_local_users()
+                    return True
+        except Exception as e:
+            print(f"[AUTH] synchronous cloud refresh failed: {e}")
+        self.load_users()
+        return bool(self._local_loaded or self._cloud_loaded)
+
     def authenticate(self, username, password):
-        username = username.lower().strip()
+        username = self._strip_invisible(username).lower().strip()
+        if not username:
+            return None
         # On a fresh host (no local users.json) or for a user not yet in the
         # local cache, wait briefly for the initial cloud sync to finish so
         # cloud users (and the real admin password) are available.
@@ -341,9 +372,18 @@ class AuthManager:
         if not self._local_loaded and not self._cloud_loaded:
             return None
         if username in self.users:
-            stored_hash = self.users[username].get("password")
-            if stored_hash == self.hash_password(password):
-                return self.users[username]
+            stored_hash = str(self.users[username].get("password", "") or "").strip()
+            raw_pw = str(password or "")
+            candidates = [raw_pw]
+            clean_pw = self._strip_invisible(raw_pw).strip()
+            if clean_pw not in candidates:
+                candidates.append(clean_pw)
+            ascii_pw = self._normalize_digits(clean_pw)
+            if ascii_pw not in candidates:
+                candidates.append(ascii_pw)
+            for cand in candidates:
+                if cand and stored_hash == self.hash_password(cand):
+                    return self.users[username]
         return None
 
     def add_user(self, username, password, role="viewer", f_ar="", fa_ar="", f_en="", fa_en=""):
@@ -640,7 +680,6 @@ def get_base64_image(image_path):
         return base64.b64encode(img_file.read()).decode()
 
 @st.cache_data(ttl=600, show_spinner=False)
-@st.cache_data(show_spinner=False)
 def get_css(lang='ar'):
     """Generate optimized CSS based on language direction."""
     direction = 'rtl' if lang == 'ar' else 'ltr'
@@ -721,7 +760,7 @@ def get_css(lang='ar'):
             direction: {direction} !important;
         }}
 
-        /* Fix Checkbox Spacing & Guarantee Visible Checkbox Box (Streamlit 1.69 React Aria + Legacy BaseWeb) */
+        /* Fix Checkbox Spacing & Guarantee Visible Checkbox Box (Streamlit 1.54 BaseWeb + 1.69 React Aria fallback) */
         div[data-testid="stCheckbox"] label {{
             display: inline-flex !important;
             flex-direction: row !important;
@@ -736,7 +775,7 @@ def get_css(lang='ar'):
 
         div[data-testid="stCheckbox"] label[data-baseweb="checkbox"] > span:first-of-type {{
             order: 1 !important;
-            flex-shrink: 0 !important;
+            flex: 0 0 22px !important;
             width: 22px !important;
             height: 22px !important;
             min-width: 22px !important;
@@ -746,9 +785,25 @@ def get_css(lang='ar'):
             margin: 0 !important;
         }}
 
+        div[data-testid="stCheckbox"] label[data-baseweb="checkbox"] > div {{
+            order: 2 !important;
+            flex: 0 1 auto !important;
+            width: auto !important;
+            min-width: 0 !important;
+            height: auto !important;
+            min-height: 0 !important;
+            border: none !important;
+            background: transparent !important;
+            box-shadow: none !important;
+            padding: 0 !important;
+            margin: 0 !important;
+        }}
+
         div[data-testid="stCheckbox"] label div[data-testid="stWidgetLabel"],
         div[data-testid="stCheckbox"] label div[data-testid="stMarkdownContainer"] {{
             order: 2 !important;
+            width: auto !important;
+            min-width: 0 !important;
             text-align: {checkbox_text_align} !important;
         }}
 
@@ -756,9 +811,11 @@ def get_css(lang='ar'):
             margin: 0 !important;
             font-family: 'Cairo', sans-serif !important;
             font-size: 0.95rem !important;
+            white-space: normal !important;
+            word-break: normal !important;
         }}
 
-        /* Pure-CSS3 bulletproof box for Login "هل تريد حفظ الدخول" checkbox (zero :has(), works on every Android WebView) */
+        /* Login "هل تريد حفظ الدخول" checkbox container & crisp outline (leaves BaseWeb checkmark SVG intact) */
         [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] {{
             display: flex !important;
             align-items: center !important;
@@ -767,7 +824,12 @@ def get_css(lang='ar'):
             min-height: 36px !important;
             padding: 4px 2px !important;
         }}
-        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label[data-baseweb="checkbox"] > span:first-of-type {{
+            box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.78), 0 0 10px rgba(255, 255, 255, 0.25) !important;
+        }}
+
+        /* React Aria fallback ONLY (strictly excludes BaseWeb checkbox so label text wrapper is never touched) */
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label:not([data-baseweb="checkbox"]) > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
             order: 1 !important;
             flex: 0 0 22px !important;
             width: 22px !important;
@@ -784,13 +846,13 @@ def get_css(lang='ar'):
             margin: 0 !important;
             transition: all 0.2s ease !important;
         }}
-        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label[data-selected="true"] > div:first-of-type:not([data-testid="stWidgetLabel"]),
-        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"][data-selected="true"] label > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label:not([data-baseweb="checkbox"])[data-selected="true"] > div:first-of-type:not([data-testid="stWidgetLabel"]),
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"][data-selected="true"] label:not([data-baseweb="checkbox"]) > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
             background-color: #D4AF37 !important;
             border-color: #F2D57E !important;
             box-shadow: 0 0 14px rgba(212, 175, 55, 0.75) !important;
         }}
-        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label > div:first-of-type:not([data-testid="stWidgetLabel"]) svg {{
+        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label:not([data-baseweb="checkbox"]) > div:first-of-type:not([data-testid="stWidgetLabel"]) svg {{
             width: 14px !important;
             height: 14px !important;
             fill: none !important;
@@ -798,27 +860,6 @@ def get_css(lang='ar'):
             stroke-width: 3px !important;
             stroke-linecap: round !important;
             stroke-linejoin: round !important;
-        }}
-
-        /* Modern browser bonus rule (isolated so older WebViews never drop rules above) */
-        [class*="st-key-persist_main_"] div[data-testid="stCheckbox"] label:has(input[type="checkbox"]:checked) > div:first-of-type:not([data-testid="stWidgetLabel"]) {{
-            background-color: #D4AF37 !important;
-            border-color: #F2D57E !important;
-            box-shadow: 0 0 14px rgba(212, 175, 55, 0.75) !important;
-        }}
-        div[data-testid="stCheckbox"] label > div:first-of-type:not([data-testid="stWidgetLabel"]):not(:has(> div)) {{
-            order: 1 !important;
-            flex: 0 0 20px !important;
-            width: 20px !important;
-            height: 20px !important;
-            min-width: 20px !important;
-            min-height: 20px !important;
-            border-radius: 5px !important;
-            border: 1.8px solid rgba(255, 255, 255, 0.65) !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            margin: 0 !important;
         }}
 
         /* Custom Premium Scrollbar */
@@ -1305,7 +1346,11 @@ def get_css(lang='ar'):
 
         /* Inner BaseWeb base-input stays transparent & borderless so 1.54 never shows double borders */
         div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+            display: flex !important;
+            flex-direction: row !important;
+            align-items: center !important;
             flex: 1 1 auto !important;
+            width: 100% !important;
             background: transparent !important;
             border: none !important;
             box-shadow: none !important;
@@ -1357,20 +1402,20 @@ def get_css(lang='ar'):
             transition: background-color 5000s ease-in-out 0s !important;
         }}
 
-        /* Password eye icon & clear buttons inside text inputs: clean, inline, borderless */
+        /* Password eye icon & clear buttons inside text inputs: clean, inline, borderless, large mobile tap target */
         div[data-testid="stForm"] div[data-testid="stTextInput"] button,
         div[data-testid="stForm"] button[aria-label*="password" i] {{
             background: transparent !important;
             border: none !important;
             box-shadow: none !important;
             border-radius: 8px !important;
-            width: 36px !important;
-            min-width: 36px !important;
-            height: 36px !important;
-            min-height: 36px !important;
+            width: 44px !important;
+            min-width: 44px !important;
+            height: 44px !important;
+            min-height: 44px !important;
             padding: 0 !important;
             margin: 0 !important;
-            flex: 0 0 auto !important;
+            flex: 0 0 44px !important;
             display: inline-flex !important;
             align-items: center !important;
             justify-content: center !important;
@@ -1379,8 +1424,10 @@ def get_css(lang='ar'):
             transform: none !important;
             cursor: pointer !important;
             pointer-events: auto !important;
+            touch-action: manipulation !important;
+            -webkit-tap-highlight-color: rgba(255, 255, 255, 0.25) !important;
             position: relative !important;
-            z-index: 5 !important;
+            z-index: 10 !important;
         }}
 
         div[data-testid="stForm"] div[data-testid="stTextInput"] button:hover,
@@ -1398,7 +1445,8 @@ def get_css(lang='ar'):
             color: #FFFFFF !important;
             fill: #FFFFFF !important;
             font-size: 20px !important;
-            opacity: 0.92 !important;
+            opacity: 0.94 !important;
+            pointer-events: none !important;
         }}
 
         /* Checkbox Neon Alignment */
@@ -1969,6 +2017,10 @@ def get_css(lang='ar'):
                 box-shadow: 0 0 15px rgba(212, 175, 55, 0.25) !important;
             }}
             div[data-testid="stForm"] div[data-baseweb="base-input"] {{
+                display: flex !important;
+                flex-direction: row !important;
+                align-items: center !important;
+                width: 100% !important;
                 background: transparent !important;
                 border: none !important;
                 box-shadow: none !important;
@@ -3131,6 +3183,7 @@ if query_params.get('bg_monitor') == '1':
 if st.session_state.user is None and query_params.get('mt'):
     _mt_val = str(query_params.get('mt', '') or '').strip()
     st.session_state['_is_mobile_app'] = True
+    st.session_state['_mobile_auto_restore_tried'] = True
     _restored_user, _mt_err = _verify_mobile_token(
         _mt_val,
         st.session_state.auth,
@@ -3212,6 +3265,10 @@ if st.session_state.get('_is_mobile_app'):
                 box-shadow: 0 0 15px rgba(255, 255, 255, 0.2) !important;
             }
             div[data-testid="stForm"] div[data-baseweb="base-input"] {
+                display: flex !important;
+                flex-direction: row !important;
+                align-items: center !important;
+                width: 100% !important;
                 background: transparent !important;
                 border: none !important;
                 box-shadow: none !important;
@@ -3250,12 +3307,23 @@ if st.session_state.get('_is_mobile_app'):
                 border: none !important;
                 box-shadow: none !important;
                 color: #FFFFFF !important;
+                width: 44px !important;
+                min-width: 44px !important;
+                height: 44px !important;
+                min-height: 44px !important;
+                flex: 0 0 44px !important;
+                touch-action: manipulation !important;
+                pointer-events: auto !important;
+                position: relative !important;
+                z-index: 10 !important;
             }
             div[data-testid="stForm"] button[aria-label*="password" i] svg,
             div[data-testid="stForm"] button[aria-label*="password" i] [data-testid="stIconMaterial"],
+            div[data-testid="stForm"] div[data-testid="stTextInput"] button svg,
             div[data-testid="stForm"] div[data-testid="stTextInput"] button [data-testid="stIconMaterial"] {
                 fill: #FFFFFF !important;
                 color: #FFFFFF !important;
+                pointer-events: none !important;
             }
         </style>
         """,
@@ -5579,9 +5647,10 @@ if ('Notification' in window && Notification.permission === 'default') {
                     login_loader = show_loading_hourglass()
                     user = st.session_state.auth.authenticate(u, p.strip())
                     if not user:
-                        # Refresh users from cloud once in case password was just updated or added
+                        # Refresh users synchronously from cloud AppUsers once in case
+                        # startup sync hadn't completed or password was just updated
                         try:
-                            st.session_state.auth.load_users()
+                            st.session_state.auth.refresh_from_cloud()
                             user = st.session_state.auth.authenticate(u, p.strip())
                         except Exception:
                             pass
@@ -5632,7 +5701,7 @@ if ('Notification' in window && Notification.permission === 'default') {
     col1, col2, col3 = st.columns([0.5, 2, 0.5]) 
     with col2:
         render_login_box("main")
-        st.caption("build b1018")
+        st.caption("build b1019")
     st.markdown('</div>', unsafe_allow_html=True)
         
 
