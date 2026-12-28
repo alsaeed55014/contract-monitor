@@ -69,6 +69,12 @@ try:
         invalidate_cloud_users_cache as _invalidate_mobile_users_cache,
         build_notification_snapshot as _build_mobile_notif_snapshot,
     )
+    from src.core.notification_l10n import (
+        build_worker_notification_texts as _build_worker_notif_texts,
+        build_customer_notification_texts as _build_customer_notif_texts,
+        translate_notification_value as _translate_notif_value,
+        contains_arabic as _contains_arabic,
+    )
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
@@ -102,6 +108,12 @@ except ImportError:
         validate_active_session as _validate_active_session,
         invalidate_cloud_users_cache as _invalidate_mobile_users_cache,
         build_notification_snapshot as _build_mobile_notif_snapshot,
+    )
+    from core.notification_l10n import (
+        build_worker_notification_texts as _build_worker_notif_texts,
+        build_customer_notification_texts as _build_customer_notif_texts,
+        translate_notification_value as _translate_notif_value,
+        contains_arabic as _contains_arabic,
     )
 
 try:
@@ -3063,7 +3075,13 @@ if 'user' not in st.session_state:
 # this browser; the user always presses دخول explicitly.
 
 if 'lang' not in st.session_state:
-    st.session_state.lang = 'ar'
+    # Respect the Android app's persisted UI language (?lang=en|ar) on fresh sessions,
+    # including the headless background monitor. Defaults to Arabic on desktop.
+    try:
+        _qp_lang = str(st.query_params.get('lang', '') or '').strip().lower()
+    except Exception:
+        _qp_lang = ''
+    st.session_state.lang = 'en' if _qp_lang == 'en' else 'ar'
 if 'last_login_time' not in st.session_state:
     st.session_state.last_login_time = 0
 if 'notifications' not in st.session_state:
@@ -3136,6 +3154,13 @@ def _emit_android_bridge_js(js_body: str) -> None:
         unsafe_allow_javascript=True,
     )
 
+# Sync Android native notification language after a language toggle (post-rerun)
+_pending_lang_sync = st.session_state.pop('_pending_ui_lang_sync', None)
+if _pending_lang_sync in ('ar', 'en') and st.session_state.get('_is_mobile_app'):
+    _emit_android_bridge_js(
+        f'if (br.onUiLanguageChanged) br.onUiLanguageChanged({json.dumps(_pending_lang_sync)});'
+    )
+
 # Ultra-lightweight headless background monitor mode for the Android Foreground Service.
 # Checks live Admin user revocation (deleted / password changed) & streams new worker/customer
 # notification snapshots every 20 seconds without loading the heavy dashboard UI or spamming login history.
@@ -3168,7 +3193,10 @@ if query_params.get('bg_monitor') == '1':
             return
         if _bg_user is not None:
             try:
-                _snap = _build_mobile_notif_snapshot(st.session_state.db)
+                _snap = _build_mobile_notif_snapshot(
+                    st.session_state.db,
+                    lang=st.session_state.get('lang', 'ar'),
+                )
                 _snap_js = json.dumps(json.dumps(_snap, ensure_ascii=False))
                 _emit_android_bridge_js(
                     f'if (br.onNotificationSnapshot) br.onNotificationSnapshot({_snap_js});'
@@ -3345,6 +3373,15 @@ if not os.path.exists(IMG_PATH):
 def toggle_lang():
     if st.session_state.lang == 'ar': st.session_state.lang = 'en'
     else: st.session_state.lang = 'ar'
+    # Keep the URL in sync so a fresh Streamlit session (e.g. WebSocket reconnect)
+    # boots in the currently selected language instead of a stale ?lang= value.
+    try:
+        st.query_params['lang'] = st.session_state.lang
+    except Exception:
+        pass
+    # Call sites invoke st.rerun() right after this; mark the change so the bridge
+    # script is emitted during the fresh run (output emitted before st.rerun can be dropped).
+    st.session_state['_pending_ui_lang_sync'] = st.session_state.lang
 
 
 # 11. CV Detail Panel Helper
@@ -5791,7 +5828,10 @@ document.addEventListener('click', function() {
 
     # 1b. Push live per-device notification snapshot to Android app (fires native heads-up notification + sound)
     try:
-        _mob_snap = _build_mobile_notif_snapshot(st.session_state.db)
+        _mob_snap = _build_mobile_notif_snapshot(
+            st.session_state.db,
+            lang=st.session_state.get('lang', 'ar'),
+        )
         _mob_snap_js = json.dumps(json.dumps(_mob_snap, ensure_ascii=False))
         _emit_android_bridge_js(
             f'if (br.onNotificationSnapshot) br.onNotificationSnapshot({_mob_snap_js});'
@@ -5804,6 +5844,19 @@ document.addEventListener('click', function() {
     if st.session_state.get('notif_triggered'):
         notifs = st.session_state.get('notifications', [])
         notif_count = len(notifs)
+        _mon_lang = st.session_state.get('lang', 'ar')
+        if _mon_lang == 'en':
+            _browser_notif_title = "Alsaeed System - New Notification"
+            _browser_notif_body = (
+                f"You have {notif_count} new notification"
+                if notif_count == 1
+                else f"You have {notif_count} new notifications"
+            )
+        else:
+            _browser_notif_title = "نظام السعيد - إشعار جديد"
+            _browser_notif_body = f"لديك {notif_count} إشعارات جديدة"
+        _browser_notif_title_js = json.dumps(_browser_notif_title, ensure_ascii=False)
+        _browser_notif_body_js = json.dumps(_browser_notif_body, ensure_ascii=False)
         st.components.v1.html(f"""
 <script>
 (async function(){{
@@ -5827,8 +5880,8 @@ document.addEventListener('click', function() {
     }} catch(e) {{ console.error('Notif audio failed:', e); }}
     
     if ('Notification' in window && Notification.permission === 'granted') {{
-        new Notification('نظام السعيد - إشعار جديد', {{
-            body: 'لديك {notif_count} إشعارات جديدة',
+        new Notification({_browser_notif_title_js}, {{
+            body: {_browser_notif_body_js},
             icon: '🔔',
             tag: 'alsaeed-notif',
             requireInteraction: true
@@ -5841,7 +5894,11 @@ document.addEventListener('click', function() {
 
     # 3. Sound Test Diagnostic
     if st.session_state.get('test_sound'):
-        st.toast("🔔 Testing Notification Sound...")
+        st.toast(
+            "🔔 Testing Notification Sound..."
+            if st.session_state.get('lang', 'ar') == 'en'
+            else "🔔 جاري تجربة صوت التنبيه..."
+        )
         _emit_android_bridge_js('if (br.testNotificationSound) br.testNotificationSound();')
         st.components.v1.html("""
 <script>
@@ -5946,19 +6003,18 @@ def check_notifications():
                 religion = str(get_row_val(row, ["الديانة", "Religion"], '---'))
 
                 flag = get_flag(nat)
-                
-                # Build detailed notification message
-                preview = "🆕 تسجيل عامل جديد\n"
-                preview += f"الاسم : {name} 👤\n"
-                preview += f"الجنسية : {nat} {flag}\n"
-                preview += f"الوظيفة : {job} 💼\n"
-                preview += f"المدينة : {loc} 📍\n"
-                if age and age != '---':
-                    preview += f"العمر : {age} 🎂\n"
-                if religion and religion != '---':
-                    preview += f"الديانة : {religion} 🕌\n"
-                if phone and phone != '---':
-                    preview += f"الجوال : {phone} 📱"
+                # Build bilingual notification text (Arabic kept intact + fully English)
+                _w_texts = _build_worker_notif_texts(
+                    name=name,
+                    nat=nat,
+                    job=job,
+                    loc=loc,
+                    phone=phone,
+                    age=age,
+                    religion=religion,
+                    flag=flag,
+                    compact=False,
+                )
 
                 notif_id = f"worker_{name}_{get_saudi_time().strftime('%H%M%S')}"
                 # Avoid duplicate notifications
@@ -5966,8 +6022,10 @@ def check_notifications():
                 if notif_id not in existing_ids:
                     st.session_state.notifications.append({
                         'id': notif_id,
-                        'title': '🆕 تسجيل عامل جديد',
-                        'msg': preview,
+                        'title': _w_texts['title_ar'],
+                        'msg': f"{_w_texts['title_ar']}\n{_w_texts['body_ar']}",
+                        'title_en': _w_texts['title_en'],
+                        'msg_en': f"{_w_texts['title_en']}\n{_w_texts['body_en']}",
                         'time': get_saudi_time().strftime('%H:%M'),
                         'type': 'worker'
                     })
@@ -5999,30 +6057,20 @@ def check_notifications():
                 contract = str(get_row_val(row, ["نوع العقد", "Contract Type"], '---'))
 
                 flag = get_flag(nat)
-                
-                # Gender Icons
-                g_clean = str(gender_val).lower()
-                g_icon = "🚻"
-                if any(x in g_clean for x in ["رجال", "ذكر", "male"]): g_icon = "🚹"
-                elif any(x in g_clean for x in ["نساء", "أنثى", "female", "بنت"]): g_icon = "🚺"
-                
-                # Build detailed notification message
-                preview = "🔔 طلب عميل جديد\n"
-                preview += f"الشركة : {company} 🏢\n"
-                if pic and pic != '---':
-                    preview += f"المسؤول : {pic} 👤\n"
-                if phone and phone != '---' and phone != '':
-                    preview += f"الجوال : {phone} 📱\n"
-                preview += f"الفئة : {gender_val} {g_icon}\n"
-                preview += f"الجنسية : {nat} {flag}\n"
-                if loc and loc != '---':
-                    preview += f"الموقع : {loc} 📍\n"
-                if salary and salary != '---':
-                    preview += f"الراتب المتوقع : {salary} 💰\n"
-                if exp and exp != '---':
-                    preview += f"الخبرة : {exp} 📊\n"
-                if contract and contract != '---':
-                    preview += f"نوع العقد : {contract} 📝"
+                # Build bilingual notification text (Arabic kept intact + fully English)
+                _c_texts = _build_customer_notif_texts(
+                    company=company,
+                    pic=pic,
+                    phone=phone,
+                    category=gender_val,
+                    nat=nat,
+                    loc=loc,
+                    salary=salary,
+                    exp=exp,
+                    contract=contract,
+                    flag=flag,
+                    compact=False,
+                )
 
                 notif_id = f"cust_{company}_{get_saudi_time().strftime('%H%M%S')}"
                 # Avoid duplicate notifications
@@ -6030,8 +6078,10 @@ def check_notifications():
                 if notif_id not in existing_ids:
                     st.session_state.notifications.append({
                         'id': notif_id,
-                        'title': '🔔 طلب عميل جديد',
-                        'msg': preview,
+                        'title': _c_texts['title_ar'],
+                        'msg': f"{_c_texts['title_ar']}\n{_c_texts['body_ar']}",
+                        'title_en': _c_texts['title_en'],
+                        'msg_en': f"{_c_texts['title_en']}\n{_c_texts['body_en']}",
                         'time': get_saudi_time().strftime('%H:%M'),
                         'type': 'customer'
                     })
@@ -7396,11 +7446,17 @@ def render_top_banner():
         notif_title = f"🔔 الإشعارات الواردة ({notif_count})" if lang == 'ar' else f"🔔 Incoming Notifications ({notif_count})"
         with st.expander(notif_title, expanded=True):
             for n in reversed(notifs[-20:]):
-                msg_html = n['msg'].replace('\n', '<br>')
+                if lang == 'en':
+                    _n_title = n.get('title_en') or n.get('title', '')
+                    _n_msg = n.get('msg_en') or n.get('msg', '')
+                else:
+                    _n_title = n.get('title', '')
+                    _n_msg = n.get('msg', '')
+                msg_html = str(_n_msg).replace('\n', '<br>')
                 st.markdown(f"""
 <div style="background:rgba(255,255,255,0.04); padding:12px 15px; border-radius:12px; margin-bottom:10px; border-{border_side}:3px solid #D4AF37; direction:{dir_style};">
     <div style="display:flex; justify-content:space-between; align-items:start;">
-        <p style="margin:0; font-weight:700; color:#D4AF37; font-size:0.95rem;">{n['title']}</p>
+        <p style="margin:0; font-weight:700; color:#D4AF37; font-size:0.95rem;">{_n_title}</p>
         <p style="margin:0; font-size:0.7rem; color:rgba(255,255,255,0.3);">⏰ {n['time']}</p>
     </div>
     <p style="margin:8px 0 0 0; color:#EEE; font-size:0.85rem; line-height:1.8;">{msg_html}</p>
@@ -7446,19 +7502,36 @@ def render_top_banner():
             with cols_notif[1]:
                 btn_perm = "🔔 تفعيل إشعارات المتصفح" if lang == 'ar' else "🔔 Enable Browser Notifications"
                 if st.button(btn_perm, key="btn_req_notif", width='stretch'):
-                    st.html("""
+                    _perm_msgs = {
+                        'granted': (
+                            "تم تفعيل إشعارات المتصفح بنجاح! ✅"
+                            if lang == 'ar'
+                            else "Browser notifications enabled successfully! ✅"
+                        ),
+                        'denied': (
+                            "يرجى تفعيل الإشعارات من إعدادات المتصفح. ⚠️"
+                            if lang == 'ar'
+                            else "Please enable notifications from your browser settings. ⚠️"
+                        ),
+                        'unsupported': (
+                            "متصفحك لا يدعم الإشعارات. ❌"
+                            if lang == 'ar'
+                            else "Your browser does not support notifications. ❌"
+                        ),
+                    }
+                    st.html(f"""
 <script>
-if ('Notification' in window) {
-    Notification.requestPermission().then(permission => {
-        if (permission === 'granted') {
-            alert('تم تفعيل إشعارات المتصفح بنجاح! ✅');
-        } else {
-            alert('يرجى تفعيل الإشعارات من إعدادات المتصفح. ⚠️');
-        }
-    });
-} else {
-    alert('متصفحك لا يدعم الإشعارات. ❌');
-}
+if ('Notification' in window) {{
+    Notification.requestPermission().then(permission => {{
+        if (permission === 'granted') {{
+            alert({json.dumps(_perm_msgs['granted'], ensure_ascii=False)});
+        }} else {{
+            alert({json.dumps(_perm_msgs['denied'], ensure_ascii=False)});
+        }}
+    }});
+}} else {{
+    alert({json.dumps(_perm_msgs['unsupported'], ensure_ascii=False)});
+}}
 </script>
 """, unsafe_allow_javascript=True)
 
@@ -7485,6 +7558,12 @@ if ('Notification' in window) {
 def dashboard():
     user = st.session_state.user
     lang = st.session_state.lang
+
+    # Keep Android's persisted UI language synchronized with the active web UI language
+    if st.session_state.get('_is_mobile_app'):
+        _emit_android_bridge_js(
+            f'if (br.onUiLanguageChanged) br.onUiLanguageChanged({json.dumps(lang)});'
+        )
 
     # Persist or clear remembered login credentials in this browser right
     # after a successful login (covers both click and Enter submissions).
@@ -8722,7 +8801,13 @@ def render_search_content():
         total_rows = len(original_data)
         
         if total_rows == 0:
-            show_toast("لم يتم العثور على أي بيانات في قاعدة البيانات. تأكد من الربط مع Google Sheets.", "error", container=search_notif)
+            show_toast(
+                "لم يتم العثور على أي بيانات في قاعدة البيانات. تأكد من الربط مع Google Sheets."
+                if lang == 'ar'
+                else "No data found in the database. Please verify the Google Sheets connection.",
+                "error",
+                container=search_notif,
+            )
             return
 
         eng = SmartSearchEngine(original_data)
@@ -10372,6 +10457,27 @@ def render_permissions_content():
         return
     st.title(f" {t('permissions_title', lang)}")
     
+    def _perm_msg(msg):
+        """Return permission-operation feedback in the active UI language."""
+        if lang == 'ar':
+            return msg
+        _en_map = {
+            "اسم المستخدم فارغ": "Username is required",
+            "User already exists": "User already exists",
+            "User added successfully": "User added successfully",
+            "هذه العملية متاحة لصلاحيات المدير (admin) فقط": "This action is available to administrators (admin) only",
+            "لا يمكن حذف المدير الرئيسي": "The main administrator cannot be deleted",
+            "المستخدم غير موجود في النظام": "User not found in the system",
+            "تم الحذف": "Deleted",
+            "فشل الحذف": "Delete failed",
+            "تعذر حفظ البيانات محلياً": "Failed to save data locally",
+            "تعذر حفظ التعديل في السحابة. تحقق من الاتصال وحاول مرة أخرى": "Failed to save the change to the cloud. Check your connection and try again",
+        }
+        s = str(msg)
+        if s.strip() in _en_map:
+            return _en_map[s.strip()]
+        return _translate_notif_value(s) if _contains_arabic(s) else s
+
     # Persistent Success Message after Rerun
     if st.session_state.get('permissions_success'):
         show_toast(st.session_state.permissions_success, "success")
@@ -10410,7 +10516,7 @@ def render_permissions_content():
                         pass
                     st.session_state.permissions_success = t("user_added", lang)
                     st.rerun()
-                else: show_toast(m, "error")
+                else: show_toast(_perm_msg(m), "error")
 
     st.subheader(t("users_list", lang))
     
@@ -10620,10 +10726,10 @@ def render_permissions_content():
                                 )
                             except Exception:
                                 pass
-                            st.session_state.permissions_success = "تم الحذف بنجاح"
+                            st.session_state.permissions_success = "تم الحذف بنجاح" if lang == 'ar' else "User deleted successfully"
                             st.rerun()
                         else:
-                            show_toast(f"خطأ: {message}", "error")
+                            show_toast(f"{'خطأ' if lang == 'ar' else 'Error'}: {_perm_msg(message)}", "error")
     
     # Translate table keys for Users Table
     table_data = []

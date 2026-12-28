@@ -24,6 +24,19 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from src.core.notification_l10n import (
+        build_customer_notification_texts,
+        build_worker_notification_texts,
+        translate_notification_value,
+    )
+except ImportError:
+    from core.notification_l10n import (
+        build_customer_notification_texts,
+        build_worker_notification_texts,
+        translate_notification_value,
+    )
+
 _MOBILE_SECRET_DEFAULT = "alsaeed_philippine_labor_supply_mobile_auth_v1_2026"
 _CLOUD_USERS_LOCK = threading.Lock()
 _CLOUD_USERS_CACHE: Dict[str, Any] = {
@@ -328,26 +341,33 @@ def get_web_app_version() -> Dict[str, str]:
         info = {
             "id": f"web_{code_sig}",
             "summary": commit_msg,
+            "summary_en": translate_notification_value(commit_msg, default="") if commit_msg else "",
             "updated_at": commit_date,
         }
         _APP_VERSION_CACHE = info
         return dict(info)
 
 
-def build_notification_snapshot(db_client, tail_limit: int = 5) -> Dict[str, Any]:
+def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar") -> Dict[str, Any]:
     """Build a compact JSON-serializable notification snapshot for Android devices.
 
     Each Android device compares row_index against its own saved watermark so every
     logged-in employee reliably receives every new worker & customer request alert
     without server-disk state conflicts. Also includes live web app version info so
     mobile users receive an instant notification whenever the web app is updated.
+
+    Each worker/customer item carries both Arabic (title/body) and English
+    (title_en/body_en) payloads so the Android app can render notifications in the
+    currently selected UI language (``lang`` is also sent in the snapshot).
     """
+    snapshot_lang = "en" if str(lang or "").strip().lower() == "en" else "ar"
     snapshot: Dict[str, Any] = {
         "worker_count": -1,
         "cust_count": -1,
         "recent_workers": [],
         "recent_customers": [],
         "app_version": get_web_app_version(),
+        "lang": snapshot_lang,
         "ts": int(time.time()),
     }
     if db_client is None:
@@ -370,20 +390,23 @@ def build_notification_snapshot(db_client, tail_limit: int = 5) -> Dict[str, Any
                 loc = _row_val(rd, ["المدينة", "Location", "City"])
                 phone = _row_val(rd, ["رقم الجوال", "Phone", "Mobile", "الهاتف"])
                 flag = _get_flag(nat)
-                body_lines = [
-                    f"👤 الاسم: {name}",
-                    f"{flag} الجنسية: {nat} | 💼 {job}",
-                ]
-                if loc != "---":
-                    body_lines.append(f"📍 المدينة: {loc}")
-                if phone != "---":
-                    body_lines.append(f"📱 الجوال: {phone}")
+                texts = build_worker_notification_texts(
+                    name=name,
+                    nat=nat,
+                    job=job,
+                    loc=loc,
+                    phone=phone,
+                    flag=flag,
+                    compact=True,
+                )
                 sig = hashlib.md5(f"w|{row_num}|{name}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
                 snapshot["recent_workers"].append({
                     "row_index": row_num,
                     "id": f"w_{row_num}_{sig}",
-                    "title": "🆕 تسجيل عامل جديد",
-                    "body": "\n".join(body_lines),
+                    "title": texts["title_ar"],
+                    "body": texts["body_ar"],
+                    "title_en": texts["title_en"],
+                    "body_en": texts["body_en"],
                     "type": "worker",
                 })
     except Exception as e:
@@ -406,22 +429,23 @@ def build_notification_snapshot(db_client, tail_limit: int = 5) -> Dict[str, Any
                 loc = _row_val(rd, ["موقع العمل", "الموقع", "Location", "المدينة"])
                 salary = _row_val(rd, ["الراتب المتوقع", "الراتب", "Salary"])
                 flag = _get_flag(nat)
-                body_lines = [
-                    f"🏢 الشركة: {company}",
-                    f"{flag} الجنسية المطلوبة: {nat}",
-                ]
-                if loc != "---":
-                    body_lines.append(f"📍 الموقع: {loc}")
-                if salary != "---":
-                    body_lines.append(f"💰 الراتب: {salary}")
-                if phone and phone != "---":
-                    body_lines.append(f"📱 الجوال: {phone}")
+                texts = build_customer_notification_texts(
+                    company=company,
+                    phone=phone,
+                    nat=nat,
+                    loc=loc,
+                    salary=salary,
+                    flag=flag,
+                    compact=True,
+                )
                 sig = hashlib.md5(f"c|{row_num}|{company}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
                 snapshot["recent_customers"].append({
                     "row_index": row_num,
                     "id": f"c_{row_num}_{sig}",
-                    "title": "🔔 طلب عميل جديد",
-                    "body": "\n".join(body_lines),
+                    "title": texts["title_ar"],
+                    "body": texts["body_ar"],
+                    "title_en": texts["title_en"],
+                    "body_en": texts["body_en"],
                     "type": "customer",
                 })
     except Exception as e:

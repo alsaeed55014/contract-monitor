@@ -3,6 +3,29 @@ import os
 import json
 from datetime import datetime
 
+try:
+    from src.core.notification_l10n import (
+        build_customer_notification_texts,
+        build_worker_notification_texts,
+        translate_notification_value,
+    )
+except ImportError:
+    try:
+        from core.notification_l10n import (
+            build_customer_notification_texts,
+            build_worker_notification_texts,
+            translate_notification_value,
+        )
+    except Exception:
+        def translate_notification_value(v, default="---"):
+            return str(v or default)
+
+        def build_worker_notification_texts(**kw):
+            return {"title_en": "🆕 New Worker Registered", "body_en": ""}
+
+        def build_customer_notification_texts(**kw):
+            return {"title_en": "🔔 New Customer Request", "body_en": ""}
+
 def check_notifications():
     """Checks for new worker entries or customer requests and synchronizes UI data."""
     if 'db' not in st.session_state or not st.session_state.user:
@@ -77,13 +100,29 @@ def check_notifications():
             for _, row in new_rows.iterrows():
                 name = safe_val(row, c_name)
                 nat = safe_val(row, c_nat)
+                phone = safe_val(row, c_phone)
+                job = safe_val(row, c_job)
+                gender = safe_val(row, c_gender)
                 flag = get_flag(nat)
+                _w_en = build_worker_notification_texts(
+                    name=name, nat=nat, job=job, loc="---", phone=phone,
+                    flag=flag, compact=True,
+                )
                 st.session_state.notifications.append({
                     'title': "🆕 تسجيل عامل جديد",
-                    'msg': f"👤 {name} | {flag} الجنسية: {nat}\n📱 {safe_val(row, c_phone)}\n💼 {safe_val(row, c_job)} | ⚧ {safe_val(row, c_gender)}",
+                    'msg': f"👤 {name} | {flag} الجنسية: {nat}\n📱 {phone}\n💼 {job} | ⚧ {gender}",
+                    'title_en': _w_en.get('title_en', '🆕 New Worker Registered'),
+                    'msg_en': (
+                        f"👤 {translate_notification_value(name)} | {flag} Nationality: {translate_notification_value(nat)}\n"
+                        f"📱 {translate_notification_value(phone)}\n"
+                        f"💼 {translate_notification_value(job)} | ⚧ {translate_notification_value(gender)}"
+                    ),
                     'time': datetime.now().strftime("%H:%M")
                 })
-                st.toast(f"🆕 عامل جديد: {name}", icon="🔔")
+                if st.session_state.get('lang', 'ar') == 'en':
+                    st.toast(f"🆕 New worker: {translate_notification_value(name)}", icon="🔔")
+                else:
+                    st.toast(f"🆕 عامل جديد: {name}", icon="🔔")
                 st.session_state.notif_triggered = True
             st.session_state.db.fetch_data(force=True)
             
@@ -111,13 +150,29 @@ def check_notifications():
             for _, row in new_rows.iterrows():
                 comp = safe_val(row, c_comp)
                 nat = safe_val(row, c_nat)
+                phone = safe_val(row, c_phone)
+                salary = safe_val(row, c_salary)
+                loc = safe_val(row, c_loc)
                 flag = get_flag(nat)
+                _c_en = build_customer_notification_texts(
+                    company=comp, phone=phone, nat=nat, loc=loc, salary=salary,
+                    flag=flag, compact=True,
+                )
                 st.session_state.notifications.append({
                     'title': "🔔 طلب عميل جديد",
-                    'msg': f"🏢 {comp} | 📱 {safe_val(row, c_phone)}\n💰 الراتب المتوقع: {safe_val(row, c_salary)} | {flag} الجنسية المطلوبة: {nat}\n📍 {safe_val(row, c_loc)}",
+                    'msg': f"🏢 {comp} | 📱 {phone}\n💰 الراتب المتوقع: {salary} | {flag} الجنسية المطلوبة: {nat}\n📍 {loc}",
+                    'title_en': _c_en.get('title_en', '🔔 New Customer Request'),
+                    'msg_en': (
+                        f"🏢 {translate_notification_value(comp)} | 📱 {translate_notification_value(phone)}\n"
+                        f"💰 Expected Salary: {translate_notification_value(salary)} | {flag} Required Nationality: {translate_notification_value(nat)}\n"
+                        f"📍 {translate_notification_value(loc)}"
+                    ),
                     'time': datetime.now().strftime("%H:%M")
                 })
-                st.toast(f"🔔 طلب جديد: {comp}", icon="☕")
+                if st.session_state.get('lang', 'ar') == 'en':
+                    st.toast(f"🔔 New request: {translate_notification_value(comp)}", icon="☕")
+                else:
+                    st.toast(f"🔔 طلب جديد: {comp}", icon="☕")
                 st.session_state.notif_triggered = True 
             st.session_state.db.fetch_customer_requests(force=True)
             

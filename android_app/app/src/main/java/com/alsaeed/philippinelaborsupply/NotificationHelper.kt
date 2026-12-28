@@ -54,10 +54,10 @@ object NotificationHelper {
 
         val alertsChannel = NotificationChannel(
             ALERT_CHANNEL_ID,
-            context.getString(R.string.alerts_channel_name),
+            NativeStrings.s(context, R.string.alerts_channel_name, R.string.alerts_channel_name_en),
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = context.getString(R.string.alerts_channel_desc)
+            description = NativeStrings.s(context, R.string.alerts_channel_desc, R.string.alerts_channel_desc_en)
             enableLights(true)
             lightColor = Color.parseColor("#D4AF37")
             enableVibration(true)
@@ -71,10 +71,10 @@ object NotificationHelper {
         // 2. Silent low-importance channel for the persistent background monitor service
         val serviceChannel = NotificationChannel(
             SERVICE_CHANNEL_ID,
-            context.getString(R.string.monitor_channel_name),
+            NativeStrings.s(context, R.string.monitor_channel_name, R.string.monitor_channel_name_en),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = context.getString(R.string.monitor_channel_desc)
+            description = NativeStrings.s(context, R.string.monitor_channel_desc, R.string.monitor_channel_desc_en)
             setSound(null, null)
             enableVibration(false)
             setShowBadge(false)
@@ -84,7 +84,7 @@ object NotificationHelper {
         // 3. File downloads channel
         val downloadsChannel = NotificationChannel(
             DOWNLOAD_CHANNEL_ID,
-            context.getString(R.string.download_notif_channel),
+            NativeStrings.s(context, R.string.download_notif_channel, R.string.download_notif_channel_en),
             NotificationManager.IMPORTANCE_DEFAULT
         )
         nm.createNotificationChannel(downloadsChannel)
@@ -103,10 +103,15 @@ object NotificationHelper {
         )
 
         val displayUser = SessionStore.getDisplayName(context)
+        val monitorText = NativeStrings.s(
+            context,
+            R.string.monitor_service_text,
+            R.string.monitor_service_text_en
+        )
         val bodyText = if (!displayUser.isNullOrBlank()) {
-            "$displayUser • ${context.getString(R.string.monitor_service_text)}"
+            "$displayUser • $monitorText"
         } else {
-            context.getString(R.string.monitor_service_text)
+            monitorText
         }
 
         return NotificationCompat.Builder(context, SERVICE_CHANNEL_ID)
@@ -128,6 +133,10 @@ object NotificationHelper {
         synchronized(snapshotLock) {
             try {
                 val obj = JSONObject(jsonStr)
+                // NOTE: UI language is owned by SessionStore and updated explicitly via the
+                // onUiLanguageChanged bridge from the foreground web UI. Do NOT overwrite it
+                // from the snapshot: the background monitor session may have been started
+                // with an older ?lang= query param after the user switched languages.
                 val workerCount = obj.optInt("worker_count", -1)
                 val custCount = obj.optInt("cust_count", -1)
                 val recentWorkers = obj.optJSONArray("recent_workers")
@@ -163,7 +172,18 @@ object NotificationHelper {
                 val appVer = obj.optJSONObject("app_version")
                 if (appVer != null) {
                     val verId = appVer.optString("id", "").trim()
-                    val summary = appVer.optString("summary", "").trim()
+                    val rawSummary = appVer.optString("summary", "").trim()
+                    val rawSummaryEn = appVer.optString("summary_en", "").trim()
+                    val resolvedEnSummary = when {
+                        rawSummaryEn.isNotBlank() -> rawSummaryEn
+                        !NativeStrings.containsArabic(rawSummary) -> rawSummary
+                        else -> ""
+                    }
+                    val summary = if (SessionStore.isEnglishUi(context)) {
+                        resolvedEnSummary
+                    } else {
+                        rawSummary
+                    }
                     if (verId.isNotBlank()) {
                         val savedVer = SessionStore.getLastWebVersion(context)
                         if (savedVer == null) {
@@ -171,7 +191,13 @@ object NotificationHelper {
                             SessionStore.setLastWebVersion(context, verId)
                         } else if (verId != savedVer) {
                             SessionStore.setLastWebVersion(context, verId)
-                            SessionStore.setPendingWebUpdateSummary(context, summary)
+                            // Keep both language variants so a later UI language switch can
+                            // refresh the banner without showing Arabic in the English UI.
+                            SessionStore.setPendingWebUpdateSummary(
+                                context,
+                                rawSummary,
+                                resolvedEnSummary
+                            )
                             showWebUpdateNotification(context, summary)
                             sendWebUpdateBroadcast(context, summary)
                             playChimeIfAudible(context)
@@ -186,13 +212,26 @@ object NotificationHelper {
 
     private fun notifyNewRows(context: Context, arr: JSONArray?, previousCount: Int) {
         if (arr == null || arr.length() == 0) return
+        val useEnglish = SessionStore.isEnglishUi(context)
         var playedDirectChime = false
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val rowIndex = item.optInt("row_index", -1)
             val id = item.optString("id", "")
-            val title = item.optString("title", context.getString(R.string.app_name))
-            val body = item.optString("body", "")
+            val title = if (useEnglish) {
+                item.optString("title_en", "").trim().ifEmpty {
+                    item.optString("title", context.getString(R.string.app_name))
+                }
+            } else {
+                item.optString("title", context.getString(R.string.app_name))
+            }
+            val body = if (useEnglish) {
+                item.optString("body_en", "").trim().ifEmpty {
+                    item.optString("body", "")
+                }
+            } else {
+                item.optString("body", "")
+            }
             if (rowIndex > previousCount && id.isNotBlank() && !SessionStore.isNotifSeen(context, id)) {
                 SessionStore.markNotifSeen(context, id)
                 showAlertNotification(context, title, body, id.hashCode())
@@ -241,8 +280,8 @@ object NotificationHelper {
     fun playTestAlert(context: Context) {
         showAlertNotification(
             context,
-            context.getString(R.string.test_alert_title),
-            context.getString(R.string.test_alert_body),
+            NativeStrings.s(context, R.string.test_alert_title, R.string.test_alert_title_en),
+            NativeStrings.s(context, R.string.test_alert_body, R.string.test_alert_body_en),
             (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
         )
         playChimeAudio(context)
@@ -290,13 +329,17 @@ object NotificationHelper {
 
     fun showSessionRevokedNotification(context: Context, reason: String) {
         val body = if (reason == "deleted") {
-            context.getString(R.string.revoked_deleted)
+            NativeStrings.s(context, R.string.revoked_deleted, R.string.revoked_deleted_en)
         } else {
-            context.getString(R.string.revoked_password_changed)
+            NativeStrings.s(
+                context,
+                R.string.revoked_password_changed,
+                R.string.revoked_password_changed_en
+            )
         }
         showAlertNotification(
             context,
-            context.getString(R.string.revoked_title),
+            NativeStrings.s(context, R.string.revoked_title, R.string.revoked_title_en),
             body,
             202699
         )
@@ -334,11 +377,24 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = context.getString(R.string.web_update_notif_title)
+        val title = NativeStrings.s(
+            context,
+            R.string.web_update_notif_title,
+            R.string.web_update_notif_title_en
+        )
         val body = if (summary.isNotBlank()) {
-            context.getString(R.string.web_update_notif_body_with_note, summary)
+            NativeStrings.f(
+                context,
+                R.string.web_update_notif_body_with_note,
+                R.string.web_update_notif_body_with_note_en,
+                summary
+            )
         } else {
-            context.getString(R.string.web_update_notif_body)
+            NativeStrings.s(
+                context,
+                R.string.web_update_notif_body,
+                R.string.web_update_notif_body_en
+            )
         }
 
         val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
@@ -375,8 +431,17 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = context.getString(R.string.apk_update_notif_title, versionName)
-        val body = context.getString(R.string.apk_update_notif_body)
+        val title = NativeStrings.f(
+            context,
+            R.string.apk_update_notif_title,
+            R.string.apk_update_notif_title_en,
+            versionName
+        )
+        val body = NativeStrings.s(
+            context,
+            R.string.apk_update_notif_body,
+            R.string.apk_update_notif_body_en
+        )
 
         val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_download)

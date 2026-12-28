@@ -105,7 +105,15 @@ object UpdateChecker {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
-            Toast.makeText(activity, R.string.apk_install_permission_msg, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                activity,
+                NativeStrings.s(
+                    activity,
+                    R.string.apk_install_permission_msg,
+                    R.string.apk_install_permission_msg_en
+                ),
+                Toast.LENGTH_LONG
+            ).show()
             try {
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -213,7 +221,15 @@ object UpdateChecker {
             } catch (_: Exception) {
                 mainHandler.post {
                     onComplete(false)
-                    Toast.makeText(activity, R.string.apk_download_failed, Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        activity,
+                        NativeStrings.s(
+                            activity,
+                            R.string.apk_download_failed,
+                            R.string.apk_download_failed_en
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
                     try {
                         activity.startActivity(
                             Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {

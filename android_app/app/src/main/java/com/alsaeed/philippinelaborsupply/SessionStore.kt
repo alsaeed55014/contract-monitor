@@ -15,8 +15,10 @@ object SessionStore {
     private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
     private const val KEY_LAST_WEB_VERSION = "last_web_app_version"
     private const val KEY_PENDING_WEB_UPDATE_SUMMARY = "pending_web_update_summary"
+    private const val KEY_PENDING_WEB_UPDATE_SUMMARY_EN = "pending_web_update_summary_en"
     private const val KEY_LAST_NOTIFIED_APK_CODE = "last_notified_apk_code"
     private const val KEY_SELECTED_WA_PKG = "selected_whatsapp_pkg"
+    private const val KEY_UI_LANG = "ui_lang"
 
     @Volatile
     var isMainActivityForeground: Boolean = false
@@ -76,6 +78,21 @@ object SessionStore {
     fun getDisplayName(context: Context): String? =
         prefs(context).getString(KEY_DISPLAY_NAME, null)?.takeIf { it.isNotBlank() }
 
+    // UI language selected inside the Streamlit web interface ("ar" default, or "en").
+    // Intentionally preserved across clearSession() so native revoked-session / update
+    // notifications still use the user's selected language after logout.
+    fun getUiLang(context: Context): String {
+        val raw = prefs(context).getString(KEY_UI_LANG, "ar")?.trim()?.lowercase()
+        return if (raw == "en") "en" else "ar"
+    }
+
+    fun setUiLang(context: Context, lang: String?) {
+        val clean = if (lang?.trim()?.lowercase() == "en") "en" else "ar"
+        prefs(context).edit().putString(KEY_UI_LANG, clean).apply()
+    }
+
+    fun isEnglishUi(context: Context): Boolean = getUiLang(context) == "en"
+
     fun isLoggedIn(context: Context): Boolean = getToken(context) != null
 
     fun getLastWorkerCount(context: Context): Int =
@@ -129,15 +146,41 @@ object SessionStore {
         prefs(context).edit().putString(KEY_LAST_WEB_VERSION, versionId.trim()).apply()
     }
 
-    fun getPendingWebUpdateSummary(context: Context): String? =
-        prefs(context).getString(KEY_PENDING_WEB_UPDATE_SUMMARY, null)
+    fun getPendingWebUpdateSummary(context: Context): String? {
+        val p = prefs(context)
+        val hasPending =
+            p.contains(KEY_PENDING_WEB_UPDATE_SUMMARY) ||
+                p.contains(KEY_PENDING_WEB_UPDATE_SUMMARY_EN)
+        if (!hasPending) return null
+        val raw = p.getString(KEY_PENDING_WEB_UPDATE_SUMMARY, "") ?: ""
+        val rawEn = p.getString(KEY_PENDING_WEB_UPDATE_SUMMARY_EN, "") ?: ""
+        return if (isEnglishUi(context)) {
+            when {
+                rawEn.isNotBlank() -> rawEn
+                !NativeStrings.containsArabic(raw) -> raw
+                else -> ""
+            }
+        } else {
+            raw
+        }
+    }
 
-    fun setPendingWebUpdateSummary(context: Context, summary: String?) {
+    fun setPendingWebUpdateSummary(
+        context: Context,
+        summary: String?,
+        summaryEn: String? = null
+    ) {
         val editor = prefs(context).edit()
         if (summary == null) {
             editor.remove(KEY_PENDING_WEB_UPDATE_SUMMARY)
+            editor.remove(KEY_PENDING_WEB_UPDATE_SUMMARY_EN)
         } else {
             editor.putString(KEY_PENDING_WEB_UPDATE_SUMMARY, summary)
+            if (summaryEn.isNullOrBlank()) {
+                editor.remove(KEY_PENDING_WEB_UPDATE_SUMMARY_EN)
+            } else {
+                editor.putString(KEY_PENDING_WEB_UPDATE_SUMMARY_EN, summaryEn)
+            }
         }
         editor.apply()
     }

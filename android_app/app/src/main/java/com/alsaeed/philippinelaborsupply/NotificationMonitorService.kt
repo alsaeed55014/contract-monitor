@@ -193,7 +193,9 @@ class NotificationMonitorService : Service() {
 
         val monitorUrl = buildString {
             append(BuildConfig.APP_URL)
-            append("/?mobile_app=1&bg_monitor=1&mt=")
+            append("/?mobile_app=1&bg_monitor=1&lang=")
+            append(Uri.encode(SessionStore.getUiLang(this@NotificationMonitorService)))
+            append("&mt=")
             append(Uri.encode(token))
             append("&t=")
             append(System.currentTimeMillis())
@@ -288,6 +290,17 @@ class NotificationMonitorService : Service() {
         fun onMonitorHeartbeat() {
             SessionStore.lastHeartbeatAt = System.currentTimeMillis()
             mainHandler.post { releaseWakeLockSafely() }
+        }
+
+        @JavascriptInterface
+        fun onUiLanguageChanged(lang: String?) {
+            mainHandler.post {
+                val clean = if (lang?.trim()?.lowercase() == "en") "en" else "ar"
+                if (SessionStore.getUiLang(applicationContext) == clean) return@post
+                SessionStore.setUiLang(applicationContext, clean)
+                NotificationHelper.createChannels(applicationContext)
+                NotificationMonitorService.startIfLoggedIn(applicationContext)
+            }
         }
 
         @JavascriptInterface

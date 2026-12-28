@@ -79,4 +79,60 @@
     <string name="wa_campaign_switch">تبديل</string>
     <string name="wa_campaign_done">🎉 اكتمل إرسال جميع الرسائل (%1$d) عبر واتساب!</string>
     <string name="wa_linked_toast">✅ تم الربط بـ %1$s</string>
+
+    <!-- ============ English variants (selected when web UI lang == en) ============ -->
+    <string name="press_back_again_en">Press back again to exit</string>
+    <string name="permission_storage_denied_en">Please allow storage permission to save files</string>
+    <string name="download_started_en">Downloading file: %1$s</string>
+    <string name="download_saved_en">File saved to Downloads: %1$s</string>
+    <string name="download_failed_en">Failed to download the file. Please try again.</string>
+    <string name="download_notif_channel_en">Downloads</string>
+    <string name="download_notif_title_en">Download Complete</string>
+    <string name="download_notif_tap_en">Tap to open</string>
+    <string name="connection_restored_en">Connection restored • Refreshing...</string>
+
+    <string name="alerts_channel_name_en">Worker &amp; Request Alerts • Live Alerts</string>
+    <string name="alerts_channel_desc_en">Instant notifications with alert sound when a new worker is registered or a new customer request is received</string>
+    <string name="monitor_channel_name_en">Alert Service</string>
+    <string name="monitor_channel_desc_en">Keeps the connection active in the background to receive notifications and play sound at any time</string>
+    <string name="monitor_service_text_en">Active for live alerts</string>
+    <string name="test_alert_title_en">🔔 Notification Sound Test</string>
+    <string name="test_alert_body_en">Sound notifications are enabled and working properly on this phone ✅</string>
+    <string name="revoked_title_en">⚠️ Automatically Logged Out</string>
+    <string name="revoked_deleted_en">Your account was removed by the administration.</string>
+    <string name="revoked_password_changed_en">Your password was changed by the administration. Please sign in with the new password.</string>
+    <string name="battery_dialog_title_en">Enable Background Notifications 🔔</string>
+    <string name="battery_dialog_msg_en">To receive notifications and hear the alert sound at any time (even when the screen is off), it is recommended to exclude the app from battery restrictions.</string>
+    <string name="battery_dialog_allow_en">Allow Now</string>
+    <string name="battery_dialog_later_en">Later</string>
+
+    <string name="web_update_notif_title_en">✨ New System Update</string>
+    <string name="web_update_notif_body_en">A new update has been added to the web app — tap to refresh the app now</string>
+    <string name="web_update_notif_body_with_note_en">App updated:\n%1$s\nTap to refresh the interface now</string>
+    <string name="web_update_banner_title_en">✨ A New System Update Is Available</string>
+    <string name="web_update_banner_default_sub_en">New improvements have been published to the web app</string>
+    <string name="web_update_banner_btn_en">Update Now</string>
+    <string name="web_update_applying_en">Loading the new update...</string>
+    <string name="apk_update_notif_title_en">📲 New App Release Available (%1$s)</string>
+    <string name="apk_update_notif_body_en">A new version of the Android app is available — tap to download and install the update</string>
+    <string name="apk_update_banner_title_en">📲 New App Version Available (%1$s)</string>
+    <string name="apk_update_banner_sub_en">Tap to update the app directly without uninstalling it</string>
+    <string name="apk_update_banner_btn_en">Update Now</string>
+    <string name="apk_downloading_progress_en">Downloading %1$d%%</string>
+    <string name="apk_download_failed_en">Direct download failed — opening the update link...</string>
+    <string name="apk_install_permission_msg_en">Please allow installing updates for this app, then tap \"Update Now\" again</string>
+    <string name="file_chooser_title_en">Choose resume or document file</string>
+    <string name="whatsapp_not_found_en">WhatsApp is not installed on this device</string>
+    <string name="wa_chooser_title_en">Choose WhatsApp app to link 📱</string>
+    <string name="wa_app_regular_en">🟢 WhatsApp</string>
+    <string name="wa_app_business_en">💼 WhatsApp Business</string>
+    <string name="wa_campaign_progress_en">📤 WhatsApp Campaign: %1$d / %2$d</string>
+    <string name="wa_campaign_send_now_en">💬 Send via WhatsApp</string>
+    <string name="wa_campaign_send_next_en">💬 Send to Next (%1$d/%2$d)</string>
+    <string name="wa_campaign_done_en">🎉 All messages (%1$d) sent via WhatsApp!</string>
+    <string name="wa_linked_toast_en">✅ Linked to %1$s</string>
+    <string name="wa_no_valid_numbers">لا توجد أرقام صالحة للإرسال</string>
+    <string name="wa_no_valid_numbers_en">No valid numbers to send</string>
+    <string name="wa_recipient_skipped">تم تخطي المستلم — جاهز للتالي</string>
+    <string name="wa_recipient_skipped_en">Recipient skipped — ready for the next one</string>
 </resources>

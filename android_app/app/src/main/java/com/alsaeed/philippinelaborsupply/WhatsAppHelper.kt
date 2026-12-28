@@ -91,8 +91,16 @@ object WhatsAppHelper {
 
     fun displayNameForPackage(context: Context, pkg: String?): String {
         return when (pkg) {
-            PKG_WHATSAPP -> context.getString(R.string.wa_app_regular)
-            PKG_WHATSAPP_BUSINESS -> context.getString(R.string.wa_app_business)
+            PKG_WHATSAPP -> NativeStrings.s(
+                context,
+                R.string.wa_app_regular,
+                R.string.wa_app_regular_en
+            )
+            PKG_WHATSAPP_BUSINESS -> NativeStrings.s(
+                context,
+                R.string.wa_app_business,
+                R.string.wa_app_business_en
+            )
             else -> "WhatsApp"
         }
     }
@@ -131,7 +139,15 @@ object WhatsAppHelper {
     ) {
         val installed = getInstalledApps(activity)
         if (installed.isEmpty()) {
-            Toast.makeText(activity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                activity,
+                NativeStrings.s(
+                    activity,
+                    R.string.whatsapp_not_found,
+                    R.string.whatsapp_not_found_en
+                ),
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
         if (installed.size == 1) {
@@ -143,18 +159,41 @@ object WhatsAppHelper {
 
         val labels = installed.map { displayNameForPackage(activity, it.packageName) }.toTypedArray()
         AlertDialog.Builder(activity)
-            .setTitle(R.string.wa_chooser_title)
+            .setTitle(
+                NativeStrings.s(
+                    activity,
+                    R.string.wa_chooser_title,
+                    R.string.wa_chooser_title_en
+                )
+            )
             .setItems(labels) { _, which ->
                 val chosen = installed[which]
                 SessionStore.setSelectedWhatsAppPkg(activity, chosen.packageName)
+                val chosenLabel = if (NativeStrings.isEnglish(activity)) {
+                    chosen.labelEn
+                } else {
+                    chosen.labelAr
+                }
                 Toast.makeText(
                     activity,
-                    activity.getString(R.string.wa_linked_toast, chosen.labelAr),
+                    NativeStrings.f(
+                        activity,
+                        R.string.wa_linked_toast,
+                        R.string.wa_linked_toast_en,
+                        chosenLabel
+                    ),
                     Toast.LENGTH_SHORT
                 ).show()
                 onSelected(chosen.packageName)
             }
-            .setNegativeButton(R.string.battery_dialog_later, null)
+            .setNegativeButton(
+                NativeStrings.s(
+                    activity,
+                    R.string.battery_dialog_later,
+                    R.string.battery_dialog_later_en
+                ),
+                null
+            )
             .show()
     }
 
@@ -250,7 +289,15 @@ object WhatsAppHelper {
                         }
                     )
                 } catch (_: Exception) {
-                    Toast.makeText(activity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        activity,
+                        NativeStrings.s(
+                            activity,
+                            R.string.whatsapp_not_found,
+                            R.string.whatsapp_not_found_en
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
             return
@@ -263,7 +310,15 @@ object WhatsAppHelper {
                 }
             )
         } catch (_: Exception) {
-            Toast.makeText(activity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                activity,
+                NativeStrings.s(
+                    activity,
+                    R.string.whatsapp_not_found,
+                    R.string.whatsapp_not_found_en
+                ),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 }

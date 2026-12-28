@@ -174,7 +174,15 @@ class MainActivity : AppCompatActivity() {
         if (granted) {
             action?.invoke()
         } else {
-            Toast.makeText(this, R.string.permission_storage_denied, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(
+                    this,
+                    R.string.permission_storage_denied,
+                    R.string.permission_storage_denied_en
+                ),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -223,7 +231,11 @@ class MainActivity : AppCompatActivity() {
         } else if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false) == true) {
             SessionStore.setPendingWebUpdateSummary(this, null)
             hideUpdateBanner()
-            Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.web_update_applying, R.string.web_update_applying_en),
+                Toast.LENGTH_SHORT
+            ).show()
             loadAppUrl()
         } else if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
@@ -258,7 +270,11 @@ class MainActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(NotificationHelper.EXTRA_REFRESH_FOR_UPDATE, false)) {
             SessionStore.setPendingWebUpdateSummary(this, null)
             hideUpdateBanner()
-            Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.web_update_applying, R.string.web_update_applying_en),
+                Toast.LENGTH_SHORT
+            ).show()
             webView.loadUrl(buildLaunchUrl())
             return
         }
@@ -280,6 +296,8 @@ class MainActivity : AppCompatActivity() {
                 append("&wa_pkg=")
                 append(Uri.encode(waPkg))
             }
+            append("&lang=")
+            append(SessionStore.getUiLang(this@MainActivity))
             if (!token.isNullOrBlank()) {
                 append("&mt=")
                 append(Uri.encode(token))
@@ -380,7 +398,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 SessionStore.setPendingWebUpdateSummary(this, null)
                 hideUpdateBanner()
-                Toast.makeText(this, R.string.web_update_applying, Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.web_update_applying, R.string.web_update_applying_en),
+                Toast.LENGTH_SHORT
+            ).show()
                 webView.loadUrl(buildLaunchUrl())
             }
         }
@@ -560,7 +582,7 @@ class MainActivity : AppCompatActivity() {
 
                 val chooser = Intent.createChooser(
                     contentIntent,
-                    getString(R.string.file_chooser_title)
+                    NativeStrings.s(this@MainActivity, R.string.file_chooser_title, R.string.file_chooser_title_en)
                 )
 
                 return try {
@@ -629,7 +651,11 @@ class MainActivity : AppCompatActivity() {
             finish()
         } else {
             lastBackPressedAt = now
-            Toast.makeText(this, R.string.press_back_again, Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.press_back_again, R.string.press_back_again_en),
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -649,7 +675,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun retryConnection() {
         if (!isNetworkAvailable()) {
-            Toast.makeText(this, R.string.offline_title_ar, Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.offline_title_ar, R.string.offline_title_en),
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
         hasMainFrameError = false
@@ -682,21 +712,46 @@ class MainActivity : AppCompatActivity() {
 
     private fun showWebUpdateBanner(summary: String) {
         pendingApkDownloadUrl = null
-        updateBannerTitle.setText(R.string.web_update_banner_title)
+        updateBannerTitle.text = NativeStrings.s(
+            this,
+            R.string.web_update_banner_title,
+            R.string.web_update_banner_title_en
+        )
         updateBannerSubtitle.text = if (summary.isNotBlank()) {
             summary
         } else {
-            getString(R.string.web_update_banner_default_sub)
+            NativeStrings.s(
+                this,
+                R.string.web_update_banner_default_sub,
+                R.string.web_update_banner_default_sub_en
+            )
         }
-        btnUpdateAction.setText(R.string.web_update_banner_btn)
+        btnUpdateAction.text = NativeStrings.s(
+            this,
+            R.string.web_update_banner_btn,
+            R.string.web_update_banner_btn_en
+        )
         updateBanner.visibility = View.VISIBLE
     }
 
     private fun showApkUpdateBanner(info: UpdateChecker.ApkUpdateInfo) {
         pendingApkDownloadUrl = info.downloadUrl
-        updateBannerTitle.text = getString(R.string.apk_update_banner_title, info.versionName)
-        updateBannerSubtitle.setText(R.string.apk_update_banner_sub)
-        btnUpdateAction.setText(R.string.apk_update_banner_btn)
+        updateBannerTitle.text = NativeStrings.f(
+            this,
+            R.string.apk_update_banner_title,
+            R.string.apk_update_banner_title_en,
+            info.versionName
+        )
+        updateBannerSubtitle.text = NativeStrings.s(
+            this,
+            R.string.apk_update_banner_sub,
+            R.string.apk_update_banner_sub_en
+        )
+        btnUpdateAction.text = NativeStrings.s(
+            this,
+            R.string.apk_update_banner_btn,
+            R.string.apk_update_banner_btn_en
+        )
         updateBanner.visibility = View.VISIBLE
     }
 
@@ -710,7 +765,12 @@ class MainActivity : AppCompatActivity() {
         btnUpdateAction.isEnabled = false
         topProgressBar.visibility = View.VISIBLE
         topProgressBar.progress = 5
-        btnUpdateAction.text = getString(R.string.apk_downloading_progress, 0)
+        btnUpdateAction.text = NativeStrings.f(
+            this,
+            R.string.apk_downloading_progress,
+            R.string.apk_downloading_progress_en,
+            0
+        )
 
         UpdateChecker.downloadAndInstallApk(
             activity = this,
@@ -718,7 +778,12 @@ class MainActivity : AppCompatActivity() {
             onProgress = { pct ->
                 topProgressBar.visibility = View.VISIBLE
                 topProgressBar.progress = pct
-                btnUpdateAction.text = getString(R.string.apk_downloading_progress, pct)
+                btnUpdateAction.text = NativeStrings.f(
+                    this,
+                    R.string.apk_downloading_progress,
+                    R.string.apk_downloading_progress_en,
+                    pct
+                )
             },
             onComplete = { ok ->
                 isDownloadingApkUpdate = false
@@ -727,7 +792,11 @@ class MainActivity : AppCompatActivity() {
                 if (ok) {
                     hideUpdateBanner()
                 } else {
-                    btnUpdateAction.setText(R.string.apk_update_banner_btn)
+                    btnUpdateAction.text = NativeStrings.s(
+                        this,
+                        R.string.apk_update_banner_btn,
+                        R.string.apk_update_banner_btn_en
+                    )
                 }
             }
         )
@@ -813,11 +882,19 @@ class MainActivity : AppCompatActivity() {
         MonitorWatchdogWorker.cancel(this)
         NotificationMonitorService.stop(this)
 
-        val msgRes = if (reason == "deleted") R.string.revoked_deleted else R.string.revoked_password_changed
-        Toast.makeText(this, msgRes, Toast.LENGTH_LONG).show()
+        val msg = if (reason == "deleted") {
+            NativeStrings.s(this, R.string.revoked_deleted, R.string.revoked_deleted_en)
+        } else {
+            NativeStrings.s(
+                this,
+                R.string.revoked_password_changed,
+                R.string.revoked_password_changed_en
+            )
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
         if (reloadWebView) {
-            webView.loadUrl("${BuildConfig.APP_URL}/?mobile_app=1")
+            webView.loadUrl("${BuildConfig.APP_URL}/?mobile_app=1&lang=${SessionStore.getUiLang(this)}")
         }
     }
 
@@ -833,9 +910,27 @@ class MainActivity : AppCompatActivity() {
 
         try {
             AlertDialog.Builder(this)
-                .setTitle(R.string.battery_dialog_title)
-                .setMessage(R.string.battery_dialog_msg)
-                .setPositiveButton(R.string.battery_dialog_allow) { _, _ ->
+                .setTitle(
+                    NativeStrings.s(
+                        this,
+                        R.string.battery_dialog_title,
+                        R.string.battery_dialog_title_en
+                    )
+                )
+                .setMessage(
+                    NativeStrings.s(
+                        this,
+                        R.string.battery_dialog_msg,
+                        R.string.battery_dialog_msg_en
+                    )
+                )
+                .setPositiveButton(
+                    NativeStrings.s(
+                        this,
+                        R.string.battery_dialog_allow,
+                        R.string.battery_dialog_allow_en
+                    )
+                ) { _, _ ->
                     try {
                         val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                             data = Uri.parse("package:$packageName")
@@ -848,7 +943,14 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                .setNegativeButton(R.string.battery_dialog_later, null)
+                .setNegativeButton(
+                    NativeStrings.s(
+                        this,
+                        R.string.battery_dialog_later,
+                        R.string.battery_dialog_later_en
+                    ),
+                    null
+                )
                 .show()
         } catch (_: Exception) {
         }
@@ -1055,7 +1157,8 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val phone = obj.optString("phone", "").trim()
-                val name = obj.optString("name", "عميل").trim().ifEmpty { "عميل" }
+                val fallbackName = if (NativeStrings.isEnglish(this)) "Customer" else "عميل"
+                val name = obj.optString("name", fallbackName).trim().ifEmpty { fallbackName }
                 val msg = obj.optString("message", "").trim()
                 if (phone.isNotBlank()) {
                     parsed.add(WaQueueItem(name = name, phone = phone, message = msg))
@@ -1065,7 +1168,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (parsed.isEmpty()) {
-            Toast.makeText(this, "لا توجد أرقام صالحة للإرسال", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.wa_no_valid_numbers, R.string.wa_no_valid_numbers_en),
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
 
@@ -1075,7 +1182,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             val installed = WhatsAppHelper.getInstalledApps(this)
             if (installed.isEmpty()) {
-                Toast.makeText(this, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    NativeStrings.s(
+                        this,
+                        R.string.whatsapp_not_found,
+                        R.string.whatsapp_not_found_en
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
             } else {
                 WhatsAppHelper.showWhatsAppChooser(this) { chosenPkg ->
                     beginWaQueueWithPackage(parsed, chosenPkg)
@@ -1107,15 +1222,31 @@ class MainActivity : AppCompatActivity() {
         val total = waQueue.size
         val num = waQueueIndex + 1
 
-        waCampaignProgress.text = getString(R.string.wa_campaign_progress, num, total)
+        waCampaignProgress.text = NativeStrings.f(
+            this,
+            R.string.wa_campaign_progress,
+            R.string.wa_campaign_progress_en,
+            num,
+            total
+        )
         waCampaignActiveApp.text = WhatsAppHelper.displayNameForPackage(this, waQueueActivePkg)
         btnWaSwitchApp.visibility = if (WhatsAppHelper.getInstalledApps(this).size >= 2) View.VISIBLE else View.GONE
         waCampaignRecipient.text = "👤 ${item.name}  •  📱 ${item.phone}"
         waCampaignPreview.text = item.message.replace("\n", " ").take(120)
         btnWaSendNext.text = if (waQueueIndex == 0) {
-            getString(R.string.wa_campaign_send_now)
+            NativeStrings.s(
+                this,
+                R.string.wa_campaign_send_now,
+                R.string.wa_campaign_send_now_en
+            )
         } else {
-            getString(R.string.wa_campaign_send_next, num, total)
+            NativeStrings.f(
+                this,
+                R.string.wa_campaign_send_next,
+                R.string.wa_campaign_send_next_en,
+                num,
+                total
+            )
         }
 
         scrollControls.visibility = View.GONE
@@ -1132,7 +1263,15 @@ class MainActivity : AppCompatActivity() {
         if (opened) {
             waAwaitingReturnFromApp = true
         } else {
-            Toast.makeText(this, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(
+                    this,
+                    R.string.whatsapp_not_found,
+                    R.string.whatsapp_not_found_en
+                ),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -1145,7 +1284,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             updateWaCampaignUi()
             if (skipped) {
-                Toast.makeText(this, "تم تخطي المستلم — جاهز للتالي", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    NativeStrings.s(
+                        this,
+                        R.string.wa_recipient_skipped,
+                        R.string.wa_recipient_skipped_en
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -1160,7 +1307,16 @@ class MainActivity : AppCompatActivity() {
             scrollControls.visibility = View.VISIBLE
         }
         if (count > 0) {
-            Toast.makeText(this, getString(R.string.wa_campaign_done, count), Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                NativeStrings.f(
+                    this,
+                    R.string.wa_campaign_done,
+                    R.string.wa_campaign_done_en,
+                    count
+                ),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -1220,7 +1376,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             else -> {
-                Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    NativeStrings.s(this, R.string.download_failed, R.string.download_failed_en),
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -1265,9 +1425,22 @@ class MainActivity : AppCompatActivity() {
             }
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             dm.enqueue(request)
-            Toast.makeText(this, getString(R.string.download_started, fileName), Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                NativeStrings.f(
+                    this,
+                    R.string.download_started,
+                    R.string.download_started_en,
+                    fileName
+                ),
+                Toast.LENGTH_LONG
+            ).show()
         } catch (_: Exception) {
-            Toast.makeText(this, R.string.download_failed, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                NativeStrings.s(this, R.string.download_failed, R.string.download_failed_en),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -1337,7 +1510,12 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     Toast.makeText(
                         this,
-                        "${getString(R.string.download_saved, finalFileName)} ($sizeKb KB)",
+                        "${NativeStrings.f(
+                            this,
+                            R.string.download_saved,
+                            R.string.download_saved_en,
+                            finalFileName
+                        )} ($sizeKb KB)",
                         Toast.LENGTH_LONG
                     ).show()
                     if (savedUri != null) {
@@ -1346,7 +1524,11 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {
                 mainHandler.post {
-                    Toast.makeText(this, R.string.download_failed, Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        NativeStrings.s(this, R.string.download_failed, R.string.download_failed_en),
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         }
@@ -1427,8 +1609,22 @@ class MainActivity : AppCompatActivity() {
 
         val notification = NotificationCompat.Builder(this, NotificationHelper.DOWNLOAD_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle(getString(R.string.download_notif_title))
-            .setContentText("$fileName • ${getString(R.string.download_notif_tap)}")
+            .setContentTitle(
+                NativeStrings.s(
+                    this,
+                    R.string.download_notif_title,
+                    R.string.download_notif_title_en
+                )
+            )
+            .setContentText(
+                "$fileName • ${
+                    NativeStrings.s(
+                        this,
+                        R.string.download_notif_tap,
+                        R.string.download_notif_tap_en
+                    )
+                }"
+            )
             .setColor(ContextCompat.getColor(this, R.color.luxury_gold))
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
@@ -1573,7 +1769,11 @@ class MainActivity : AppCompatActivity() {
                     if (offlineOverlay.visibility == View.VISIBLE) {
                         Toast.makeText(
                             this@MainActivity,
-                            R.string.connection_restored,
+                            NativeStrings.s(
+                                this@MainActivity,
+                                R.string.connection_restored,
+                                R.string.connection_restored_en
+                            ),
                             Toast.LENGTH_SHORT
                         ).show()
                         retryConnection()
@@ -1688,7 +1888,15 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onDownloadError() {
             mainHandler.post {
-                Toast.makeText(this@MainActivity, R.string.download_failed, Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this@MainActivity,
+                    NativeStrings.s(
+                        this@MainActivity,
+                        R.string.download_failed,
+                        R.string.download_failed_en
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
 
@@ -1731,7 +1939,7 @@ class MainActivity : AppCompatActivity() {
                 val url = if (!savedTok.isNullOrBlank()) {
                     buildLaunchUrl()
                 } else {
-                    "${BuildConfig.APP_URL}/?mobile_app=1&mt=${Uri.encode(effectiveTok)}"
+                    "${BuildConfig.APP_URL}/?mobile_app=1&lang=${SessionStore.getUiLang(this@MainActivity)}&mt=${Uri.encode(effectiveTok)}"
                 }
                 webView.loadUrl(url)
             }
@@ -1765,6 +1973,28 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onMonitorHeartbeat() {
             SessionStore.lastHeartbeatAt = System.currentTimeMillis()
+        }
+
+        @JavascriptInterface
+        fun onUiLanguageChanged(lang: String?) {
+            mainHandler.post {
+                val clean = if (lang?.trim()?.lowercase() == "en") "en" else "ar"
+                val changed = SessionStore.getUiLang(this@MainActivity) != clean
+                if (changed) {
+                    SessionStore.setUiLang(this@MainActivity, clean)
+                    NotificationHelper.createChannels(this@MainActivity)
+                }
+                // Refresh the update banner (if currently visible) in the newly selected language
+                if (updateBanner.visibility == View.VISIBLE && pendingApkDownloadUrl == null) {
+                    SessionStore.getPendingWebUpdateSummary(this@MainActivity)?.let {
+                        showWebUpdateBanner(it)
+                    }
+                }
+                if (changed) {
+                    // Rebuild the persistent monitor notification so its text uses the new language
+                    NotificationMonitorService.startIfLoggedIn(this@MainActivity)
+                }
+            }
         }
 
         @JavascriptInterface
@@ -1822,12 +2052,28 @@ class MainActivity : AppCompatActivity() {
                 val pkg = WhatsAppHelper.resolveEffectivePackage(this@MainActivity, pkgOverride)
                 if (pkg != null) {
                     if (!WhatsAppHelper.openChatWithPackage(this@MainActivity, cleanPhone, cleanMsg, pkg)) {
-                        Toast.makeText(this@MainActivity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            this@MainActivity,
+                            NativeStrings.s(
+                                this@MainActivity,
+                                R.string.whatsapp_not_found,
+                                R.string.whatsapp_not_found_en
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 } else {
                     val installed = WhatsAppHelper.getInstalledApps(this@MainActivity)
                     if (installed.isEmpty()) {
-                        Toast.makeText(this@MainActivity, R.string.whatsapp_not_found, Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            this@MainActivity,
+                            NativeStrings.s(
+                                this@MainActivity,
+                                R.string.whatsapp_not_found,
+                                R.string.whatsapp_not_found_en
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
                     } else {
                         WhatsAppHelper.showWhatsAppChooser(this@MainActivity) { chosenPkg ->
                             WhatsAppHelper.openChatWithPackage(this@MainActivity, cleanPhone, cleanMsg, chosenPkg)
