@@ -36,6 +36,9 @@ SRC_DIR = os.path.join(BASE_DIR, 'src')
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+# Shared lock for the per-user notification watermark file (multi-session safe).
+_NOTIF_STATE_LOCK = threading.Lock()
+
 try:
     from src.core.contracts import ContractManager
     from src.core.runtime_locks import (
@@ -3123,6 +3126,9 @@ except Exception:
 
 if query_params.get('logout') == 'inactive' and not st.session_state.get('_is_mobile_app'):
     st.session_state.user = None
+    st.session_state.notifications = []
+    st.session_state.pop('_last_mob_snapshot', None)
+    st.session_state.pop('_notif_user_key', None)
     st.session_state.force_logout_inactive = False
     st.query_params.clear()
     st.rerun()
@@ -3222,6 +3228,10 @@ if st.session_state.user is None and query_params.get('mt'):
         st.session_state.user = _restored_user
         st.session_state['_auth_pw_hash'] = str(_restored_user.get('password', '') or '')
         st.session_state.last_login_time = time.time()
+        st.session_state.notifications = []
+        st.session_state.notif_triggered = False
+        st.session_state.pop('_last_mob_snapshot', None)
+        st.session_state['_notif_user_key'] = str(_restored_user.get('username', '') or '').strip().lower()
         st.session_state.show_welcome = False
         st.session_state['_pending_mobile_login_record'] = True
         st.session_state['_pending_mobile_login'] = {
@@ -5700,6 +5710,11 @@ if ('Notification' in window && Notification.permission === 'default') {
                         st.session_state.user = user
                         st.session_state['_auth_pw_hash'] = str(user.get('password', '') or '')
                         st.session_state.last_login_time = time.time()
+                        # Each account starts with its own clean in-session notification list.
+                        st.session_state.notifications = []
+                        st.session_state.notif_triggered = False
+                        st.session_state.pop('_last_mob_snapshot', None)
+                        st.session_state['_notif_user_key'] = user['username']
                         record_login_event(user['username'], user)
                         st.session_state.show_welcome = True
 
@@ -5741,7 +5756,7 @@ if ('Notification' in window && Notification.permission === 'default') {
     col1, col2, col3 = st.columns([0.5, 2, 0.5]) 
     with col2:
         render_login_box("main")
-        st.caption("build b1021")
+        st.caption("build b1022")
     st.markdown('</div>', unsafe_allow_html=True)
         
 
@@ -5822,6 +5837,13 @@ document.addEventListener('click', function() {
 
     # Viewer accounts must never see company names or mobile numbers in notifications.
     _mon_user = st.session_state.get('user') or {}
+    _mon_user_key = str((_mon_user.get('username', '') if isinstance(_mon_user, dict) else '') or '').strip().lower()
+    if st.session_state.get('_notif_user_key') != _mon_user_key:
+        # Account switched inside the same Streamlit session: isolate notifications per user.
+        st.session_state.notifications = []
+        st.session_state.notif_triggered = False
+        st.session_state.pop('_last_mob_snapshot', None)
+        st.session_state['_notif_user_key'] = _mon_user_key
     _mon_is_viewer = _is_viewer_role(_mon_user)
     _prev_notif_viewer_mode = st.session_state.get('_notif_viewer_mode')
     if _prev_notif_viewer_mode is not None and _prev_notif_viewer_mode != _mon_is_viewer:
@@ -5861,6 +5883,7 @@ document.addEventListener('click', function() {
             [] if st.session_state.get('_is_mobile_app') else st.session_state.get('notifications', []),
             _bell_snapshot_notifs,
             is_viewer=_mon_is_viewer,
+            user_scope=_mon_user_key,
         )
     except Exception:
         pass
@@ -5961,19 +5984,24 @@ def check_notifications():
     # Viewers must not see company/institution names or mobile numbers in notifications.
     _is_viewer = _is_viewer_role(st.session_state.get('user'))
 
-    # Persistent storage file for counts
+    # Persistent storage file for per-user notification watermarks.
     NOTIF_STATE_FILE = os.path.join(BASE_DIR, "notification_state.json")
+    user_key = str((st.session_state.get('user') or {}).get('username', '') or '').strip().lower() or 'unknown'
 
-    # Load saved counts from file (for persistence across sessions)
+    # Load saved counts for THIS user only (other users never consume their alerts).
     saved_worker_count = None
     saved_cust_count = None
     try:
-        if os.path.exists(NOTIF_STATE_FILE):
-            with open(NOTIF_STATE_FILE, 'r') as f:
-                saved_state = json.load(f)
-                saved_worker_count = saved_state.get('worker_count')
-                saved_cust_count = saved_state.get('cust_count')
-    except:
+        with _NOTIF_STATE_LOCK:
+            if os.path.exists(NOTIF_STATE_FILE):
+                with open(NOTIF_STATE_FILE, 'r', encoding='utf-8') as f:
+                    saved_state = json.load(f)
+                users_state = saved_state.get('users') if isinstance(saved_state, dict) else None
+                per_user = users_state.get(user_key) if isinstance(users_state, dict) else None
+                if isinstance(per_user, dict):
+                    saved_worker_count = per_user.get('worker_count')
+                    saved_cust_count = per_user.get('cust_count')
+    except Exception:
         pass
 
     def get_flag(nat_name):
@@ -6003,7 +6031,9 @@ def check_notifications():
         current_worker_count = len(df_workers) if not df_workers.empty else 0
         current_cust_count = len(df_customers) if not df_customers.empty else 0
 
-        # Use saved counts if available, otherwise use current (first run)
+        user_state_missing = saved_worker_count is None or saved_cust_count is None
+
+        # Use this user's saved counts if available, otherwise baseline silently (first run)
         last_worker = saved_worker_count if saved_worker_count is not None else current_worker_count
         last_cust = saved_cust_count if saved_cust_count is not None else current_cust_count
 
@@ -6118,16 +6148,38 @@ def check_notifications():
                     })
                     st.session_state.notif_triggered = True
 
-        # Save counts only when they actually changed (was: rewrite on every rerun)
-        if (current_worker_count != saved_worker_count
+        # Save THIS user's watermark only when it actually changed (or first time),
+        # merging safely under lock so concurrent users never overwrite each other.
+        if (user_state_missing
+                or current_worker_count != saved_worker_count
                 or current_cust_count != saved_cust_count):
             try:
-                with open(NOTIF_STATE_FILE, 'w') as f:
-                    json.dump({
+                with _NOTIF_STATE_LOCK:
+                    state = {}
+                    if os.path.exists(NOTIF_STATE_FILE):
+                        try:
+                            with open(NOTIF_STATE_FILE, 'r', encoding='utf-8') as f:
+                                loaded = json.load(f)
+                            if isinstance(loaded, dict):
+                                state = loaded
+                        except Exception:
+                            state = {}
+                    users_map = state.get('users')
+                    if not isinstance(users_map, dict):
+                        users_map = {}
+                    users_map[user_key] = {
                         'worker_count': current_worker_count,
                         'cust_count': current_cust_count,
-                        'last_check': get_saudi_time().isoformat()
-                    }, f)
+                        'updated_at': get_saudi_time().isoformat(),
+                    }
+                    state['users'] = users_map
+                    state['worker_count'] = current_worker_count
+                    state['cust_count'] = current_cust_count
+                    state['last_check'] = get_saudi_time().isoformat()
+                    tmp_file = f"{NOTIF_STATE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+                    with open(tmp_file, 'w', encoding='utf-8') as f:
+                        json.dump(state, f, ensure_ascii=False)
+                    os.replace(tmp_file, NOTIF_STATE_FILE)
             except Exception as e:
                 print(f"[DEBUG] Failed to save notification state: {e}")
 
@@ -7473,7 +7525,14 @@ def render_top_banner():
         if _bell_is_mobile_app
         else []
     )
-    _render_notification_bell(lang, _bell_session_notifs, _bell_snapshot_notifs, is_viewer=_bell_is_viewer)
+    _bell_user_scope = str((user.get('username', '') if isinstance(user, dict) else '') or '').strip().lower()
+    _render_notification_bell(
+        lang,
+        _bell_session_notifs,
+        _bell_snapshot_notifs,
+        is_viewer=_bell_is_viewer,
+        user_scope=_bell_user_scope,
+    )
 
 def dashboard():
     user = st.session_state.user
@@ -7813,6 +7872,10 @@ def dashboard():
                 )
             st.session_state.user = None
             st.session_state.pop('_auth_pw_hash', None)
+            st.session_state.notifications = []
+            st.session_state.notif_triggered = False
+            st.session_state.pop('_last_mob_snapshot', None)
+            st.session_state.pop('_notif_user_key', None)
             st.session_state['_pending_mobile_logout'] = True
             # If this login had "remember me" enabled, hand the saved username
             # + persist flag to the login screen through query params so it

@@ -6,6 +6,24 @@
   var LS_READ = 'pls_notif_read_v1';
   var LS_CLEARED = 'pls_notif_cleared_v1';
 
+  function scopedKey(base) {
+    var scope = '';
+    try {
+      scope = str(root.scope || (root.data && root.data.scope) || '').trim().toLowerCase();
+    } catch (e) {
+      scope = '';
+    }
+    return scope ? (base + '::' + encodeURIComponent(scope)) : base;
+  }
+
+  function readKey() {
+    return scopedKey(LS_READ);
+  }
+
+  function clearedKey() {
+    return scopedKey(LS_CLEARED);
+  }
+
   function readLsMap(key) {
     try {
       var raw = window.localStorage.getItem(key);
@@ -133,8 +151,8 @@
   }
 
   function buildFallbackItems(data, skipIds) {
-    var readMap = readLsMap(LS_READ);
-    var clearedMap = readLsMap(LS_CLEARED);
+    var readMap = readLsMap(readKey());
+    var clearedMap = readLsMap(clearedKey());
     var session = asArray(data && data.session);
     var recent = asArray(data && data.recent);
     var combined = [];
@@ -195,6 +213,7 @@
     root.data = DATA;
     root.lang = lang;
     root.viewerMode = !!DATA.viewer;
+    root.scope = str(DATA.scope).trim().toLowerCase();
     root.labels = T;
     root.items = [];
     root.unreadCount = 0;
@@ -248,7 +267,8 @@
           }
         } catch (e) {}
       }
-      var readMap = readLsMap(LS_READ);
+      var rk = readKey();
+      var readMap = readLsMap(rk);
       var changed = false;
       for (var i = 0; i < root.items.length; i++) {
         var id = root.items[i].id;
@@ -257,7 +277,7 @@
           changed = true;
         }
       }
-      if (changed) writeLsMap(LS_READ, readMap);
+      if (changed) writeLsMap(rk, readMap);
       markReadLocally();
       updateBadge();
     }
@@ -424,14 +444,16 @@
     }
 
     function clearAll() {
-      var clearedMap = readLsMap(LS_CLEARED);
-      var readMap = readLsMap(LS_READ);
+      var ck = clearedKey();
+      var rk = readKey();
+      var clearedMap = readLsMap(ck);
+      var readMap = readLsMap(rk);
       for (var i = 0; i < root.items.length; i++) {
         clearedMap[root.items[i].id] = true;
         readMap[root.items[i].id] = true;
       }
-      writeLsMap(LS_CLEARED, clearedMap);
-      writeLsMap(LS_READ, readMap);
+      writeLsMap(ck, clearedMap);
+      writeLsMap(rk, readMap);
       if (root.bridgeMode) {
         try {
           if (window.AndroidBridge && typeof window.AndroidBridge.clearNotificationInbox === 'function') {
@@ -611,6 +633,7 @@
       DATA = newData && typeof newData === 'object' ? newData : {};
       root.data = DATA;
       root.viewerMode = !!DATA.viewer;
+      root.scope = str(DATA.scope).trim().toLowerCase();
       refreshItems(root.bridgeMode);
     };
 

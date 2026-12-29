@@ -161,10 +161,12 @@ def build_bell_payload(
     session_notifications: Optional[Iterable[Any]] = None,
     snapshot_notifications: Optional[Iterable[Any]] = None,
     is_viewer: bool = False,
+    user_scope: str = "",
 ) -> Dict[str, Any]:
     return {
         "lang": "en" if str(lang or "").strip().lower() == "en" else "ar",
         "viewer": bool(is_viewer),
+        "scope": _clean_text(user_scope).lower(),
         "session": normalize_session_notifications(session_notifications or [], viewer=is_viewer),
         "recent": normalize_snapshot_notifications(snapshot_notifications or [], viewer=is_viewer),
     }
@@ -186,11 +188,18 @@ def render_notification_bell(
     session_notifications: Optional[Iterable[Any]] = None,
     snapshot_notifications: Optional[Iterable[Any]] = None,
     is_viewer: bool = False,
+    user_scope: str = "",
 ) -> None:
     """Inject the bell CSS + JS controller once per top-banner render."""
     import streamlit as st
 
-    payload = build_bell_payload(lang, session_notifications, snapshot_notifications, is_viewer=is_viewer)
+    payload = build_bell_payload(
+        lang,
+        session_notifications,
+        snapshot_notifications,
+        is_viewer=is_viewer,
+        user_scope=user_scope,
+    )
     css = _read_asset(_CSS_PATH)
     js = _read_asset(_JS_PATH)
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
@@ -206,11 +215,18 @@ def emit_notification_bell_update(
     session_notifications: Optional[Iterable[Any]] = None,
     snapshot_notifications: Optional[Iterable[Any]] = None,
     is_viewer: bool = False,
+    user_scope: str = "",
 ) -> None:
     """Push fresh fallback data to an already-mounted bell (every monitor tick)."""
     import streamlit as st
 
-    payload = build_bell_payload(lang, session_notifications, snapshot_notifications, is_viewer=is_viewer)
+    payload = build_bell_payload(
+        lang,
+        session_notifications,
+        snapshot_notifications,
+        is_viewer=is_viewer,
+        user_scope=user_scope,
+    )
     st.html(
         "<script>(function(){try{var b=window.PLSBell;"
         f"if(b&&typeof b.setData==='function'){{b.setData({_json_for_script(payload)});}}"
