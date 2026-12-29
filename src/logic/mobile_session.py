@@ -22,6 +22,7 @@ import os
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -348,6 +349,11 @@ def get_web_app_version() -> Dict[str, str]:
         return dict(info)
 
 
+def _saudi_time_hm() -> str:
+    """Current Saudi Arabia (UTC+3, no DST) time as HH:MM."""
+    return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%H:%M")
+
+
 def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar") -> Dict[str, Any]:
     """Build a compact JSON-serializable notification snapshot for Android devices.
 
@@ -361,6 +367,7 @@ def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar"
     currently selected UI language (``lang`` is also sent in the snapshot).
     """
     snapshot_lang = "en" if str(lang or "").strip().lower() == "en" else "ar"
+    snap_time = _saudi_time_hm()
     snapshot: Dict[str, Any] = {
         "worker_count": -1,
         "cust_count": -1,
@@ -408,6 +415,7 @@ def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar"
                     "title_en": texts["title_en"],
                     "body_en": texts["body_en"],
                     "type": "worker",
+                    "time": snap_time,
                 })
     except Exception as e:
         print(f"[MOBILE_NOTIF] workers snapshot failed: {e}")
@@ -447,6 +455,7 @@ def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar"
                     "title_en": texts["title_en"],
                     "body_en": texts["body_en"],
                     "type": "customer",
+                    "time": snap_time,
                 })
     except Exception as e:
         print(f"[MOBILE_NOTIF] customers snapshot failed: {e}")

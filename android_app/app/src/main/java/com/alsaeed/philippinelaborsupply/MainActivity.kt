@@ -1967,7 +1967,31 @@ class MainActivity : AppCompatActivity() {
             SessionStore.lastHeartbeatAt = System.currentTimeMillis()
             if (!jsonPayload.isNullOrBlank()) {
                 NotificationHelper.processSnapshot(applicationContext, jsonPayload)
+                mainHandler.post {
+                    try {
+                        webView.evaluateJavascript(
+                            "window.PLSBell && window.PLSBell.refreshFromBridge && window.PLSBell.refreshFromBridge();",
+                            null
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
             }
+        }
+
+        @JavascriptInterface
+        fun getNotificationInbox(): String {
+            return SessionStore.getNotificationInboxJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun markNotificationInboxRead() {
+            SessionStore.markNotificationInboxRead(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun clearNotificationInbox() {
+            SessionStore.clearNotificationInbox(this@MainActivity)
         }
 
         @JavascriptInterface

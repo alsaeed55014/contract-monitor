@@ -2,6 +2,8 @@ package com.alsaeed.philippinelaborsupply
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
 
 object SessionStore {
 
@@ -12,6 +14,8 @@ object SessionStore {
     private const val KEY_LAST_WORKER_COUNT = "last_worker_count"
     private const val KEY_LAST_CUST_COUNT = "last_cust_count"
     private const val KEY_SEEN_IDS = "seen_notif_ids"
+    private const val KEY_NOTIFICATION_INBOX = "notification_inbox"
+    private const val MAX_NOTIFICATION_INBOX_ITEMS = 50
     private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
     private const val KEY_LAST_WEB_VERSION = "last_web_app_version"
     private const val KEY_PENDING_WEB_UPDATE_SUMMARY = "pending_web_update_summary"
@@ -49,6 +53,7 @@ object SessionStore {
                 editor.putInt(KEY_LAST_WORKER_COUNT, -1)
                 editor.putInt(KEY_LAST_CUST_COUNT, -1)
                 editor.remove(KEY_SEEN_IDS)
+                editor.remove(KEY_NOTIFICATION_INBOX)
             }
             // Synchronous commit guarantees persistence even if the phone powers off immediately
             editor.commit()
@@ -64,6 +69,7 @@ object SessionStore {
                 .remove(KEY_LAST_WORKER_COUNT)
                 .remove(KEY_LAST_CUST_COUNT)
                 .remove(KEY_SEEN_IDS)
+                .remove(KEY_NOTIFICATION_INBOX)
                 .commit()
             lastHeartbeatAt = 0L
         }
@@ -203,5 +209,73 @@ object SessionStore {
             editor.putString(KEY_SELECTED_WA_PKG, pkg.trim())
         }
         editor.apply()
+    }
+
+    // Persistent in-app notification inbox shown by the web bell button.
+    // Items store both Arabic + English payloads so the UI language can switch freely.
+    fun addNotificationInboxItem(context: Context, item: JSONObject) {
+        synchronized(lock) {
+            val p = prefs(context)
+            val arr = try {
+                JSONArray(p.getString(KEY_NOTIFICATION_INBOX, "[]") ?: "[]")
+            } catch (_: Exception) {
+                JSONArray()
+            }
+            val itemId = item.optString("id", "").trim()
+            if (itemId.isNotEmpty()) {
+                for (i in 0 until arr.length()) {
+                    val existing = arr.optJSONObject(i) ?: continue
+                    if (existing.optString("id", "") == itemId) return
+                }
+            }
+            val updated = JSONArray()
+            updated.put(item)
+            var kept = 0
+            for (i in 0 until arr.length()) {
+                if (kept >= MAX_NOTIFICATION_INBOX_ITEMS - 1) break
+                updated.put(arr.get(i))
+                kept += 1
+            }
+            p.edit().putString(KEY_NOTIFICATION_INBOX, updated.toString()).apply()
+        }
+    }
+
+    fun getNotificationInboxJson(context: Context): String {
+        synchronized(lock) {
+            val raw = prefs(context).getString(KEY_NOTIFICATION_INBOX, "[]") ?: "[]"
+            return try {
+                JSONArray(raw).toString()
+            } catch (_: Exception) {
+                "[]"
+            }
+        }
+    }
+
+    fun markNotificationInboxRead(context: Context) {
+        synchronized(lock) {
+            val p = prefs(context)
+            val arr = try {
+                JSONArray(p.getString(KEY_NOTIFICATION_INBOX, "[]") ?: "[]")
+            } catch (_: Exception) {
+                JSONArray()
+            }
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (!obj.optBoolean("read", false)) {
+                    obj.put("read", true)
+                    changed = true
+                }
+            }
+            if (changed) {
+                p.edit().putString(KEY_NOTIFICATION_INBOX, arr.toString()).apply()
+            }
+        }
+    }
+
+    fun clearNotificationInbox(context: Context) {
+        synchronized(lock) {
+            prefs(context).edit().remove(KEY_NOTIFICATION_INBOX).apply()
+        }
     }
 }

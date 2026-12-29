@@ -75,6 +75,12 @@ try:
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
     )
+    from src.ui.notification_bell import (
+        bell_slot_html as _bell_slot_html,
+        render_notification_bell as _render_notification_bell,
+        emit_notification_bell_update as _emit_notification_bell_update,
+        notifications_from_snapshot as _notifications_from_snapshot,
+    )
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
@@ -114,6 +120,12 @@ except ImportError:
         build_customer_notification_texts as _build_customer_notif_texts,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
+    )
+    from ui.notification_bell import (
+        bell_slot_html as _bell_slot_html,
+        render_notification_bell as _render_notification_bell,
+        emit_notification_bell_update as _emit_notification_bell_update,
+        notifications_from_snapshot as _notifications_from_snapshot,
     )
 
 try:
@@ -5832,10 +5844,26 @@ document.addEventListener('click', function() {
             st.session_state.db,
             lang=st.session_state.get('lang', 'ar'),
         )
+        st.session_state['_last_mob_snapshot'] = _mob_snap
         _mob_snap_js = json.dumps(json.dumps(_mob_snap, ensure_ascii=False))
         _emit_android_bridge_js(
             f'if (br.onNotificationSnapshot) br.onNotificationSnapshot({_mob_snap_js});'
             f'if (br.onMonitorHeartbeat) br.onMonitorHeartbeat();'
+        )
+    except Exception:
+        pass
+
+    # 1c. Keep the in-app bell widget in sync between fragment ticks (web/fallback data)
+    try:
+        _bell_snapshot_notifs = (
+            _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'))
+            if st.session_state.get('_is_mobile_app')
+            else []
+        )
+        _emit_notification_bell_update(
+            st.session_state.get('lang', 'ar'),
+            [] if st.session_state.get('_is_mobile_app') else st.session_state.get('notifications', []),
+            _bell_snapshot_notifs,
         )
     except Exception:
         pass
@@ -7363,8 +7391,6 @@ def render_top_banner():
     """renders a persistent top banner with user image and welcome message."""
     user = st.session_state.user
     lang = st.session_state.lang
-    notifs = st.session_state.get('notifications', [])
-    notif_count = len(notifs)
 
     if user:
         update_user_heartbeat(
@@ -7398,12 +7424,7 @@ def render_top_banner():
             c1, c2, c3, c4 = cols[0], cols[1], cols[2], cols[3]
         
         with c1: # Bell & Badge at absolute left
-            badge_html = f'<span class="notif-badge">{notif_count}</span>' if notif_count > 0 else ''
-            st.markdown(f'<div class="notif-bell-container" style="margin-top:5px; position:relative;">{badge_html}', unsafe_allow_html=True)
-            if st.button("🔔", key="bell_trig_v2", help="View Notifications"):
-                st.session_state.notif_panel_open = not st.session_state.get('notif_panel_open', False)
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown(_bell_slot_html(), unsafe_allow_html=True)
 
         with c2: # Profile
             try:
@@ -7438,104 +7459,19 @@ def render_top_banner():
             time_str = now.strftime("%I:%M %p") if lang == 'en' else now.strftime("%I:%M %p").replace('AM', 'ص').replace('PM', 'م')
             st.markdown(f'<div style="text-align:right; margin-top:5px;"><p style="color:#D4AF37; font-size:0.85rem; font-weight:bold; margin:0;">{t("contract_dashboard", lang)}</p><p style="color:rgba(255,255,255,0.6); font-size:0.75rem; margin:0;">{day_name} | {date_str} | {time_str}</p></div>', unsafe_allow_html=True)
 
-    # 4. Floating List Overlay
-    if st.session_state.get('notif_panel_open') and notifs:
-        dir_style = "rtl" if lang == 'ar' else "ltr"
-        align_style = "right" if lang == 'ar' else "left"
-        border_side = "right" if lang == 'ar' else "left"
-        notif_title = f"🔔 الإشعارات الواردة ({notif_count})" if lang == 'ar' else f"🔔 Incoming Notifications ({notif_count})"
-        with st.expander(notif_title, expanded=True):
-            for n in reversed(notifs[-20:]):
-                if lang == 'en':
-                    _n_title = n.get('title_en') or n.get('title', '')
-                    _n_msg = n.get('msg_en') or n.get('msg', '')
-                else:
-                    _n_title = n.get('title', '')
-                    _n_msg = n.get('msg', '')
-                msg_html = str(_n_msg).replace('\n', '<br>')
-                st.markdown(f"""
-<div style="background:rgba(255,255,255,0.04); padding:12px 15px; border-radius:12px; margin-bottom:10px; border-{border_side}:3px solid #D4AF37; direction:{dir_style};">
-    <div style="display:flex; justify-content:space-between; align-items:start;">
-        <p style="margin:0; font-weight:700; color:#D4AF37; font-size:0.95rem;">{_n_title}</p>
-        <p style="margin:0; font-size:0.7rem; color:rgba(255,255,255,0.3);">⏰ {n['time']}</p>
-    </div>
-    <p style="margin:8px 0 0 0; color:#EEE; font-size:0.85rem; line-height:1.8;">{msg_html}</p>
-</div>
-""", unsafe_allow_html=True)
-            
-            btn_clear = "🗑️ مسح الكل" if lang == 'ar' else "🗑️ Clear All"
-            if st.button(btn_clear, width='stretch', key="clear_all_notifs"):
-                # Mark all current notifications as seen for THIS user
-                user_id = st.session_state.user.get('username', 'guest')
-                USER_SEEN_FILE = os.path.join(BASE_DIR, f"notif_seen_{user_id}.json")
-                
-                seen_ids = []
-                if os.path.exists(USER_SEEN_FILE):
-                    try:
-                        with open(USER_SEEN_FILE, "r") as f:
-                            seen_ids = json.load(f)
-                    except: pass
-                
-                # Add current notification IDs to seen list
-                for n in st.session_state.notifications:
-                    n_id = n.get('id')
-                    if n_id and n_id not in seen_ids:
-                        seen_ids.append(n_id)
-                
-                # Save back to user-specific file
-                with open(USER_SEEN_FILE, "w") as f:
-                    json.dump(seen_ids, f)
+    # 4. Reliable in-app notification bell widget (Android WebView + web fallback)
+    _bell_is_mobile_app = bool(st.session_state.get('_is_mobile_app'))
+    _bell_session_notifs = (
+        [] if _bell_is_mobile_app else (st.session_state.get('notifications', []) or [])
+    )
+    _bell_snapshot_notifs = (
+        _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'))
+        if _bell_is_mobile_app
+        else []
+    )
+    _render_notification_bell(lang, _bell_session_notifs, _bell_snapshot_notifs)
 
-                st.session_state.notifications = []
-                st.session_state.notif_panel_open = False
-                st.rerun()
-            
-            # Audio Diagnostic Button
-            # Audio Diagnostic & Permission Tools
-            cols_notif = st.columns([1, 1])
-            with cols_notif[0]:
-                btn_test = "⚙️ تجربة صوت التنبيه" if lang == 'ar' else "⚙️ Test Notification Sound"
-                if st.button(btn_test, key="btn_test_sound", width='stretch'):
-                    st.session_state.test_sound = True
-                    st.rerun()
-            
-            with cols_notif[1]:
-                btn_perm = "🔔 تفعيل إشعارات المتصفح" if lang == 'ar' else "🔔 Enable Browser Notifications"
-                if st.button(btn_perm, key="btn_req_notif", width='stretch'):
-                    _perm_msgs = {
-                        'granted': (
-                            "تم تفعيل إشعارات المتصفح بنجاح! ✅"
-                            if lang == 'ar'
-                            else "Browser notifications enabled successfully! ✅"
-                        ),
-                        'denied': (
-                            "يرجى تفعيل الإشعارات من إعدادات المتصفح. ⚠️"
-                            if lang == 'ar'
-                            else "Please enable notifications from your browser settings. ⚠️"
-                        ),
-                        'unsupported': (
-                            "متصفحك لا يدعم الإشعارات. ❌"
-                            if lang == 'ar'
-                            else "Your browser does not support notifications. ❌"
-                        ),
-                    }
-                    st.html(f"""
-<script>
-if ('Notification' in window) {{
-    Notification.requestPermission().then(permission => {{
-        if (permission === 'granted') {{
-            alert({json.dumps(_perm_msgs['granted'], ensure_ascii=False)});
-        }} else {{
-            alert({json.dumps(_perm_msgs['denied'], ensure_ascii=False)});
-        }}
-    }});
-}} else {{
-    alert({json.dumps(_perm_msgs['unsupported'], ensure_ascii=False)});
-}}
-</script>
-""", unsafe_allow_javascript=True)
-
-        st.markdown(f"""
+    st.markdown(f"""
     <div class="persistent-top-banner">
         <div style="display: flex; align-items: center; gap: 20px;">
              <div class="banner-user-info">

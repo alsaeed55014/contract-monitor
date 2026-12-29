@@ -234,6 +234,20 @@ object NotificationHelper {
             }
             if (rowIndex > previousCount && id.isNotBlank() && !SessionStore.isNotifSeen(context, id)) {
                 SessionStore.markNotifSeen(context, id)
+                try {
+                    val inboxItem = JSONObject()
+                    inboxItem.put("id", id)
+                    inboxItem.put("title", item.optString("title", ""))
+                    inboxItem.put("body", item.optString("body", ""))
+                    inboxItem.put("title_en", item.optString("title_en", ""))
+                    inboxItem.put("body_en", item.optString("body_en", ""))
+                    inboxItem.put("type", item.optString("type", ""))
+                    inboxItem.put("time", item.optString("time", ""))
+                    inboxItem.put("ts", System.currentTimeMillis())
+                    inboxItem.put("read", false)
+                    SessionStore.addNotificationInboxItem(context, inboxItem)
+                } catch (_: Exception) {
+                }
                 showAlertNotification(context, title, body, id.hashCode())
                 if (!playedDirectChime) {
                     playedDirectChime = true
