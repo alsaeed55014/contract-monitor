@@ -7959,6 +7959,21 @@ def dashboard():
                 )
                 st.rerun()
 
+    # --- Individual notification delete handler ---
+    # If a delete key was set by JS, remove that notification from session state
+    _del_key = str(st.session_state.get('_delete_notif_id', '') or '').strip()
+    if _del_key:
+        st.session_state.notifications = [n for n in st.session_state.notifications if n.get('id', '') != _del_key]
+        try: st.session_state.pop('_delete_notif_id', None)
+        except Exception: pass
+    
+    # --- Clear all notifications handler (from JS clearAll + Python sync) ---
+    _clear_all = bool(st.session_state.get('_clear_all_notifs', False))
+    if _clear_all:
+        st.session_state.notifications = []
+        try: st.session_state.pop('_clear_all_notifs', None)
+        except Exception: pass
+    
     # --- Background Notifications (Handled by Fragment) ---
     silent_notification_monitor()
 
@@ -7977,6 +7992,16 @@ def dashboard():
     #             except Exception as e:
     #                 st.error(f"Err: {e}")
 
+    # Determine page from query params (set by notification clicks), fallback to session state
+    _qp_page = str(st.query_params.get('page', '') or '').strip().lower()
+    if _qp_page in ('dashboard', 'search', 'translator', 'order_processing', 'permissions', 
+                     'login_history', 'employee_reports', 'bengali_supply', 
+                     'whatsapp_marketing', 'duplicate_remover', 'cv_privacy'):
+        st.session_state.page = _qp_page
+        # Clean the query param so it doesn't persist unexpectedly
+        try: st.query_params.clear()
+        except Exception: pass
+    
     page = st.session_state.get('page', 'dashboard')
     
     # Page router with permission checks
@@ -8682,7 +8707,14 @@ def render_search_content():
             sel_exp = st.text_input("", placeholder=exp_placeholder, key="search_experience_input", label_visibility="collapsed")
 
     # 2. Search Input & Button
-    st.markdown('<div class="search-container">', unsafe_allow_html=True)
+    # If coming from a worker notification, pre-filter by worker name
+    _notif_worker = str(st.query_params.get('worker', '') or '').strip()
+    if _notif_worker and st.session_state.get('page') == 'search':
+        # Set the search input to the worker name and mark filter as active
+        st.session_state['search_worker_from_notif'] = _notif_worker
+        try: st.query_params.clear()
+        except Exception: pass
+    
     query = st.text_input(t("smart_search", lang), placeholder=t("search_placeholder", lang), key="search_query_input")
     
     # Search Button - Robust Full-width / Centered
@@ -8697,6 +8729,23 @@ def render_search_content():
     # Notification placeholder right below the button
     search_notif = st.empty()
     st.markdown('</div>', unsafe_allow_html=True)
+    
+    # --- Filter by worker name from notification ---
+    _nw = str(st.session_state.get('search_worker_from_notif', '') or '').strip()
+    if _nw:
+        # Apply a simple contains filter on the worker name column
+        ncol = t_col("Full Name:", lang)
+        # Ensure the column exists in df_workers; if not, try Arabic fallback
+        if ncol in res.columns:
+            res = res[res[ncol].astype(str).str.contains(_nw, case=False, na=False)]
+        else:
+            # try Arabic name column
+            ar_col = t_col("الاسم الكامل:", lang)
+            if ar_col in res.columns:
+                res = res[res[ar_col].astype(str).str.contains(_nw, case=False, na=False)]
+    # Reset the session state so it doesn't persist on next rerun
+    try: del st.session_state['search_worker_from_notif']
+    except Exception: pass
     
     # Gather Filters
     filters = {}
@@ -10741,13 +10790,34 @@ def render_order_processing_content():
     st.markdown('<div class="programmer-signature-neon">By: Alsaeed Alwazzan</div>', unsafe_allow_html=True)
     st.title(f" {t('order_processing_title', lang)}")
     
+    # --- Filter by customer company from notification ---
+    _nc = str(st.query_params.get('company', '') or '').strip()
+    if _nc and st.session_state.get('page') == 'order_processing':
+        # Filter customers_df by company name (case-insensitive contains)
+        # Try various column names for company
+        comp_col = None
+        for possible in ['اسم الشركه', 'المؤسسة', 'Company', 'الشركة', 'شركه']:
+            if possible in customers_df.columns:
+                comp_col = possible
+                break
+        if comp_col:
+            customers_df = customers_df[customers_df[comp_col].astype(str).str.contains(_nc, case=False, na=False)]
+        # Also try English if Arabic didn't match much
+        if len(customers_df) < 2:
+            for possible in ['Company']:
+                if possible in customers_df.columns:
+                    customers_df = customers_df[customers_df[possible].astype(str).str.contains(_nc, case=False, na=False)]
+        # Clear the query param so it doesn't persist
+        try: st.query_params.clear()
+        except Exception: pass
+    
     # Auto-scroll to top when navigating here from the sidebar button
     if st.session_state.get("op_jump_to_latest", False):
         st.components.v1.html(
             "<script>window.parent.document.querySelector('section.main').scrollTo({top: 0, behavior: 'smooth'});</script>",
             height=0
         )
-    
+        
     loading_placeholder = show_loading_hourglass()
     start_op_time = time.time()
     
