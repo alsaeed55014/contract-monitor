@@ -1659,24 +1659,7 @@ def get_css(lang='ar'):
             to {{ opacity: 1; text-shadow: 0 0 25px rgba(212, 175, 55, 0.8), 0 0 15px rgba(212, 175, 55, 0.4); }}
         }}
 
-        /* 10) Persistent Top Banner */
-        .persistent-top-banner {{
-            position: sticky;
-            top: 0;
-            z-index: 1000;
-            background: rgba(10, 10, 10, 0.7);
-            backdrop-filter: blur(20px);
-            -webkit-backdrop-filter: blur(20px);
-            border-bottom: 2px solid rgba(212, 175, 55, 0.3);
-            margin: -1rem -5rem 2rem -5rem !important;
-            padding: 1rem 5rem !important;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-            animation: banner-slide-down 0.8s cubic-bezier(0.4, 0, 0.2, 1);
-        }}
-
+        /* 10) Notification Bell */
         .notif-bell-container {{
             position: relative;
             display: flex;
@@ -1728,18 +1711,6 @@ def get_css(lang='ar'):
             100% {{ transform: scale(1); box-shadow: 0 0 0 0 rgba(255, 49, 49, 0); }}
         }}
 
-        @keyframes banner-slide-down {{
-            from {{ transform: translateY(-100%); opacity: 0; }}
-            to {{ transform: translateY(0); opacity: 1; }}
-        }}
-
-        .banner-user-info {{
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            gap: 5px;
-        }}
-
         .banner-avatar {{
             width: 60px;
             height: 60px;
@@ -1754,21 +1725,6 @@ def get_css(lang='ar'):
             transform: scale(1.1) rotate(5deg);
         }}
 
-        .banner-welcome-msg {{
-            font-family: 'Cairo', 'Tajawal', sans-serif;
-            color: #FFFFFF;
-            font-size: 1.1rem;
-            font-weight: 600;
-            text-shadow: 0 2px 4px rgba(0,0,0,0.5);
-            margin: 0;
-        }}
-
-        .banner-subtext {{
-            font-size: 0.8rem;
-            color: rgba(212, 175, 55, 0.8);
-            margin-top: -5px;
-        }}
-
         /* 11) Mobile Responsive Overrides */
         @media (max-width: 768px) {{
             .main .block-container {{
@@ -1776,16 +1732,6 @@ def get_css(lang='ar'):
                 padding-top: 5rem !important; /* Space for the floating banner on mobile */
             }}
 
-            .persistent-top-banner {{
-                margin: 0 !important;
-                padding: 0.8rem 1rem !important;
-                position: fixed !important; /* Fixed at top for mobile */
-                width: 100%;
-                left: 0;
-            }}
-
-            .banner-welcome-msg {{ font-size: 0.95rem; }}
-            .banner-subtext {{ font-size: 0.7rem; }}
             .banner-avatar {{ width: 45px; height: 45px; }}
 
             /* Fix Sidebar Appearance on Mobile - Clean edge when closed */
@@ -2193,7 +2139,6 @@ def get_css(lang='ar'):
             }}
 
             /* Banners & cards: center stacked content */
-            .persistent-top-banner {{ text-align: center !important; }}
             .banner-avatar {{ width: 60px !important; height: 60px !important; }}
 
             /* Login/profile media */
@@ -7529,26 +7474,6 @@ def render_top_banner():
         else []
     )
     _render_notification_bell(lang, _bell_session_notifs, _bell_snapshot_notifs, is_viewer=_bell_is_viewer)
-
-    st.markdown(f"""
-    <div class="persistent-top-banner">
-        <div style="display: flex; align-items: center; gap: 20px;">
-             <div class="banner-user-info">
-                {avatar_html}
-            </div>
-            <div>
-                <p class="banner-welcome-msg">{welcome_prefix} {full_name}</p>
-                <p class="banner-subtext">{program_name}</p>
-            </div>
-        </div>
-        <div style="display: flex; align-items: center; gap: 15px;">
-            <div style="text-align: right;">
-                <p style="color: rgba(255,255,255,0.6); font-size: 0.75rem; margin: 0;">{datetime.now().strftime('%Y-%m-%d')}</p>
-                <p style="color: #D4AF37; font-size: 0.85rem; font-weight: bold; margin: 0;">{t('contract_dashboard', lang)}</p>
-            </div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
 
 def dashboard():
     user = st.session_state.user
