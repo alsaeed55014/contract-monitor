@@ -43,6 +43,18 @@ def _clean_text(value: Any) -> str:
     return str(value).strip()
 
 
+def _arabic_l10n_helper(name: str):
+    """Lazy import of shared local Arabic display helpers (no network)."""
+    try:
+        try:
+            import src.core.arabic_l10n as _mod
+        except ImportError:
+            import core.arabic_l10n as _mod
+        return getattr(_mod, name, None)
+    except Exception:
+        return None
+
+
 def _strip_duplicate_title(title: str, body: str) -> str:
     t = _clean_text(title)
     b = _clean_text(body)
@@ -133,6 +145,21 @@ def _sanitize_details(raw_details: Any, viewer: bool = False) -> List[Dict[str, 
             or _is_restricted_detail_label(label_en)
         ):
             continue
+        # Localize the Arabic display columns (also upgrades notifications that
+        # were persisted before local Arabic normalization existed).  The
+        # English columns (label_en / value_en) are preserved as-is.
+        to_ar_label = _arabic_l10n_helper("to_arabic_label")
+        to_ar_value = _arabic_l10n_helper("to_arabic_value")
+        if callable(to_ar_label):
+            try:
+                label = to_ar_label(label) or label
+            except Exception:
+                pass
+        if callable(to_ar_value):
+            try:
+                value = to_ar_value(value, label=label_en or label) or value
+            except Exception:
+                pass
         out.append({
             "label": label,
             "label_en": label_en,
@@ -165,6 +192,12 @@ def normalize_session_notifications(
             body_en_raw = body_ar_raw
         body_ar = _strip_duplicate_title(title_ar, body_ar_raw)
         body_en = _strip_duplicate_title(title_en, body_en_raw)
+        to_ar_body = _arabic_l10n_helper("localize_arabic_body")
+        if callable(to_ar_body):
+            try:
+                body_ar = to_ar_body(body_ar)
+            except Exception:
+                pass
         if viewer:
             body_ar = _redact_viewer_body(body_ar)
             body_en = _redact_viewer_body(body_en)
@@ -194,6 +227,12 @@ def normalize_snapshot_notifications(
         title_en = _clean_text(item.get("title_en")) or title_ar
         body_ar = _clean_text(item.get("body"))
         body_en = _clean_text(item.get("body_en")) or body_ar
+        to_ar_body = _arabic_l10n_helper("localize_arabic_body")
+        if callable(to_ar_body):
+            try:
+                body_ar = to_ar_body(body_ar)
+            except Exception:
+                pass
         if viewer:
             body_ar = _redact_viewer_body(body_ar)
             body_en = _redact_viewer_body(body_en)

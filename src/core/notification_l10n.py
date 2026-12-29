@@ -17,6 +17,17 @@ import re
 from functools import lru_cache
 from typing import Any, Dict, List, Tuple
 
+try:
+    from src.core.arabic_l10n import (
+        to_arabic_label as _to_arabic_label,
+        to_arabic_value as _to_arabic_value,
+    )
+except ImportError:
+    from core.arabic_l10n import (
+        to_arabic_label as _to_arabic_label,
+        to_arabic_value as _to_arabic_value,
+    )
+
 TITLE_WORKER_AR = "🆕 تسجيل عامل جديد"
 TITLE_WORKER_EN = "🆕 New Worker Registered"
 TITLE_CUSTOMER_AR = "🔔 طلب عميل جديد"
@@ -1101,8 +1112,11 @@ def _detail_label_pair(column_name: Any) -> Tuple[str, str]:
     parts = [p.strip() for p in raw.split("|") if p.strip()]
     ar_part = next((p for p in parts if contains_arabic(p)), "")
     en_part = next((p for p in parts if not contains_arabic(p)), "")
-    label_ar = ar_part or raw
-    label_en = en_part or translate_notification_value(label_ar, default=raw)
+    if not contains_arabic(raw) and en_part:
+        # Pure English header: keep English side for label_en and localize label.
+        return _to_arabic_label(en_part), en_part
+    label_ar = ar_part or _to_arabic_label(raw)
+    label_en = en_part or translate_notification_value(label_ar or raw, default=raw)
     return label_ar, label_en
 
 
@@ -1140,7 +1154,7 @@ def build_row_details(
         out.append({
             "label": label_ar,
             "label_en": label_en,
-            "value": raw,
+            "value": _to_arabic_value(raw, label=col),
             "value_en": value_en,
         })
     return out
@@ -1183,21 +1197,29 @@ def build_worker_notification_texts(
     matches the detailed web notification panel layout. When ``is_viewer`` is
     true, the worker mobile number line is omitted entirely.
     """
-    ar_name = _ar_raw(name)
-    ar_nat = _ar_raw(nat)
-    ar_job = _ar_raw(job)
-    ar_loc = _ar_raw(loc)
-    ar_phone = _ar_raw(phone)
-    ar_age = _ar_raw(age)
-    ar_religion = _ar_raw(religion)
+    raw_name = _ar_raw(name)
+    raw_nat = _ar_raw(nat)
+    raw_job = _ar_raw(job)
+    raw_loc = _ar_raw(loc)
+    raw_phone = _ar_raw(phone)
+    raw_age = _ar_raw(age)
+    raw_religion = _ar_raw(religion)
 
-    en_name = _en_raw(ar_name)
-    en_nat = _en_raw(ar_nat)
-    en_job = _en_raw(ar_job)
-    en_loc = _en_raw(ar_loc)
-    en_phone = _en_raw(ar_phone)
-    en_age = _en_raw(ar_age)
-    en_religion = _en_raw(ar_religion)
+    ar_name = raw_name
+    ar_nat = _to_arabic_value(raw_nat, label="الجنسية")
+    ar_job = _to_arabic_value(raw_job, label="الوظيفة")
+    ar_loc = _to_arabic_value(raw_loc, label="المدينة")
+    ar_phone = raw_phone
+    ar_age = _to_arabic_value(raw_age, label="العمر")
+    ar_religion = _to_arabic_value(raw_religion, label="الديانة")
+
+    en_name = _en_raw(raw_name)
+    en_nat = _en_raw(raw_nat)
+    en_job = _en_raw(raw_job)
+    en_loc = _en_raw(raw_loc)
+    en_phone = _en_raw(raw_phone)
+    en_age = _en_raw(raw_age)
+    en_religion = _en_raw(raw_religion)
 
     if compact:
         ar_lines = [
@@ -1264,26 +1286,36 @@ def build_customer_notification_texts(
     When ``is_viewer`` is true, both the company/institution name line and the
     mobile number line are omitted entirely.
     """
-    ar_company = _ar_raw(company)
-    ar_pic = _ar_raw(pic, default="")
-    ar_phone = _ar_raw(phone, default="")
-    ar_category = _ar_raw(category)
-    ar_nat = _ar_raw(nat)
-    ar_loc = _ar_raw(loc)
-    ar_salary = _ar_raw(salary)
-    ar_exp = _ar_raw(exp)
-    ar_contract = _ar_raw(contract)
+    raw_company = _ar_raw(company)
+    raw_pic = _ar_raw(pic, default="")
+    raw_phone = _ar_raw(phone, default="")
+    raw_category = _ar_raw(category)
+    raw_nat = _ar_raw(nat)
+    raw_loc = _ar_raw(loc)
+    raw_salary = _ar_raw(salary)
+    raw_exp = _ar_raw(exp)
+    raw_contract = _ar_raw(contract)
 
-    en_company = _en_raw(ar_company)
-    en_pic = _en_raw(ar_pic, default="")
-    en_phone = _en_raw(ar_phone, default="")
-    en_category = _en_raw(ar_category)
-    en_nat = _en_raw(ar_nat)
-    en_loc = _en_raw(ar_loc)
-    en_salary = _en_raw(ar_salary)
-    en_exp = _en_raw(ar_exp)
-    en_contract = _en_raw(ar_contract)
-    g_icon = _gender_icon(category)
+    ar_company = raw_company
+    ar_pic = raw_pic
+    ar_phone = raw_phone
+    ar_category = _to_arabic_value(raw_category, label="الفئة")
+    ar_nat = _to_arabic_value(raw_nat, label="الجنسية")
+    ar_loc = _to_arabic_value(raw_loc, label="الموقع")
+    ar_salary = _to_arabic_value(raw_salary, label="الراتب")
+    ar_exp = _to_arabic_value(raw_exp, label="الخبرة")
+    ar_contract = _to_arabic_value(raw_contract, label="نوع العقد")
+
+    en_company = _en_raw(raw_company)
+    en_pic = _en_raw(raw_pic, default="")
+    en_phone = _en_raw(raw_phone, default="")
+    en_category = _en_raw(raw_category)
+    en_nat = _en_raw(raw_nat)
+    en_loc = _en_raw(raw_loc)
+    en_salary = _en_raw(raw_salary)
+    en_exp = _en_raw(raw_exp)
+    en_contract = _en_raw(raw_contract)
+    g_icon = _gender_icon(raw_category)
 
     if compact:
         # Preserve original Android snapshot layout (company / nationality / location / salary / phone)

@@ -634,17 +634,31 @@ class TranslationManager:
         }
 
         if target_lang == 'ar':
-            # 1. Exact or partial dictionary check
+            # 1. Exact dictionary check (kept for legacy single-value mappings)
             if s in en_to_ar: return en_to_ar[s]
-            
-            # 2. Check if it's already Arabic - if so, preserve it!
+
+            # 2. Shared local Arabic localization: cleans bilingual/mixed values
+            #    ("Female | نساء" -> "نساء") and translates known English.
+            try:
+                try:
+                    from src.core.arabic_l10n import to_arabic_value
+                except ImportError:
+                    from core.arabic_l10n import to_arabic_value
+                localized = to_arabic_value(val)
+                if isinstance(localized, str) and localized:
+                    if localized != val or self._is_arabic(val):
+                        return localized
+            except Exception:
+                pass
+
+            # 3. Check if it's already Arabic - if so, preserve it!
             if self._is_arabic(val): return val
-            
-            # 3. Heuristic for "City | City" or "Category | Gender"
+
+            # 4. Heuristic for "City | City" or "Category | Gender"
             if '|' in val:
                 parts = [self.translate_ui_value(p.strip(), 'ar') for p in val.split('|')]
                 return " | ".join(parts)
-            
+
             return val
         else:
             # Arabic to English

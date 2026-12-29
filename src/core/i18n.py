@@ -370,7 +370,7 @@ TRANSLATIONS = {
         "How did you know us?": {"ar": "كيف عرفت عنا؟", "en": "How did you know us?"},
         "__sheet_row_backup": {"ar": "نسخة المعرف", "en": "ID Backup"},
         "Remaining": {"ar": "المتبقى", "en": "Remaining"},
-        "Status": {"ar": "الحالة (STATUS)", "en": "Status"},
+        "Status": {"ar": "الحالة", "en": "Status"},
         "Company or institution name | الشركة أو المؤسسة": {"ar": "اسم المنشأة / الشركة", "en": "Company Name"},
         "Responsible Name | اسم المسؤول": {"ar": "اسم المسؤول", "en": "Responsible Person"},
         "Mobile number | رقم الموبايل": {"ar": "رقم الجوال", "en": "Mobile Number"},
@@ -672,6 +672,18 @@ VALUE_TRANSLATIONS = {
 def t(key, lang="ar"):
     return TRANSLATIONS.get(key, {}).get(lang, key)
 
+def _arabic_l10n_helper(name):
+    """Lazy import of shared local Arabic display helpers (no network)."""
+    try:
+        try:
+            import src.core.arabic_l10n as _mod
+        except ImportError:
+            import core.arabic_l10n as _mod
+        return getattr(_mod, name, None)
+    except Exception:
+        return None
+
+
 def t_col(col_name, lang="ar"):
     """Translates a column name using exact lookups from the `columns` dictionary."""
     if lang == 'en': return col_name
@@ -697,7 +709,17 @@ def t_col(col_name, lang="ar"):
     if "experience" in col_lower: return "الخبرة"
     if "huroob" in col_lower: return "الهروب"
     if "contract end" in col_lower: return "تاريخ انتهاء العقد"
-    
+
+    # 4. Shared local header/word translation (also cleans bilingual headers).
+    to_label = _arabic_l10n_helper("to_arabic_label")
+    if callable(to_label):
+        try:
+            localized = to_label(col_str)
+            if localized:
+                return localized
+        except Exception:
+            pass
+
     return col_name
 
 def _tval_is_excluded_field(field_name):
@@ -717,6 +739,16 @@ def _tval_is_excluded_field(field_name):
         return True
     if any(k in fl for k in ["iqama id", "رقم الإقامة", "passport", "جواز", "id number"]):
         return True
+    # Proper names / company / contact / phone-link fields keep stored values.
+    try:
+        is_name = _arabic_l10n_helper("is_name_field")
+        is_phone_link = _arabic_l10n_helper("is_phone_or_link_field")
+        if callable(is_name) and is_name(field_name):
+            return True
+        if callable(is_phone_link) and is_phone_link(field_name):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -824,16 +856,21 @@ def t_val(value, lang="ar", field_name=None):
     if not val_str or val_str.lower() in ["nan", "none", "null", "<na>", "nat"]:
         return value
     
-    # Skip translation for full name fields (keep original)
-    if field_name:
-        field_lower = str(field_name).lower()
-        # Don't translate full name fields
-        if any(kw in field_lower for kw in ["full name", "الاسم الكامل", "name:", "الاسم:"]):
-            return value
-        # Don't translate URL fields
-        if any(kw in field_lower for kw in ["cv", "سيرة", "link", "رابط", "url", "http"]):
-            return value
-    
+    # Skip translation for proper-name / contact / link / phone fields.
+    if _tval_is_excluded_field(field_name):
+        return value
+
+    # 1. Local Arabic display normalization: strips bilingual sides, cleans
+    #    mixed Arabic/Latin values and translates known English values.
+    to_ar_value = _arabic_l10n_helper("to_arabic_value")
+    if callable(to_ar_value):
+        try:
+            localized = to_ar_value(val_str, label=field_name)
+            if isinstance(localized, str) and localized and localized != val_str:
+                return localized
+        except Exception:
+            pass
+
     # Try exact match (case-insensitive)
     val_lower = val_str.lower()
     translation = VALUE_TRANSLATIONS.get(val_lower, {}).get("ar")

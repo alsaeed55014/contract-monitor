@@ -2397,6 +2397,43 @@ def style_df(df):
                 if styled_df[col].dtype == 'object':
                     styled_df[col] = styled_df[col].apply(lambda x: auto_translate(x, target_lang='en'))
 
+    # 0b. Arabic UI display localization (styled copy only; source df stays intact).
+    #     Keeps proper names/company/contact names, phones, links, dates and numbers
+    #     unchanged while showing clean Arabic labels/values for all other cells.
+    elif lang == 'ar':
+        try:
+            try:
+                from src.core.arabic_l10n import to_arabic_value as _to_ar_value
+            except ImportError:
+                from core.arabic_l10n import to_arabic_value as _to_ar_value
+            for col in styled_df.columns:
+                col_str = str(col)
+                if col_str.startswith("__") or col_str.startswith("🚩_"):
+                    continue
+                try:
+                    if styled_df[col].dtype == 'object':
+                        def _localize_cell(x, _label=col_str):
+                            if x is None:
+                                return x
+                            try:
+                                if pd.isna(x):
+                                    return x
+                            except Exception:
+                                pass
+                            if not isinstance(x, str):
+                                return x
+                            if not x.strip():
+                                return x
+                            try:
+                                return _to_ar_value(x, label=_label)
+                            except Exception:
+                                return x
+                        styled_df[col] = styled_df[col].apply(_localize_cell)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     # 1. Flag Image Injection (Optimized) - Insert BEFORE nationality column
     nat_cols = [c for c in styled_df.columns if any(kw in str(c).lower() for kw in ["nationality", "الجنسية"])]
     for col in nat_cols:
@@ -2770,7 +2807,17 @@ div[data-testid="stHorizontalBlock"]:has(.nat-flag-badge) .nat-clear-badge .stBu
             for col in cols_to_translate:
                 unique_vals = [v for v in df[col].unique() if v and isinstance(v, str) and len(str(v).strip()) > 0]
                 if unique_vals:
-                    translations = {val: tm.translate_full_text(val, target_lang=target_lang) for val in unique_vals}
+                    if target_lang == 'ar':
+                        try:
+                            try:
+                                from src.core.arabic_l10n import to_arabic_value as _to_ar_value
+                            except ImportError:
+                                from core.arabic_l10n import to_arabic_value as _to_ar_value
+                            translations = {val: (_to_ar_value(val, label=col) or val) for val in unique_vals}
+                        except Exception:
+                            translations = {val: tm.translate_full_text(val, target_lang=target_lang) for val in unique_vals}
+                    else:
+                        translations = {val: tm.translate_full_text(val, target_lang=target_lang) for val in unique_vals}
                     df[col] = df[col].map(translations).fillna(df[col])
             
             # Show toast only upon completion to confirm it worked
@@ -2797,7 +2844,7 @@ def get_cached_translation(val, target_lang):
     except:
         return val
 
-def auto_translate(val, target_lang='en', force_stay_ar=False):
+def auto_translate(val, target_lang='en', force_stay_ar=False, label=None):
     """
     Automatically translates text bidirectional between Arabic and English (Optimized).
     """
@@ -2817,27 +2864,51 @@ def auto_translate(val, target_lang='en', force_stay_ar=False):
         return val_str
     
     try:
+        # Check Arabic and Latin letters
+        is_ar = bool(re.search(r'[\u0600-\u06FF]', val_str))
+        has_en = bool(re.search(r'[a-zA-Z]', val_str))
+
+        if target_lang == 'ar':
+            if force_stay_ar and is_ar:
+                return val_str
+            # Local Arabic display normalization: cleans bilingual/mixed values
+            # and translates known English labels/values (no network).
+            try:
+                try:
+                    from src.core.arabic_l10n import (
+                        to_arabic_value as _to_ar_value,
+                        is_name_field as _is_name_field,
+                        is_phone_or_link_field as _is_phone_link_field,
+                    )
+                except ImportError:
+                    from core.arabic_l10n import (
+                        to_arabic_value as _to_ar_value,
+                        is_name_field as _is_name_field,
+                        is_phone_or_link_field as _is_phone_link_field,
+                    )
+                localized = _to_ar_value(val_str, label=label)
+                if localized and localized != val_str:
+                    return localized
+                if is_ar:
+                    return val_str
+                if label:
+                    try:
+                        if _is_name_field(label) or _is_phone_link_field(label):
+                            return val_str
+                    except Exception:
+                        pass
+            except Exception:
+                if is_ar:
+                    return val_str
+        elif target_lang == 'en' and has_en and not is_ar:
+            return val_str
+
         # Get TM from session state
         tm = st.session_state.get('tm')
         if not tm:
             from src.core.translation import TranslationManager
             st.session_state.tm = TranslationManager()
             tm = st.session_state.tm
-        
-        # Check Arabic and Latin letters
-        is_ar = bool(re.search(r'[\u0600-\u06FF]', val_str))
-        has_en = bool(re.search(r'[a-zA-Z]', val_str))
-
-        if force_stay_ar and is_ar:
-            return val_str
-
-        # If target is Arabic and the string already contains Arabic, keep it as is
-        if target_lang == 'ar' and is_ar:
-            return val_str
-
-        # If target is English and the string already contains English without Arabic, keep it as is
-        if target_lang == 'en' and has_en and not is_ar:
-            return val_str
 
         # Use our bidirectional UI translator
         translated = tm.translate_ui_value(val_str, target_lang)
@@ -3575,82 +3646,18 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
         iqama_rem = g("المدة المتبقية في الإقامة", "If the Iqama is valid, how many months are left?", "If the Iqama is valid, how many months are left", "Iqama Remaining")
         transfers = g("عدد مرات نقل الكفالة", "How many times did you transfer your sponsorship", "How many times did you transfer your sponsorship?", "Transfer Count")
 
-        # -- 2. EN→AR Dictionary for strict Arabic localization --
+        # -- 2. Local Arabic localization (no network calls) --
         is_ar = (lang == "ar")
-        _en_ar = {
-            "male": "ذكر", "female": "أنثى",
-            "indian": "هندي", "bangladeshi": "بنغلاديشي", "pakistani": "باكستاني",
-            "filipino": "فلبيني", "filipina": "فلبينية", "indonesian": "إندونيسي",
-            "nepali": "نيبالي", "nepalese": "نيبالي", "sri lankan": "سريلانكي",
-            "ethiopian": "إثيوبي", "eritrean": "إريتري", "sudanese": "سوداني",
-            "egyptian": "مصري", "yemeni": "يمني", "syrian": "سوري",
-            "jordanian": "أردني", "lebanese": "لبناني", "moroccan": "مغربي",
-            "tunisian": "تونسي", "algerian": "جزائري", "iraqi": "عراقي",
-            "afghan": "أفغاني", "turkish": "تركي", "kenyan": "كيني",
-            "nigerian": "نيجيري", "ghanaian": "غاني", "ugandan": "أوغندي",
-            "somali": "صومالي", "burmese": "بورمي", "thai": "تايلندي",
-            "vietnamese": "فيتنامي", "chinese": "صيني", "malaysian": "ماليزي",
-            "barista": "باريستا", "coffee maker": "صانع قهوة", "driver": "سائق",
-            "chef": "شيف (طباخ)", "cook": "طباخ", "cleaner": "عامل نظافة",
-            "waiter": "نادل", "cashier": "كاشير", "security guard": "حارس أمن",
-            "plumber": "سبّاك", "electrician": "كهربائي", "carpenter": "نجار",
-            "painter": "دهّان", "welder": "لحّام", "mechanic": "ميكانيكي",
-            "ac technician": "فني تكييف", "technician": "فني", "supervisor": "مشرف",
-            "manager": "مدير", "management": "إدارة", "managerial": "إداري",
-            "accountant": "محاسب", "salesman": "بائع", "sales": "مبيعات",
-            "worker": "عامل", "laborer": "عامل", "farmer": "مزارع",
-            "gardener": "بستاني", "tailor": "خياط", "barber": "حلّاق",
-            "baker": "خبّاز", "butcher": "جزّار", "nurse": "ممرض",
-            "hairdresser": "مصفف شعر", "hair dresser": "مصفف شعر", "dresser": "مصفف شعر",
-            "makeup artist": "خبير تجميل", "beautician": "أخصائى تجميل",
-            "massage": "مساج", "massage therapist": "أخصائي مساج",
-            "manicure": "بدكير", "pedicure": "منكير",
-            "moroccan bath": "حمام مغربي", "bath": "حمام",
-            "spa": "سبا", "salon": "صالون",
-            "secretary": "سكرتير", "secretarial": "سكرتاريا",
-            "office boy": "عامل مكتب (أوفيس بوي)", "tea boy": "عامل تقديم شاي (تي بوي)",
-            "receptionist": "موظف استقبال", "waitress": "نادلة",
-            "housekeeper": "عامل منزلي", "housemaid": "عاملة منزلية",
-            "babysitter": "مربية أطفال", "nanny": "مربية أطفال",
-            "delivery driver": "سائق توصيل", "delivery": "توصيل",
-            "purchasing/warehouse manager": "مدير مشتريات/مستودعات",
-            "warehouse manager": "مدير مستودعات", "purchasing": "مشتريات",
-            "store keeper": "أمين مستودع", "storekeeper": "أمين مستودع",
-            "data entry": "إدخال بيانات", "helper": "مساعد",
-            "general helper": "مساعد عام", "flower coordinator": "منسق زهور",
-            "coordinator": "منسق", "sales": "مبيعات",
-            "first time": "المرة الأولى", "second time": "المرة الثانية",
-            "third time": "المرة الثالثة", "fourth time": "المرة الرابعة",
-            "once": "مرة واحدة", "twice": "مرتان", "never": "لم يتم النقل",
-            "1 time": "مرة واحدة", "2 times": "مرتان", "3 times": "3 مرات",
-            "i speak arabic fluently": "يتحدث العربية بطلاقة",
-            "i speak arabic in the middle": "يتحدث العربية بشكل متوسط",
-            "i speak arabic a little": "يتحدث العربية قليلاً",
-            "i don't speak arabic": "لا يتحدث العربية",
-            "i do not speak arabic": "لا يتحدث العربية",
-            "fluently": "بطلاقة", "fluent": "بطلاقة",
-            "a little": "قليلاً", "good": "جيد", "very good": "جيد جداً",
-            "excellent": "ممتاز", "basic": "أساسي", "intermediate": "متوسط",
-            "advanced": "متقدم", "no": "لا", "yes": "نعم",
-            "experience": "خبرة", "experiance": "خبرة",
-            "years": "سنوات", "year": "سنة", "months": "أشهر", "month": "شهر",
-            "riyadh": "الرياض", "jeddah": "جدة", "makkah": "مكة المكرمة",
-            "madinah": "المدينة المنورة", "medina": "المدينة المنورة",
-            "dammam": "الدمام", "khobar": "الخبر", "abha": "أبها",
-            "taif": "الطائف", "tabuk": "تبوك", "hail": "حائل",
-            "jazan": "جازان", "najran": "نجران", "yanbu": "ينبع",
-            "jubail": "الجبيل", "khamis mushait": "خميس مشيط",
-            "buraydah": "بريدة", "al kharj": "الخرج",
-            "and": "و", "or": "أو", "available": "متاح",
-            # Restaurant & food industry
-            "restaurant": "مطعم", "captain": "كابتن", "all": "جميع",
-            "in": "في", "the": "الـ", "of": "من", "for": "لـ",
-            "hotel": "فندق", "kitchen": "مطبخ", "cafe": "مقهى",
-            "typing": "طباعة", "filing": "أرشفة",
-        }
+        try:
+            from src.core.arabic_l10n import to_arabic_value as _summary_to_ar_value
+        except ImportError:
+            try:
+                from core.arabic_l10n import to_arabic_value as _summary_to_ar_value
+            except Exception:
+                _summary_to_ar_value = None
 
-        def to_arabic(val):
-            """Smart EN to AR: translates ALL English text to Arabic using Google Translate."""
+        def to_arabic(val, label=None):
+            """Localize a summary value to clean Arabic without network calls."""
             if not val or not is_ar:
                 return val
             text = str(val).strip()
@@ -3734,13 +3741,14 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                     else:
                         u = "سنوات"
                 return f"{n} {u}"
-            # 3. Google Translate for everything else
-            try:
-                translated = get_cached_translation(text, 'ar')
-                if translated and not translated.startswith("Translation Error") and not translated.startswith("Error:"):
-                    return translated.strip()
-            except Exception:
-                pass
+            # 3. Local EN->AR dictionary and bilingual value cleanup
+            if callable(_summary_to_ar_value):
+                try:
+                    localized = _summary_to_ar_value(text, label=label)
+                    if localized:
+                        return localized
+                except Exception:
+                    pass
             return text
 
         # -- UI Strings --
@@ -3782,18 +3790,18 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
         summary = f"{title}\n{sep}\n\n"
         summary += f"{sec_overview}\n"
         if name: summary += f"{lbl_name} {name}\n"
-        if nat: summary += f"{lbl_nat} {to_arabic(nat)}\n"
+        if nat: summary += f"{lbl_nat} {to_arabic(nat, 'الجنسية')}\n"
         if age: summary += f"{lbl_age} {age} {val_years}\n"
-        if gen: summary += f"{lbl_gen} {to_arabic(gen)}\n\n"
+        if gen: summary += f"{lbl_gen} {to_arabic(gen, 'الجنس')}\n\n"
         summary += f"{sec_quals}\n"
-        if job: summary += f"{lbl_job} {to_arabic(job)}\n"
-        if exp: summary += f"{lbl_exp} {to_arabic(exp)}\n"
-        if skills: summary += f"{lbl_skills} {to_arabic(skills)}\n"
-        if exp_other: summary += f"{lbl_exp_other} {to_arabic(exp_other)}\n"
-        if iqama_prof: summary += f"{lbl_iqama_p} {to_arabic(iqama_prof)}\n\n"
+        if job: summary += f"{lbl_job} {to_arabic(job, 'الوظيفة')}\n"
+        if exp: summary += f"{lbl_exp} {to_arabic(exp, 'الخبرة')}\n"
+        if skills: summary += f"{lbl_skills} {to_arabic(skills, 'مهارات أخرى')}\n"
+        if exp_other: summary += f"{lbl_exp_other} {to_arabic(exp_other, 'الخبرة (أخرى)')}\n"
+        if iqama_prof: summary += f"{lbl_iqama_p} {to_arabic(iqama_prof, 'المهنة في الإقامة')}\n\n"
         summary += f"{sec_ready}\n"
-        if transfers: summary += f"{lbl_trans} {to_arabic(transfers)}\n"
-        if ar_lang_val: summary += f"{lbl_lang} {to_arabic(ar_lang_val)}\n"
+        if transfers: summary += f"{lbl_trans} {to_arabic(transfers, 'عدد مرات نقل الكفالة')}\n"
+        if ar_lang_val: summary += f"{lbl_lang} {to_arabic(ar_lang_val, 'هل تتحدث العربية؟')}\n"
         if iqama_rem: summary += f"{lbl_rem} {iqama_rem} {val_months}\n"
         if "yes" in card.lower() or "نعم" in card.lower() or "ساري" in card.lower():
             v_info = f" ({card_val} {val_months})" if card_val else ""
@@ -4318,22 +4326,12 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                         else:
                             val_html = f"<span style='color: #FFFFFF; font-weight: 600;'>{v_str}</span>"
 
-                        orig_tag = ""
-                        if is_ar and orig_lbl != lbl and orig_lbl != "":
-                            orig_tag = (
-                                f"<span dir='ltr' style='direction: ltr; unicode-bidi: isolate; display: inline-block; "
-                                f"color: rgba(212, 175, 55, 0.6); font-size: 0.75rem; font-family: sans-serif;'>"
-                                f"({orig_lbl})"
-                                f"</span>"
-                            )
-
                         card_html = (
                             f"<div style='background: rgba(24, 24, 24, 0.75); border: 1px solid rgba(212, 175, 55, 0.22); "
                             f"border-right: 4px solid #D4AF37; border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; "
                             f"box-shadow: 0 4px 12px rgba(0,0,0,0.3); direction: {d}; text-align: {a};'>"
                             f"<div style='display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; flex-wrap: wrap; gap: 4px;'>"
                             f"<span style='color: #D4AF37; font-weight: 700; font-size: 0.88rem;'>{lbl}</span>"
-                            f"{orig_tag}"
                             f"</div>"
                             f"<div style='font-size: 0.98rem; line-height: 1.4; word-break: break-word;'>"
                             f"{val_html}"
@@ -4394,7 +4392,7 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                     "#" if is_ar else "No": idx_f,
                     "اسم الحقل" if is_ar else "Field Name": f["label"],
                     "القيمة المسجلة" if is_ar else "Recorded Value": val_display,
-                    "المسمى في قاعدة البيانات" if is_ar else "Database Header": f["orig_label"]
+                    "المسمى في قاعدة البيانات" if is_ar else "Database Header": (f["label"] if is_ar else f["orig_label"])
                 }
                 if _is_nat_row:
                     row_data["🏳️ العلم" if is_ar else "🏳️ Flag"] = _flag_img
@@ -11175,16 +11173,32 @@ def render_order_processing_content():
             return ""
         
         val_raw = str(value).strip()
+
+        # Arabic UI: ensure the card label itself is Arabic.
+        if lang == 'ar':
+            try:
+                try:
+                    from src.core.arabic_l10n import to_arabic_label as _to_ar_label
+                except ImportError:
+                    from core.arabic_l10n import to_arabic_label as _to_ar_label
+                label_text = _to_ar_label(label_text) or label_text
+            except Exception:
+                pass
         
         # Detect if this is a phone/number/date/time field for LTR direction and skipping translation
         is_phone_field = any(kw in label_text.lower() for kw in ["phone", "mobile", "جوال", "هاتف", "موبايل"])
         is_numeric_or_date = any(kw in label_text.lower() for kw in ["تاريخ", "date", "وقت", "time", "عدد", "employees", "يوم", "days", "كفالة"])
         
-        if is_phone_field or is_numeric_or_date:
+        if is_phone_field:
+            disp_val = val_raw
+        elif lang == 'ar':
+            # Local Arabic display normalization + fallback translation for free text.
+            disp_val = auto_translate(val_raw, target_lang='ar', force_stay_ar=force_ar, label=label_text)
+        elif is_numeric_or_date:
             disp_val = val_raw
         else:
             # Bidirectional translation based on current UI language
-            disp_val = auto_translate(val_raw, target_lang=lang, force_stay_ar=force_ar)
+            disp_val = auto_translate(val_raw, target_lang=lang, force_stay_ar=force_ar, label=label_text)
             
         # Emergency safeguard against error strings leaking into UI
         if any(err in str(disp_val).lower() for err in ["error 500", "server error", "that's an error", "that’s an error", "translation error"]):
