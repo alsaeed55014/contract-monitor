@@ -314,6 +314,31 @@ object SessionStore {
         }
     }
 
+    fun deleteNotificationFromInbox(context: Context, id: String) {
+        synchronized(lock) {
+            val p = prefs(context)
+            val inboxKey = userScopedKey(context, KEY_NOTIFICATION_INBOX)
+            val arr = try {
+                JSONArray(p.getString(inboxKey, "[]") ?: "[]")
+            } catch (_: Exception) {
+                JSONArray()
+            }
+            val out = JSONArray()
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id", "") != id) {
+                    out.put(obj)
+                } else {
+                    changed = true
+                }
+            }
+            if (changed) {
+                p.edit().putString(inboxKey, out.toString()).apply()
+            }
+        }
+    }
+
     fun clearNotificationInbox(context: Context) {
         synchronized(lock) {
             prefs(context).edit().remove(userScopedKey(context, KEY_NOTIFICATION_INBOX)).apply()

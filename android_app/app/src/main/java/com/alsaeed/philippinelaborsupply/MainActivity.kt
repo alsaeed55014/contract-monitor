@@ -1995,6 +1995,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun deleteNotificationFromInbox(id: String) {
+            SessionStore.deleteNotificationFromInbox(this@MainActivity, id)
+        }
+
+        @JavascriptInterface
         fun onMonitorHeartbeat() {
             SessionStore.lastHeartbeatAt = System.currentTimeMillis()
         }

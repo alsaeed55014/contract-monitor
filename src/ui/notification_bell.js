@@ -115,11 +115,10 @@
     // Customer notifications: id starts with "cust_" - contains company name
     var nav = {};
     if (normalized.id.startsWith('worker_')) {
-      // worker_{name}_{timestamp} -> extract name part
+      // worker_{name}_{timestamp} -> extract name part (name may contain underscores)
       var parts = normalized.id.split('_');
       if (parts.length >= 3) {
-        // Reconstruct name (may have underscores in name, so take from 2nd element to 3rd-last)
-        var namePart = parts.slice(1, -2).join('_');
+        var namePart = parts.slice(1, parts.length - 1).join('_');
         nav = { type: 'worker', name: namePart };
       }
     } else if (normalized.id.startsWith('cust_')) {
@@ -356,57 +355,58 @@
           var actions = makeEl('div', 'pls-notif-item-actions');
           // Delete button
           var delBtn = makeEl('button', 'pls-notif-action pls-notif-del', '🗑️');
-          delBtn.dataset.id = normalized.id;
-          delBtn.title = lang === 'ar' ? 'حذف هذا الإشعار' : 'Delete this notification';
-          delBtn.addEventListener('click', function(ev) {
-            ev.stopPropagation();
-            // Remove from localStorage read/cleared maps and re-render
-            var rk = readKey();
-            var ck = clearedKey();
-            var readMap = readLsMap(rk);
-            var clearedMap = readLsMap(ck);
-            if (readMap[normalized.id]) delete readMap[normalized.id];
-            if (clearedMap[normalized.id]) delete clearedMap[normalized.id];
-            writeLsMap(rk, readMap);
-            writeLsMap(ck, clearedMap);
-            // Remove from root.items and re-render
-            for (var i = 0; i < root.items.length; i++) {
-              if (root.items[i].id === normalized.id) {
-                root.items.splice(i, 1);
-                break;
+          (function (itemId) {
+            delBtn.dataset.id = itemId;
+            delBtn.title = lang === 'ar' ? 'حذف هذا الإشعار' : 'Delete this notification';
+            delBtn.addEventListener('click', function(ev) {
+              ev.stopPropagation();
+              // Mark this notification as cleared (deleted) for this user so it
+              // stays hidden even after the data is re-applied on the next refresh.
+              var ck = clearedKey();
+              var clearedMap = readLsMap(ck);
+              if (!clearedMap[itemId]) {
+                clearedMap[itemId] = true;
+                writeLsMap(ck, clearedMap);
               }
-            }
-            updateBadge();
-            renderPanel();
-            // Notify Python to also remove this notification from st.session_state
-            try {
-              var evts = document.createEvent('Event');
-              evts.initEvent('pls_delete_notif', true, false);
-              evts.detail = {id: normalized.id};
-              document.dispatchEvent(evts);
-            } catch(e) {}
-          });
+              // Also delete from the native inbox (Android bridge mode)
+              if (root.bridgeMode && window.AndroidBridge && typeof window.AndroidBridge.deleteNotificationFromInbox === 'function') {
+                try { window.AndroidBridge.deleteNotificationFromInbox(itemId); } catch(e) {}
+              }
+              // Remove from root.items and re-render
+              for (var i = 0; i < root.items.length; i++) {
+                if (root.items[i].id === itemId) {
+                  root.items.splice(i, 1);
+                  break;
+                }
+              }
+              updateBadge();
+              renderPanel();
+            });
+          })(it.id);
           actions.appendChild(delBtn);
           // View details button
           var viewBtn = makeEl('button', 'pls-notif-action pls-notif-view', lang === 'ar' ? 'عرض التفاصيل' : 'View Details');
-          viewBtn.dataset.nav = JSON.stringify(normalized.nav);
-          viewBtn.addEventListener('click', function(ev) {
-            ev.stopPropagation();
-            var nav = JSON.parse(this.dataset.nav);
-            if (nav.type === 'worker') {
-              // Navigate to search page with worker name filter
-              try {
-                window.location.href = '?page=search&worker=' + encodeURIComponent(nav.name);
-              } catch(e) {}
-            } else if (nav.type === 'customer') {
-              // Navigate to order processing page with company filter
-              try {
-                window.location.href = '?page=order_processing&company=' + encodeURIComponent(nav.company);
-              } catch(e) {}
-            }
-          });
+          (function (navData) {
+            viewBtn.dataset.nav = JSON.stringify(navData || {});
+            viewBtn.addEventListener('click', function(ev) {
+              ev.stopPropagation();
+              var nav = JSON.parse(viewBtn.dataset.nav);
+              if (nav.type === 'worker') {
+                // Navigate to search page with worker name filter
+                try {
+                  window.location.href = '?page=search&worker=' + encodeURIComponent(nav.name);
+                } catch(e) {}
+              } else if (nav.type === 'customer') {
+                // Navigate to order processing page with company filter
+                try {
+                  window.location.href = '?page=order_processing&company=' + encodeURIComponent(nav.company);
+                } catch(e) {}
+              }
+            });
+          })(it.nav || {});
           actions.appendChild(viewBtn);
           card.appendChild(actions);
+          list.appendChild(card);
         }
       }
       if (root.panelClearBtn) {
