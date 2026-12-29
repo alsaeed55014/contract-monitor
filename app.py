@@ -36,9 +36,6 @@ SRC_DIR = os.path.join(BASE_DIR, 'src')
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-# Shared lock for the per-user notification watermark file (multi-session safe).
-_NOTIF_STATE_LOCK = threading.Lock()
-
 try:
     from src.core.contracts import ContractManager
     from src.core.runtime_locks import (
@@ -72,10 +69,10 @@ try:
         invalidate_cloud_users_cache as _invalidate_mobile_users_cache,
         build_notification_snapshot as _build_mobile_notif_snapshot,
     )
+    from src.core.notification_feed import (
+        update_notification_feed as _update_notification_feed,
+    )
     from src.core.notification_l10n import (
-        build_worker_notification_texts as _build_worker_notif_texts,
-        build_customer_notification_texts as _build_customer_notif_texts,
-        build_row_details as _build_row_details,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
         is_viewer_role as _is_viewer_role,
@@ -121,10 +118,10 @@ except ImportError:
         invalidate_cloud_users_cache as _invalidate_mobile_users_cache,
         build_notification_snapshot as _build_mobile_notif_snapshot,
     )
+    from core.notification_feed import (
+        update_notification_feed as _update_notification_feed,
+    )
     from core.notification_l10n import (
-        build_worker_notification_texts as _build_worker_notif_texts,
-        build_customer_notification_texts as _build_customer_notif_texts,
-        build_row_details as _build_row_details,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
         is_viewer_role as _is_viewer_role,
@@ -3131,6 +3128,7 @@ if query_params.get('logout') == 'inactive' and not st.session_state.get('_is_mo
     st.session_state.notifications = []
     st.session_state.pop('_last_mob_snapshot', None)
     st.session_state.pop('_notif_user_key', None)
+    st.session_state.pop('_notif_feed_ids', None)
     st.session_state.force_logout_inactive = False
     st.query_params.clear()
     st.rerun()
@@ -3233,6 +3231,7 @@ if st.session_state.user is None and query_params.get('mt'):
         st.session_state.notifications = []
         st.session_state.notif_triggered = False
         st.session_state.pop('_last_mob_snapshot', None)
+        st.session_state.pop('_notif_feed_ids', None)
         st.session_state['_notif_user_key'] = str(_restored_user.get('username', '') or '').strip().lower()
         st.session_state.show_welcome = False
         st.session_state['_pending_mobile_login_record'] = True
@@ -5712,10 +5711,12 @@ if ('Notification' in window && Notification.permission === 'default') {
                         st.session_state.user = user
                         st.session_state['_auth_pw_hash'] = str(user.get('password', '') or '')
                         st.session_state.last_login_time = time.time()
-                        # Each account starts with its own clean in-session notification list.
+                        # Every account loads the persistent feed; read/deleted ids
+                        # stay isolated per username in browser/device storage.
                         st.session_state.notifications = []
                         st.session_state.notif_triggered = False
                         st.session_state.pop('_last_mob_snapshot', None)
+                        st.session_state.pop('_notif_feed_ids', None)
                         st.session_state['_notif_user_key'] = user['username']
                         record_login_event(user['username'], user)
                         st.session_state.show_welcome = True
@@ -5758,7 +5759,7 @@ if ('Notification' in window && Notification.permission === 'default') {
     col1, col2, col3 = st.columns([0.5, 2, 0.5]) 
     with col2:
         render_login_box("main")
-        st.caption("build b1022")
+        st.caption("build b1023")
     st.markdown('</div>', unsafe_allow_html=True)
         
 
@@ -5841,10 +5842,12 @@ document.addEventListener('click', function() {
     _mon_user = st.session_state.get('user') or {}
     _mon_user_key = str((_mon_user.get('username', '') if isinstance(_mon_user, dict) else '') or '').strip().lower()
     if st.session_state.get('_notif_user_key') != _mon_user_key:
-        # Account switched inside the same Streamlit session: isolate notifications per user.
+        # Account switched inside the same Streamlit session: each account
+        # reloads its own read/deleted state from the persistent feed.
         st.session_state.notifications = []
         st.session_state.notif_triggered = False
         st.session_state.pop('_last_mob_snapshot', None)
+        st.session_state.pop('_notif_feed_ids', None)
         st.session_state['_notif_user_key'] = _mon_user_key
     _mon_is_viewer = _is_viewer_role(_mon_user)
     _prev_notif_viewer_mode = st.session_state.get('_notif_viewer_mode')
@@ -5852,6 +5855,7 @@ document.addEventListener('click', function() {
         # Role changed mid-session: drop old notifications that may contain restricted fields.
         st.session_state.notifications = []
         st.session_state.pop('_last_mob_snapshot', None)
+        st.session_state.pop('_notif_feed_ids', None)
     st.session_state['_notif_viewer_mode'] = _mon_is_viewer
 
     # 1. Run the check
@@ -5882,7 +5886,7 @@ document.addEventListener('click', function() {
         )
         _emit_notification_bell_update(
             st.session_state.get('lang', 'ar'),
-            [] if st.session_state.get('_is_mobile_app') else st.session_state.get('notifications', []),
+            st.session_state.get('notifications', []) or [],
             _bell_snapshot_notifs,
             is_viewer=_mon_is_viewer,
             user_scope=_mon_user_key,
@@ -5975,278 +5979,57 @@ document.addEventListener('click', function() {
         st.session_state.test_sound = False
 
 def check_notifications():
-    """Checks for new worker entries or customer requests directly from Google Sheets."""
+    """Load and update the shared persistent notification feed.
+
+    Every new worker/customer row is stored once in ``notification_state.json``
+    as a bilingual notification with full table-row details. All users receive
+    the same persistent feed, while each user's read/deleted ids remain isolated
+    in their own browser/device storage. This keeps notifications visible for
+    every account across logout/login and prevents one user's delete/clear from
+    hiding alerts for anybody else.
+    """
     if 'db' not in st.session_state or not st.session_state.user:
         return
 
-    # Initialize session state
-    if 'notifications' not in st.session_state: st.session_state.notifications = []
-    if 'notif_triggered' not in st.session_state: st.session_state.notif_triggered = False
-    
-    # Ensure notification data exists (safety check)
-    if not st.session_state.get('notifications'):
+    if 'notifications' not in st.session_state:
         st.session_state.notifications = []
+    if 'notif_triggered' not in st.session_state:
+        st.session_state.notif_triggered = False
 
-    # Viewers must not see company/institution names or mobile numbers in notifications.
-    _is_viewer = _is_viewer_role(st.session_state.get('user'))
-
-    # Persistent storage file for per-user notification watermarks.
     NOTIF_STATE_FILE = os.path.join(BASE_DIR, "notification_state.json")
-    user_key = str((st.session_state.get('user') or {}).get('username', '') or '').strip().lower() or 'unknown'
-
-    # Load saved counts for THIS user only (other users never consume their alerts).
-    saved_worker_count = None
-    saved_cust_count = None
     try:
-        with _NOTIF_STATE_LOCK:
-            if os.path.exists(NOTIF_STATE_FILE):
-                with open(NOTIF_STATE_FILE, 'r', encoding='utf-8') as f:
-                    saved_state = json.load(f)
-                users_state = saved_state.get('users') if isinstance(saved_state, dict) else None
-                per_user = users_state.get(user_key) if isinstance(users_state, dict) else None
-                if isinstance(per_user, dict):
-                    saved_worker_count = per_user.get('worker_count')
-                    saved_cust_count = per_user.get('cust_count')
-    except Exception:
-        pass
-
-    def get_flag(nat_name):
-        """Converts nationality name to emoji flag."""
-        nat_name = str(nat_name).lower().strip()
-        flags = {
-            'مصر': '🇪🇬', 'مصري': '🇪🇬', 'egypt': '🇪🇬',
-            'السودان': '🇸🇩', 'سوداني': '🇸🇩', 'sudan': '🇸🇩',
-            'باكستان': '🇵🇰', 'باكستاني': '🇵🇰', 'pakistan': '🇵🇰',
-            'الهند': '🇮🇳', 'هندي': '🇮🇳', 'india': '🇮🇳',
-            'اليمن': '🇾🇪', 'يمني': '🇾🇪', 'yemen': '🇾🇪',
-            'بنجلاديش': '🇧🇩', 'بنجالي': '🇧🇩', 'bangladesh': '🇧🇩',
-            'الفلبين': '🇵🇭', 'فلبيني': '🇵🇭', 'philippines': '🇵🇭',
-            'كينيا': '🇰🇪', 'كيني': '🇰🇪', 'kenya': '🇰🇪',
-            'أوغندا': '🇺🇬', 'أوغندي': '🇺🇬', 'uganda': '🇺🇬',
-            'إثيوبيا': '🇪🇹', 'إثيوبي': '🇪🇹', 'ethiopia': '🇪🇹',
-        }
-        for k, v in flags.items():
-            if k in nat_name: return v
-        return '🏁'
-
-    try:
-        # Get current data counts directly from Google Sheets (30s fast notification cache)
         df_workers = st.session_state.db.fetch_data(is_notif_check=True)
         df_customers = st.session_state.db.fetch_customer_requests(is_notif_check=True)
 
-        current_worker_count = len(df_workers) if not df_workers.empty else 0
-        current_cust_count = len(df_customers) if not df_customers.empty else 0
+        feed, _added_ids = _update_notification_feed(
+            NOTIF_STATE_FILE,
+            df_workers,
+            df_customers,
+        )
+        st.session_state.notifications = feed
 
-        user_state_missing = saved_worker_count is None or saved_cust_count is None
+        # Play sound / browser alert only for rows that arrive while this user
+        # is actively using the app — never for the initial backlog on login.
+        feed_ids = [
+            str(n.get('id', '') or '')
+            for n in feed
+            if isinstance(n, dict)
+        ]
+        previous_ids = st.session_state.get('_notif_feed_ids')
+        if previous_ids is None:
+            st.session_state['_notif_feed_ids'] = feed_ids
+        else:
+            known = set(previous_ids or [])
+            if any(nid and nid not in known for nid in feed_ids):
+                st.session_state.notif_triggered = True
+            st.session_state['_notif_feed_ids'] = feed_ids
 
-        # Use this user's saved counts if available, otherwise baseline silently (first run)
-        last_worker = saved_worker_count if saved_worker_count is not None else current_worker_count
-        last_cust = saved_cust_count if saved_cust_count is not None else current_cust_count
-
-        # Helper to find value by partial header match
-        def get_row_val(r_item, keywords, default="---"):
-            for k, v in r_item.items():
-                k_clean = str(k).lower().strip()
-                if any(kw.lower() in k_clean for kw in keywords):
-                    return v
-            return default
-
-        # Check for new workers
-        if current_worker_count > last_worker:
-            new_count = current_worker_count - last_worker
-            # Get the newest entries (last rows)
-            new_rows = df_workers.tail(new_count)
-
-            for _, row in new_rows.iterrows():
-                name = str(get_row_val(row, ["الاسم", "Name", "Full Name", "الاسم الكامل"], '---'))
-                nat = str(get_row_val(row, ["الجنسية", "Nationality"], '---'))
-                job = str(get_row_val(row, ["نوع العمل", "الوظيفة", "Job", "Job Type"], '---'))
-                loc = str(get_row_val(row, ["المدينة", "Location", "City"], '---'))
-                phone = str(get_row_val(row, ["رقم الجوال", "Phone", "Mobile", "الهاتف"], '---'))
-                age = str(get_row_val(row, ["العمر", "Age"], '---'))
-                religion = str(get_row_val(row, ["الديانة", "Religion"], '---'))
-
-                flag = get_flag(nat)
-                # Build bilingual notification text (Arabic kept intact + fully English)
-                _w_texts = _build_worker_notif_texts(
-                    name=name,
-                    nat=nat,
-                    job=job,
-                    loc=loc,
-                    phone=phone,
-                    age=age,
-                    religion=religion,
-                    flag=flag,
-                    compact=False,
-                    is_viewer=_is_viewer,
-                )
-
-                notif_id = f"worker_{name}_{get_saudi_time().strftime('%H%M%S')}"
-                # Avoid duplicate notifications
-                existing_ids = [n.get('id', '') for n in st.session_state.notifications]
-                if notif_id not in existing_ids:
-                    st.session_state.notifications.append({
-                        'id': notif_id,
-                        'title': _w_texts['title_ar'],
-                        'msg': f"{_w_texts['title_ar']}\n{_w_texts['body_ar']}",
-                        'title_en': _w_texts['title_en'],
-                        'msg_en': f"{_w_texts['title_en']}\n{_w_texts['body_en']}",
-                        'time': get_saudi_time().strftime('%H:%M'),
-                        'type': 'worker',
-                        # Full staff-table row data shown when "View Details" is clicked.
-                        'details': _build_row_details(row.to_dict(), is_viewer=_is_viewer),
-                    })
-                    st.session_state.notif_triggered = True
-
-        # Check for new customer requests
-        if current_cust_count > last_cust:
-            new_count = current_cust_count - last_cust
-            new_rows = df_customers.tail(new_count)
-
-            for _, row in new_rows.iterrows():
-                # Find company name
-                company = str(get_row_val(row, ["اسم الشركه", "المؤسسة", "Company", "الشركة", "شركه"], '---'))
-                # Find contact person
-                pic = str(get_row_val(row, ["المسئول", "Contact Person", "Person in charge", "المسؤول"], ''))
-                # Find phone
-                phone = str(get_row_val(row, ["رقم الجوال", "Phone", "Mobile", "الهاتف", "الجوال"], ''))
-                # Find gender
-                gender_val = str(get_row_val(row, ["الفئة المطلوبة", "الجنس", "Gender", "الفئة"], '---'))
-                # Find nationality
-                nat = str(get_row_val(row, ["الجنسية المطلوبة", "الجنسية", "Nationality"], '---'))
-                # Find location
-                loc = str(get_row_val(row, ["موقع العمل", "الموقع", "Location", "المدينة"], '---'))
-                # Find salary
-                salary = str(get_row_val(row, ["الراتب", "Salary", "Expected salary"], '---'))
-                # Find experience
-                exp = str(get_row_val(row, ["الخبرة", "Experience"], '---'))
-                # Find contract type
-                contract = str(get_row_val(row, ["نوع العقد", "Contract Type"], '---'))
-
-                flag = get_flag(nat)
-                # Build bilingual notification text (Arabic kept intact + fully English)
-                _c_texts = _build_customer_notif_texts(
-                    company=company,
-                    pic=pic,
-                    phone=phone,
-                    category=gender_val,
-                    nat=nat,
-                    loc=loc,
-                    salary=salary,
-                    exp=exp,
-                    contract=contract,
-                    flag=flag,
-                    compact=False,
-                    is_viewer=_is_viewer,
-                )
-
-                # Do not embed the restricted company name in the notification id for viewers.
-                notif_id = f"cust_{'viewer' if _is_viewer else company}_{get_saudi_time().strftime('%H%M%S')}"
-                # Avoid duplicate notifications
-                existing_ids = [n.get('id', '') for n in st.session_state.notifications]
-                if notif_id not in existing_ids:
-                    st.session_state.notifications.append({
-                        'id': notif_id,
-                        'title': _c_texts['title_ar'],
-                        'msg': f"{_c_texts['title_ar']}\n{_c_texts['body_ar']}",
-                        'title_en': _c_texts['title_en'],
-                        'msg_en': f"{_c_texts['title_en']}\n{_c_texts['body_en']}",
-                        'time': get_saudi_time().strftime('%H:%M'),
-                        'type': 'customer',
-                        # Full customer-requests-table row shown when "View Details" is clicked.
-                        'details': _build_row_details(row.to_dict(), is_viewer=_is_viewer),
-                    })
-                    st.session_state.notif_triggered = True
-
-        # Backfill full-row details for older notifications that were created
-        # before details were embedded: look the record up in the DB by the
-        # worker name / company stored in the notification id.
-        def _extract_legacy_match(notif):
-            nid = str(notif.get('id', '') or '')
-            if nid.startswith('worker_'):
-                rest = nid[len('worker_'):]
-                if '_' in rest:
-                    rest = rest.rsplit('_', 1)[0]
-                return 'worker', rest.strip()
-            if nid.startswith('cust_') and not nid.startswith('cust_viewer_'):
-                rest = nid[len('cust_'):]
-                if '_' in rest:
-                    rest = rest.rsplit('_', 1)[0]
-                return 'customer', rest.strip()
-            return None, None
-
-        def _find_row_by_exact(df, keywords, target):
-            if df is None or getattr(df, 'empty', True) or not target:
-                return None
-            target_norm = str(target).strip().lower()
-            for kw in keywords:
-                col = next((c for c in df.columns if kw.lower() in str(c).lower()), None)
-                if col is None:
-                    continue
-                matches = df[df[col].astype(str).map(lambda v: str(v).strip().lower()) == target_norm]
-                if len(matches) > 0:
-                    return matches.iloc[-1].to_dict()
-            return None
-
-        for _notif in st.session_state.get('notifications', []) or []:
-            if not isinstance(_notif, dict) or _notif.get('details'):
-                continue
-            _kind, _match_val = _extract_legacy_match(_notif)
-            _row_dict = None
-            if _kind == 'worker':
-                _row_dict = _find_row_by_exact(
-                    df_workers,
-                    ["الاسم الكامل", "الاسم", "Full Name", "Name"],
-                    _match_val,
-                )
-            elif _kind == 'customer':
-                _row_dict = _find_row_by_exact(
-                    df_customers,
-                    ["اسم الشركه", "اسم الشركة", "المؤسسة", "الشركة", "Company"],
-                    _match_val,
-                )
-            if _row_dict is not None:
-                _notif['details'] = _build_row_details(_row_dict, is_viewer=_is_viewer)
-
-        # Save THIS user's watermark only when it actually changed (or first time),
-        # merging safely under lock so concurrent users never overwrite each other.
-        if (user_state_missing
-                or current_worker_count != saved_worker_count
-                or current_cust_count != saved_cust_count):
-            try:
-                with _NOTIF_STATE_LOCK:
-                    state = {}
-                    if os.path.exists(NOTIF_STATE_FILE):
-                        try:
-                            with open(NOTIF_STATE_FILE, 'r', encoding='utf-8') as f:
-                                loaded = json.load(f)
-                            if isinstance(loaded, dict):
-                                state = loaded
-                        except Exception:
-                            state = {}
-                    users_map = state.get('users')
-                    if not isinstance(users_map, dict):
-                        users_map = {}
-                    users_map[user_key] = {
-                        'worker_count': current_worker_count,
-                        'cust_count': current_cust_count,
-                        'updated_at': get_saudi_time().isoformat(),
-                    }
-                    state['users'] = users_map
-                    state['worker_count'] = current_worker_count
-                    state['cust_count'] = current_cust_count
-                    state['last_check'] = get_saudi_time().isoformat()
-                    tmp_file = f"{NOTIF_STATE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
-                    with open(tmp_file, 'w', encoding='utf-8') as f:
-                        json.dump(state, f, ensure_ascii=False)
-                    os.replace(tmp_file, NOTIF_STATE_FILE)
-            except Exception as e:
-                print(f"[DEBUG] Failed to save notification state: {e}")
-
-        # Store counts in session for comparison on next check
-        st.session_state.last_seen_worker_count = current_worker_count
-        st.session_state.last_seen_cust_count = current_cust_count
-
+        st.session_state.last_seen_worker_count = (
+            len(df_workers) if df_workers is not None and not df_workers.empty else 0
+        )
+        st.session_state.last_seen_cust_count = (
+            len(df_customers) if df_customers is not None and not df_customers.empty else 0
+        )
     except Exception as e:
         print(f"[ERROR] Notification check failed: {e}")
 
@@ -7577,9 +7360,7 @@ def render_top_banner():
     # 4. Reliable in-app notification bell widget (Android WebView + web fallback)
     _bell_is_mobile_app = bool(st.session_state.get('_is_mobile_app'))
     _bell_is_viewer = _is_viewer_role(user)
-    _bell_session_notifs = (
-        [] if _bell_is_mobile_app else (st.session_state.get('notifications', []) or [])
-    )
+    _bell_session_notifs = st.session_state.get('notifications', []) or []
     _bell_snapshot_notifs = (
         _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'), viewer=_bell_is_viewer)
         if _bell_is_mobile_app
@@ -7936,6 +7717,7 @@ def dashboard():
             st.session_state.notif_triggered = False
             st.session_state.pop('_last_mob_snapshot', None)
             st.session_state.pop('_notif_user_key', None)
+            st.session_state.pop('_notif_feed_ids', None)
             st.session_state['_pending_mobile_logout'] = True
             # If this login had "remember me" enabled, hand the saved username
             # + persist flag to the login screen through query params so it

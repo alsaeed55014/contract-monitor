@@ -277,6 +277,7 @@
     root.lang = lang;
     root.viewerMode = !!DATA.viewer;
     root.scope = str(DATA.scope).trim().toLowerCase();
+    root.previousScope = root.scope;
     root.labels = T;
     root.items = [];
     root.unreadCount = 0;
@@ -531,7 +532,7 @@
       }
     }
 
-    function refreshItems(initial) {
+    function refreshItems(initial, force) {
       var nativeItems = [];
       var nativeIds = null;
       var payloadDetailsById = {};
@@ -545,7 +546,7 @@
         if (raw === null || raw === undefined) {
           root.bridgeMode = false;
         } else {
-          if (!initial && raw === root.lastBridgeRaw) {
+          if (!initial && !force && raw === root.lastBridgeRaw) {
             if (root.panelOpen && root.unreadCount > 0) {
               markRead();
               renderPanel();
@@ -834,17 +835,16 @@
       DATA = newData && typeof newData === 'object' ? newData : {};
       root.data = DATA;
       root.viewerMode = !!DATA.viewer;
-      root.scope = str(DATA.scope).trim().toLowerCase();
-      // When scope changes, clear old notification data that no longer applies
-      if (root.previousScope && root.previousScope !== root.scope) {
+      var nextScope = str(DATA.scope).trim().toLowerCase();
+      // Each username has its own localStorage keys for read/deleted ids.
+      // Never delete another/new scope's keys when switching accounts — every
+      // user must keep their own notifications and manual deletes intact.
+      if (root.scope && root.scope !== nextScope) {
         root.expandedId = '';
-        try {
-          window.localStorage.removeItem(readKey());
-          window.localStorage.removeItem(clearedKey());
-        } catch (e) {}
       }
-      root.previousScope = root.scope;
-      refreshItems(root.bridgeMode);
+      root.scope = nextScope;
+      root.previousScope = nextScope;
+      refreshItems(root.bridgeMode, true);
     };
 
     mount();
