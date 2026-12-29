@@ -84,6 +84,60 @@
     return kept.join('\n').replace(/^\s+|\s+$/g, '');
   }
 
+  function isRestrictedDetailLabel(label) {
+    var raw = str(label).replace(/^\s+|\s+$/g, '');
+    if (!raw) return false;
+    var norm = raw.toLowerCase()
+      .replace(/[أإآ]/g, 'ا')
+      .replace(/ة/g, 'ه')
+      .replace(/ى/g, 'ي');
+    var re = /(?:company|institution|employer|establishment|sponsor|mobile|phone|telephone|whatsapp|contact number|\btel\b|شركه|شركة|مؤسسه|مؤسسة|منشاه|منشأة|كفيل|الكفيل|صاحب العمل|جوال|الجوال|موبايل|الموبايل|موبيل|الموبيل|هاتف|الهاتف|تليفون|التليفون|تلفون|التلفون|واتساب)/i;
+    return re.test(raw) || re.test(norm);
+  }
+
+  function normalizeDetails(raw) {
+    var source = raw;
+    if (typeof source === 'string') {
+      try { source = JSON.parse(source); } catch (e) { return []; }
+    }
+    var cells = [];
+    if (Array.isArray(source)) {
+      cells = source;
+    } else if (source && typeof source === 'object') {
+      for (var key in source) {
+        if (Object.prototype.hasOwnProperty.call(source, key)) {
+          cells.push({ label: key, value: source[key] });
+        }
+      }
+    } else {
+      return [];
+    }
+    var out = [];
+    for (var i = 0; i < cells.length; i++) {
+      var cell = cells[i];
+      var label = '', labelEn = '', value = '', valueEn = '';
+      if (Array.isArray(cell) && cell.length >= 2) {
+        label = str(cell[0]).trim();
+        labelEn = label;
+        value = str(cell[1]).trim();
+        valueEn = value;
+      } else if (cell && typeof cell === 'object') {
+        label = str(cell.label || cell.label_ar || cell.key).trim();
+        labelEn = str(cell.label_en).trim() || label;
+        value = str(cell.value).trim();
+        valueEn = str(cell.value_en).trim() || value;
+      } else {
+        continue;
+      }
+      if (!label || !value) continue;
+      if (root.viewerMode && (isRestrictedDetailLabel(label) || isRestrictedDetailLabel(labelEn))) {
+        continue;
+      }
+      out.push({ label: label, label_en: labelEn, value: value, value_en: valueEn });
+    }
+    return out;
+  }
+
   function normalizeItem(raw, index) {
     var item = raw && typeof raw === 'object' ? raw : {};
     var bodyAr = item.body;
@@ -106,33 +160,10 @@
       body_en: str(bodyEn),
       time: str(item.time),
       type: str(item.type),
-      read: !!item.read
+      read: !!item.read,
+      details: normalizeDetails(item.details)
     };
     if (!normalized.id) normalized.id = cleanId(normalized, index);
-    
-    // Extract navigation payload from ID or body for web app routing
-    // Worker notifications: id starts with "worker_" - contains name
-    // Customer notifications: id starts with "cust_" - contains company name
-    var nav = {};
-    if (normalized.id.startsWith('worker_')) {
-      // worker_{name}_{timestamp} -> extract name part (name may contain underscores)
-      var parts = normalized.id.split('_');
-      if (parts.length >= 3) {
-        var namePart = parts.slice(1, parts.length - 1).join('_');
-        nav = { type: 'worker', name: namePart };
-      }
-    } else if (normalized.id.startsWith('cust_')) {
-      // cust_{viewer|company}_{timestamp} - if not "viewer", company is between cust_ and _
-      if (normalized.id !== 'cust_viewer_') {
-        var cid = normalized.id.replace('cust_', '');
-        var lastUnd = cid.lastIndexOf('_');
-        if (lastUnd > 0) {
-          var company = cid.substring(0, lastUnd);
-          nav = { type: 'customer', company: company };
-        }
-      }
-    }
-    normalized.nav = nav;
     return normalized;
   }
 
@@ -166,7 +197,15 @@
         : 'يرجى تفعيل الإشعارات من إعدادات المتصفح. ⚠️',
       unsupported: isEn
         ? 'Your browser does not support notifications. ❌'
-        : 'متصفحك لا يدعم الإشعارات. ❌'
+        : 'متصفحك لا يدعم الإشعارات. ❌',
+      viewDetails: isEn ? '📋 View Details' : '📋 عرض التفاصيل',
+      hideDetails: isEn ? '📋 Hide Details' : '📋 إخفاء التفاصيل',
+      detailsTitle: isEn ? '📋 Record Details' : '📋 تفاصيل السجل',
+      workerDetailsTitle: isEn ? '👤 Worker Details (Staff Table)' : '👤 بيانات العامل (جدول العمال)',
+      customerDetailsTitle: isEn ? '📋 Customer Request Details' : '📋 بيانات طلب العميل',
+      noDetails: isEn
+        ? 'No additional table details are available for this notification.'
+        : 'لا توجد تفاصيل إضافية من الجدول متاحة لهذا الإشعار.'
     };
   }
 
@@ -241,6 +280,7 @@
     root.labels = T;
     root.items = [];
     root.unreadCount = 0;
+    root.expandedId = '';
     root.panelOpen = false;
     root.bridgeMode = isBridgeInboxAvailable();
     root.lastBridgeRaw = null;
@@ -322,6 +362,35 @@
       }
     }
 
+    function isInsideClass(node, stopNode, cls) {
+      var needle = ' ' + cls + ' ';
+      while (node && node !== stopNode) {
+        var cn = (node.className && typeof node.className === 'string') ? node.className : '';
+        if ((' ' + cn + ' ').indexOf(needle) !== -1) return true;
+        node = node.parentNode;
+      }
+      return false;
+    }
+
+    function toggleDetails(itemId) {
+      if (!itemId) return;
+      root.expandedId = (root.expandedId === itemId) ? '' : itemId;
+      renderPanel();
+    }
+
+    function collectPayloadDetailsById(data) {
+      var map = {};
+      function addList(list) {
+        for (var i = 0; i < list.length; i++) {
+          var n = normalizeItem(list[i], i);
+          if (n.id && n.details && n.details.length) map[n.id] = n.details;
+        }
+      }
+      addList(asArray(data && data.session));
+      addList(asArray(data && data.recent));
+      return map;
+    }
+
     function renderPanel() {
       if (!root.panel || !root.panelList) return;
       var items = root.items || [];
@@ -341,7 +410,11 @@
         for (var i = 0; i < items.length; i++) {
           var it = items[i];
           var texts = pickText(it, lang);
-          var card = makeEl('div', 'pls-notif-item' + (it.read ? '' : ' pls-notif-item-unread'));
+          var isExpanded = !!(root.expandedId && root.expandedId === it.id);
+          var cardClass = 'pls-notif-item'
+            + (it.read ? '' : ' pls-notif-item-unread')
+            + (isExpanded ? ' pls-notif-item-expanded' : '');
+          var card = makeEl('div', cardClass);
           var head = makeEl('div', 'pls-notif-item-head');
           head.appendChild(makeEl('div', 'pls-notif-item-title', texts.title || T.header));
           if (it.time) {
@@ -359,6 +432,7 @@
             delBtn.dataset.id = itemId;
             delBtn.title = lang === 'ar' ? 'حذف هذا الإشعار' : 'Delete this notification';
             delBtn.addEventListener('click', function(ev) {
+              ev.preventDefault();
               ev.stopPropagation();
               // Mark this notification as cleared (deleted) for this user so it
               // stays hidden even after the data is re-applied on the next refresh.
@@ -372,6 +446,7 @@
               if (root.bridgeMode && window.AndroidBridge && typeof window.AndroidBridge.deleteNotificationFromInbox === 'function') {
                 try { window.AndroidBridge.deleteNotificationFromInbox(itemId); } catch(e) {}
               }
+              if (root.expandedId === itemId) root.expandedId = '';
               // Remove from root.items and re-render
               for (var i = 0; i < root.items.length; i++) {
                 if (root.items[i].id === itemId) {
@@ -384,28 +459,66 @@
             });
           })(it.id);
           actions.appendChild(delBtn);
-          // View details button
-          var viewBtn = makeEl('button', 'pls-notif-action pls-notif-view', lang === 'ar' ? 'عرض التفاصيل' : 'View Details');
-          (function (navData) {
-            viewBtn.dataset.nav = JSON.stringify(navData || {});
+          // View details button: expands full record data INSIDE the panel.
+          // Never navigates, reloads, or removes the notification.
+          var viewBtn = makeEl(
+            'button',
+            'pls-notif-action pls-notif-view',
+            isExpanded ? T.hideDetails : T.viewDetails
+          );
+          (function (itemId, expandedNow) {
+            viewBtn.dataset.id = itemId;
+            viewBtn.setAttribute('aria-expanded', expandedNow ? 'true' : 'false');
             viewBtn.addEventListener('click', function(ev) {
+              ev.preventDefault();
               ev.stopPropagation();
-              var nav = JSON.parse(viewBtn.dataset.nav);
-              if (nav.type === 'worker') {
-                // Navigate to search page with worker name filter
-                try {
-                  window.location.href = '?page=search&worker=' + encodeURIComponent(nav.name);
-                } catch(e) {}
-              } else if (nav.type === 'customer') {
-                // Navigate to order processing page with company filter
-                try {
-                  window.location.href = '?page=order_processing&company=' + encodeURIComponent(nav.company);
-                } catch(e) {}
-              }
+              toggleDetails(itemId);
             });
-          })(it.nav || {});
+          })(it.id, isExpanded);
           actions.appendChild(viewBtn);
           card.appendChild(actions);
+
+          // Inline full-row details (worker staff table row / customer request row)
+          if (isExpanded) {
+            var detailsBox = makeEl('div', 'pls-notif-details');
+            var detailsTitle = it.type === 'worker'
+              ? T.workerDetailsTitle
+              : (it.type === 'customer' ? T.customerDetailsTitle : T.detailsTitle);
+            detailsBox.appendChild(makeEl('div', 'pls-notif-details-title', detailsTitle));
+            var cells = it.details || [];
+            if (cells.length) {
+              var grid = makeEl('div', 'pls-notif-details-grid');
+              for (var d = 0; d < cells.length; d++) {
+                var cell = cells[d] || {};
+                var dLabel = lang === 'en'
+                  ? (cell.label_en || cell.label || '')
+                  : (cell.label || cell.label_en || '');
+                var dValue = lang === 'en'
+                  ? (cell.value_en || cell.value || '')
+                  : (cell.value || cell.value_en || '');
+                var detailRow = makeEl('div', 'pls-notif-detail-row');
+                detailRow.appendChild(makeEl('span', 'pls-notif-detail-label', dLabel));
+                detailRow.appendChild(makeEl('span', 'pls-notif-detail-value', dValue));
+                grid.appendChild(detailRow);
+              }
+              detailsBox.appendChild(grid);
+            } else {
+              detailsBox.appendChild(makeEl('div', 'pls-notif-detail-empty', T.noDetails));
+            }
+            card.appendChild(detailsBox);
+          }
+
+          // Clicking anywhere on the notification toggles its details too,
+          // except buttons and the details area itself (so text can be copied).
+          (function (itemId) {
+            card.addEventListener('click', function(ev) {
+              var target = ev && ev.target;
+              if (isInsideClass(target, card, 'pls-notif-action')) return;
+              if (isInsideClass(target, card, 'pls-notif-details')) return;
+              toggleDetails(itemId);
+            });
+          })(it.id);
+
           list.appendChild(card);
         }
       }
@@ -421,6 +534,7 @@
     function refreshItems(initial) {
       var nativeItems = [];
       var nativeIds = null;
+      var payloadDetailsById = {};
       if (root.bridgeMode) {
         var raw = null;
         try {
@@ -446,10 +560,17 @@
           } catch (e2) {
             arr = [];
           }
+          // Older Android inbox items may lack full-row details: enrich them
+          // from the snapshot payload sent by Python using the same id.
+          payloadDetailsById = collectPayloadDetailsById(DATA);
           nativeIds = {};
           for (var nIdx = 0; nIdx < arr.length; nIdx++) {
             var nativeItem = normalizeItem(arr[nIdx], nIdx);
             nativeItem.read = !!(arr[nIdx] && arr[nIdx].read);
+            var fromPayload = payloadDetailsById[nativeItem.id];
+            if ((!nativeItem.details || !nativeItem.details.length) && fromPayload && fromPayload.length) {
+              nativeItem.details = fromPayload;
+            }
             nativeIds[nativeItem.id] = true;
             nativeItems.push(nativeItem);
           }
@@ -542,6 +663,7 @@
         root.lastBridgeRaw = null;
       }
       root.items = [];
+      root.expandedId = '';
       updateBadge();
       setPanelOpen(false);
       showToast(T.cleared);
@@ -715,6 +837,7 @@
       root.scope = str(DATA.scope).trim().toLowerCase();
       // When scope changes, clear old notification data that no longer applies
       if (root.previousScope && root.previousScope !== root.scope) {
+        root.expandedId = '';
         try {
           window.localStorage.removeItem(readKey());
           window.localStorage.removeItem(clearedKey());

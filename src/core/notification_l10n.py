@@ -467,6 +467,66 @@ _EXPLICIT_EN: Dict[str, str] = {
     "سعوديه": "Saudi",
     "صومالى": "Somali",
     "ارتيرى": "Eritrean",
+    # -------------------- Country names (values often store country, not nationality) --------------------
+    "مصر": "Egypt",
+    "الفلبين": "Philippines",
+    "فلبين": "Philippines",
+    "الهند": "India",
+    "هند": "India",
+    "باكستان": "Pakistan",
+    "السودان": "Sudan",
+    "سودان": "Sudan",
+    "اليمن": "Yemen",
+    "يمن": "Yemen",
+    "سوريا": "Syria",
+    "الأردن": "Jordan",
+    "الاردن": "Jordan",
+    "لبنان": "Lebanon",
+    "إثيوبيا": "Ethiopia",
+    "اثيوبيا": "Ethiopia",
+    "أوغندا": "Uganda",
+    "اوغندا": "Uganda",
+    "كينيا": "Kenya",
+    "نيجيريا": "Nigeria",
+    "سريلانكا": "Sri Lanka",
+    "سيرلانكا": "Sri Lanka",
+    "نيبال": "Nepal",
+    "بنغلاديش": "Bangladesh",
+    "بنجلاديش": "Bangladesh",
+    "إندونيسيا": "Indonesia",
+    "اندونيسيا": "Indonesia",
+    "ماليزيا": "Malaysia",
+    "السعودية": "Saudi Arabia",
+    "المملكة العربية السعودية": "Saudi Arabia",
+    "الإمارات": "United Arab Emirates",
+    "الامارات": "United Arab Emirates",
+    "الكويت": "Kuwait",
+    "قطر": "Qatar",
+    "البحرين": "Bahrain",
+    "عمان": "Amman",
+    "سلطنة عمان": "Oman",
+    "سلطنه عمان": "Oman",
+    "العراق": "Iraq",
+    "فلسطين": "Palestine",
+    "المغرب": "Morocco",
+    "تونس": "Tunisia",
+    "الجزائر": "Algeria",
+    "ليبيا": "Libya",
+    "تركيا": "Turkey",
+    "إيران": "Iran",
+    "ايران": "Iran",
+    "روسيا": "Russia",
+    "أفغانستان": "Afghanistan",
+    "افغانستان": "Afghanistan",
+    "الصومال": "Somalia",
+    "إريتريا": "Eritrea",
+    "اريتريا": "Eritrea",
+    "تنزانيا": "Tanzania",
+    "غانا": "Ghana",
+    "السنغال": "Senegal",
+    "رواندا": "Rwanda",
+    "موريتانيا": "Mauritania",
+    "جيبوتي": "Djibouti",
     # Nationality / regional words with misleading list values in TranslationManager
     "افريقي": "African",
     "افريقية": "African",
@@ -911,6 +971,179 @@ def is_viewer_role(role_or_user: Any) -> bool:
             return "all" not in {str(p).strip().lower() for p in perms}
         return True
     return str(role_or_user or "").strip().lower() != "admin"
+
+
+# Labels that must never be exposed to viewer accounts in full record details.
+_VIEWER_RESTRICTED_DETAIL_RE = re.compile(
+    r"(?:company|institution|employer|establishment|sponsor|mobile|phone|telephone|whatsapp|"
+    r"contact number|\btel\b|"
+    r"شركه|شركة|مؤسسه|مؤسسة|منشاه|منشأة|كفيل|الكفيل|صاحب العمل|جوال|الجوال|موبايل|الموبايل|"
+    r"موبيل|الموبيل|هاتف|الهاتف|تليفون|التليفون|تلفون|التلفون|واتساب)",
+    re.IGNORECASE,
+)
+
+
+def is_restricted_detail_label(label: Any) -> bool:
+    """True when a table column label is hidden from viewer accounts."""
+    raw = str(label or "")
+    if not raw.strip():
+        return False
+    return bool(
+        _VIEWER_RESTRICTED_DETAIL_RE.search(raw)
+        or _VIEWER_RESTRICTED_DETAIL_RE.search(_normalize_ar(raw))
+    )
+
+
+# Common workers/customer-request sheet headers -> (Arabic label, English label).
+_COLUMN_LABEL_MANUAL: List[Tuple[str, str]] = [
+    ("الاسم", "Name"),
+    ("الاسم الكامل", "Full Name"),
+    ("الجنسية", "Nationality"),
+    ("الجنسية المطلوبة", "Required Nationality"),
+    ("الجنس", "Gender"),
+    ("الفئة", "Category"),
+    ("الفئة المطلوبة", "Required Category"),
+    ("نوع العمل", "Job Type"),
+    ("الوظيفة", "Job"),
+    ("الوظيفة المطلوبة", "Requested Job"),
+    ("المهنة", "Profession"),
+    ("المدينة", "City"),
+    ("الموقع", "Location"),
+    ("موقع العمل", "Work Location"),
+    ("العمر", "Age"),
+    ("الديانة", "Religion"),
+    ("الخبرة", "Experience"),
+    ("الخبرة في هذا المجال", "Experience"),
+    ("الراتب", "Salary"),
+    ("الراتب المتوقع", "Expected Salary"),
+    ("اسم الشركة", "Company Name"),
+    ("اسم الشركه", "Company Name"),
+    ("الشركة", "Company Name"),
+    ("المؤسسة", "Company / Institution"),
+    ("المسؤول", "Contact Person"),
+    ("المسئول", "Contact Person"),
+    ("اسم المسؤول", "Responsible Person"),
+    ("رقم الجوال", "Mobile Number"),
+    ("الجوال", "Mobile Number"),
+    ("الموبايل", "Mobile Number"),
+    ("رقم الهاتف", "Phone Number"),
+    ("الهاتف", "Phone"),
+    ("نوع العقد", "Contract Type"),
+    ("ملاحظات", "Notes"),
+    ("ملاحظات إضافية", "Additional Notes"),
+    ("ملاحظات اضافيه", "Additional Notes"),
+    ("تاريخ التسجيل", "Registration Date"),
+    ("طابع زمني", "Timestamp"),
+    ("الحالة", "Status"),
+    ("حالة العقد", "Contract Status"),
+    ("المتبقى", "Remaining"),
+    ("الرقم", "No."),
+    ("رقم الإقامة", "Iqama ID"),
+    ("رقم الهوية / الجواز", "ID / Passport"),
+    ("هل العقد منتهي؟", "Is your contract expired?"),
+    ("تاريخ انتهاء العقد", "Contract End Date"),
+    ("هل تعمل حالياً؟", "Are you working now?"),
+    ("هل تتحدث العربية؟", "Speaks Arabic"),
+    ("هل يمكنك العمل خارج مدينتك؟", "Work Outside City"),
+    ("هل أنت جاهز للعمل فوراً؟", "Ready Immediately"),
+    ("هل الإقامة سارية؟", "Iqama Valid"),
+    ("عدد مرات نقل الكفالة", "Transfer Count"),
+    ("تحميل السيرة الذاتية", "Download CV"),
+    ("طبيعة عمل العامل", "Work Nature"),
+    ("عدد الموظفين المطلوب", "Number of Employees"),
+    ("نقل الكفالة بعد كم يوم", "Transfer Days After"),
+    ("عدد ساعات العمل", "Working Hours"),
+    ("هل توجد إجازة أسبوعية؟", "Weekly Holiday"),
+]
+
+
+@lru_cache(maxsize=1)
+def _column_label_maps() -> Dict[str, Tuple[str, str]]:
+    """Build normalized column-name -> (Arabic label, English label) lookup."""
+    by_key: Dict[str, Tuple[str, str]] = {}
+    try:
+        try:
+            from src.core.i18n import TRANSLATIONS as _I18N_TRANSLATIONS
+        except ImportError:
+            from core.i18n import TRANSLATIONS as _I18N_TRANSLATIONS
+    except Exception:
+        _I18N_TRANSLATIONS = {}
+    cols = _I18N_TRANSLATIONS.get("columns") if isinstance(_I18N_TRANSLATIONS, dict) else {}
+    if isinstance(cols, dict):
+        for key, val in cols.items():
+            if not isinstance(val, dict):
+                continue
+            ar = str(val.get("ar") or key).strip()
+            en = str(val.get("en") or key).strip()
+            pair = (ar or str(key).strip(), en or str(key).strip())
+            for alias in (key, ar, en):
+                nk = _normalize_ar(alias)
+                if nk:
+                    by_key.setdefault(nk, pair)
+    # Manual mappings fill gaps and override awkward generic translations.
+    for ar, en in _COLUMN_LABEL_MANUAL:
+        pair = (ar, en)
+        for alias in (ar, en):
+            nk = _normalize_ar(alias)
+            if nk:
+                by_key[nk] = pair
+    return by_key
+
+
+def _detail_label_pair(column_name: Any) -> Tuple[str, str]:
+    raw = str(column_name or "").strip()
+    if not raw:
+        return "", ""
+    pair = _column_label_maps().get(_normalize_ar(raw))
+    if pair:
+        return pair
+    # Headers like "English label | Arabic label" -> use each side directly.
+    parts = [p.strip() for p in raw.split("|") if p.strip()]
+    ar_part = next((p for p in parts if contains_arabic(p)), "")
+    en_part = next((p for p in parts if not contains_arabic(p)), "")
+    label_ar = ar_part or raw
+    label_en = en_part or translate_notification_value(label_ar, default=raw)
+    return label_ar, label_en
+
+
+def build_row_details(
+    row: Any,
+    is_viewer: bool = False,
+    exclude_columns: Any = None,
+) -> List[Dict[str, str]]:
+    """Return full table-row data as bilingual detail cells.
+
+    Each cell: ``{label, label_en, value, value_en}``. Internal tracking
+    columns (starting with ``_``) and empty placeholders are skipped. When
+    ``is_viewer`` is true, company/institution and phone/mobile columns are
+    removed completely so viewers never receive restricted data.
+    """
+    try:
+        items = dict(row).items() if row is not None else []
+    except Exception:
+        return []
+    excluded = {str(c).strip() for c in (exclude_columns or [])}
+    out: List[Dict[str, str]] = []
+    for key, value in items:
+        col = str(key or "").strip()
+        if not col or col.startswith("_") or col in excluded:
+            continue
+        if value is None:
+            continue
+        raw = str(value).strip()
+        if raw == "" or raw.lower() in ("nan", "none", "null", "<na>", "nat", "---", "-"):
+            continue
+        if is_viewer and is_restricted_detail_label(col):
+            continue
+        label_ar, label_en = _detail_label_pair(col)
+        value_en = raw if not contains_arabic(raw) else translate_notification_value(raw, default=raw)
+        out.append({
+            "label": label_ar,
+            "label_en": label_en,
+            "value": raw,
+            "value_en": value_en,
+        })
+    return out
 
 
 def _gender_icon(value: Any) -> str:

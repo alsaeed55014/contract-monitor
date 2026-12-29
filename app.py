@@ -75,6 +75,7 @@ try:
     from src.core.notification_l10n import (
         build_worker_notification_texts as _build_worker_notif_texts,
         build_customer_notification_texts as _build_customer_notif_texts,
+        build_row_details as _build_row_details,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
         is_viewer_role as _is_viewer_role,
@@ -123,6 +124,7 @@ except ImportError:
     from core.notification_l10n import (
         build_worker_notification_texts as _build_worker_notif_texts,
         build_customer_notification_texts as _build_customer_notif_texts,
+        build_row_details as _build_row_details,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
         is_viewer_role as _is_viewer_role,
@@ -6090,7 +6092,9 @@ def check_notifications():
                         'title_en': _w_texts['title_en'],
                         'msg_en': f"{_w_texts['title_en']}\n{_w_texts['body_en']}",
                         'time': get_saudi_time().strftime('%H:%M'),
-                        'type': 'worker'
+                        'type': 'worker',
+                        # Full staff-table row data shown when "View Details" is clicked.
+                        'details': _build_row_details(row.to_dict(), is_viewer=_is_viewer),
                     })
                     st.session_state.notif_triggered = True
 
@@ -6148,9 +6152,61 @@ def check_notifications():
                         'title_en': _c_texts['title_en'],
                         'msg_en': f"{_c_texts['title_en']}\n{_c_texts['body_en']}",
                         'time': get_saudi_time().strftime('%H:%M'),
-                        'type': 'customer'
+                        'type': 'customer',
+                        # Full customer-requests-table row shown when "View Details" is clicked.
+                        'details': _build_row_details(row.to_dict(), is_viewer=_is_viewer),
                     })
                     st.session_state.notif_triggered = True
+
+        # Backfill full-row details for older notifications that were created
+        # before details were embedded: look the record up in the DB by the
+        # worker name / company stored in the notification id.
+        def _extract_legacy_match(notif):
+            nid = str(notif.get('id', '') or '')
+            if nid.startswith('worker_'):
+                rest = nid[len('worker_'):]
+                if '_' in rest:
+                    rest = rest.rsplit('_', 1)[0]
+                return 'worker', rest.strip()
+            if nid.startswith('cust_') and not nid.startswith('cust_viewer_'):
+                rest = nid[len('cust_'):]
+                if '_' in rest:
+                    rest = rest.rsplit('_', 1)[0]
+                return 'customer', rest.strip()
+            return None, None
+
+        def _find_row_by_exact(df, keywords, target):
+            if df is None or getattr(df, 'empty', True) or not target:
+                return None
+            target_norm = str(target).strip().lower()
+            for kw in keywords:
+                col = next((c for c in df.columns if kw.lower() in str(c).lower()), None)
+                if col is None:
+                    continue
+                matches = df[df[col].astype(str).map(lambda v: str(v).strip().lower()) == target_norm]
+                if len(matches) > 0:
+                    return matches.iloc[-1].to_dict()
+            return None
+
+        for _notif in st.session_state.get('notifications', []) or []:
+            if not isinstance(_notif, dict) or _notif.get('details'):
+                continue
+            _kind, _match_val = _extract_legacy_match(_notif)
+            _row_dict = None
+            if _kind == 'worker':
+                _row_dict = _find_row_by_exact(
+                    df_workers,
+                    ["الاسم الكامل", "الاسم", "Full Name", "Name"],
+                    _match_val,
+                )
+            elif _kind == 'customer':
+                _row_dict = _find_row_by_exact(
+                    df_customers,
+                    ["اسم الشركه", "اسم الشركة", "المؤسسة", "الشركة", "Company"],
+                    _match_val,
+                )
+            if _row_dict is not None:
+                _notif['details'] = _build_row_details(_row_dict, is_viewer=_is_viewer)
 
         # Save THIS user's watermark only when it actually changed (or first time),
         # merging safely under lock so concurrent users never overwrite each other.

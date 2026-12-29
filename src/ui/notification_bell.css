@@ -249,6 +249,94 @@
     overflow-wrap: anywhere;
 }
 
+.pls-notif-item {
+    cursor: pointer;
+}
+
+.pls-notif-item.pls-notif-item-expanded {
+    border-color: rgba(212, 175, 55, 0.55);
+    background: rgba(212, 175, 55, 0.08);
+}
+
+.pls-notif-item-actions {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.pls-notif-del {
+    flex: 0 0 auto !important;
+    min-width: 40px !important;
+    padding: 7px 10px !important;
+}
+
+.pls-notif-view {
+    flex: 1 1 auto !important;
+}
+
+.pls-notif-details {
+    margin-top: 10px;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(212, 175, 55, 0.3);
+    background: rgba(0, 0, 0, 0.35);
+    cursor: default;
+}
+
+.pls-notif-details-title {
+    color: #F2D57E;
+    font-size: 0.8rem;
+    font-weight: 800;
+    line-height: 1.5;
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(212, 175, 55, 0.18);
+}
+
+.pls-notif-details-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.pls-notif-detail-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 7px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.pls-notif-detail-label {
+    color: rgba(242, 213, 126, 0.9);
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1.55;
+    flex: 0 0 38%;
+    word-break: break-word;
+}
+
+.pls-notif-detail-value {
+    color: #FFFFFF;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.55;
+    flex: 1 1 auto;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    text-align: end;
+}
+
+.pls-notif-detail-empty {
+    color: rgba(255, 255, 255, 0.58);
+    font-size: 0.74rem;
+    line-height: 1.6;
+}
+
 .pls-notif-empty {
     display: flex;
     flex-direction: column;

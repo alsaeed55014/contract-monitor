@@ -243,6 +243,9 @@ object NotificationHelper {
                     inboxItem.put("body_en", item.optString("body_en", ""))
                     inboxItem.put("type", item.optString("type", ""))
                     inboxItem.put("time", item.optString("time", ""))
+                    // Full table-row details (worker staff row / customer request row)
+                    // power the in-panel "View Details" viewer without any navigation.
+                    item.optJSONArray("details")?.let { inboxItem.put("details", it) }
                     inboxItem.put("ts", System.currentTimeMillis())
                     inboxItem.put("read", false)
                     SessionStore.addNotificationInboxItem(context, inboxItem)

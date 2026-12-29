@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 try:
     from src.core.notification_l10n import (
         build_customer_notification_texts,
+        build_row_details,
         build_worker_notification_texts,
         is_viewer_role,
         translate_notification_value,
@@ -35,6 +36,7 @@ try:
 except ImportError:
     from core.notification_l10n import (
         build_customer_notification_texts,
+        build_row_details,
         build_worker_notification_texts,
         is_viewer_role,
         translate_notification_value,
@@ -428,6 +430,7 @@ def build_notification_snapshot(
                     "body_en": texts["body_en"],
                     "type": "worker",
                     "time": snap_time,
+                    "details": build_row_details(rd, is_viewer=viewer),
                 })
     except Exception as e:
         print(f"[MOBILE_NOTIF] workers snapshot failed: {e}")
@@ -469,6 +472,7 @@ def build_notification_snapshot(
                     "body_en": texts["body_en"],
                     "type": "customer",
                     "time": snap_time,
+                    "details": build_row_details(rd, is_viewer=viewer),
                 })
     except Exception as e:
         print(f"[MOBILE_NOTIF] customers snapshot failed: {e}")

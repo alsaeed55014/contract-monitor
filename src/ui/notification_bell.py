@@ -59,6 +59,14 @@ _VIEWER_HIDDEN_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_VIEWER_HIDDEN_DETAIL_RE = re.compile(
+    r"(?:company|institution|employer|establishment|sponsor|mobile|phone|telephone|whatsapp|"
+    r"contact number|\btel\b|"
+    r"شركه|شركة|مؤسسه|مؤسسة|منشاه|منشأة|كفيل|الكفيل|صاحب العمل|جوال|الجوال|موبايل|الموبايل|"
+    r"موبيل|الموبيل|هاتف|الهاتف|تليفون|التليفون|تلفون|التلفون|واتساب)",
+    re.IGNORECASE,
+)
+
 
 def _redact_viewer_body(body: str) -> str:
     """Remove company/institution and mobile-number lines for viewer accounts."""
@@ -78,12 +86,68 @@ def _redact_viewer_body(body: str) -> str:
     return "\n".join(kept).strip()
 
 
+def _is_restricted_detail_label(label: str) -> bool:
+    raw = _clean_text(label)
+    if not raw:
+        return False
+    normalized = (
+        raw.lower()
+        .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+        .replace("ة", "ه").replace("ى", "ي")
+    )
+    return bool(
+        _VIEWER_HIDDEN_DETAIL_RE.search(raw)
+        or _VIEWER_HIDDEN_DETAIL_RE.search(normalized)
+    )
+
+
+def _sanitize_details(raw_details: Any, viewer: bool = False) -> List[Dict[str, str]]:
+    """Normalize full-row detail cells and hide restricted fields for viewers."""
+    if isinstance(raw_details, dict):
+        cells: Iterable[Any] = [
+            {"label": k, "value": v} for k, v in raw_details.items()
+        ]
+    elif isinstance(raw_details, (list, tuple)):
+        cells = raw_details
+    else:
+        return []
+
+    out: List[Dict[str, str]] = []
+    for cell in cells:
+        if isinstance(cell, dict):
+            label = _clean_text(cell.get("label") or cell.get("label_ar") or cell.get("key"))
+            label_en = _clean_text(cell.get("label_en")) or label
+            value = _clean_text(cell.get("value"))
+            value_en = _clean_text(cell.get("value_en")) or value
+        elif isinstance(cell, (list, tuple)) and len(cell) >= 2:
+            label = _clean_text(cell[0])
+            label_en = label
+            value = _clean_text(cell[1])
+            value_en = value
+        else:
+            continue
+        if not label or not value:
+            continue
+        if viewer and (
+            _is_restricted_detail_label(label)
+            or _is_restricted_detail_label(label_en)
+        ):
+            continue
+        out.append({
+            "label": label,
+            "label_en": label_en,
+            "value": value,
+            "value_en": value_en,
+        })
+    return out
+
+
 def normalize_session_notifications(
     raw_items: Iterable[Any],
     viewer: bool = False,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """Normalize session_state.notifications entries into the widget schema."""
-    out: List[Dict[str, str]] = []
+    out: List[Dict[str, Any]] = []
     for item in raw_items or []:
         if not isinstance(item, dict):
             continue
@@ -112,6 +176,7 @@ def normalize_session_notifications(
             "body_en": body_en,
             "time": _clean_text(item.get("time")),
             "type": _clean_text(item.get("type")),
+            "details": _sanitize_details(item.get("details"), viewer=viewer),
         })
     return out
 
@@ -119,9 +184,9 @@ def normalize_session_notifications(
 def normalize_snapshot_notifications(
     raw_items: Iterable[Any],
     viewer: bool = False,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """Normalize snapshot recent_workers / recent_customers entries."""
-    out: List[Dict[str, str]] = []
+    out: List[Dict[str, Any]] = []
     for item in raw_items or []:
         if not isinstance(item, dict):
             continue
@@ -140,6 +205,7 @@ def normalize_snapshot_notifications(
             "body_en": body_en,
             "time": _clean_text(item.get("time")),
             "type": _clean_text(item.get("type")),
+            "details": _sanitize_details(item.get("details"), viewer=viewer),
         })
     return out
 
