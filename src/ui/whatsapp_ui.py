@@ -19,6 +19,15 @@ except Exception:
     def track_current_action(*args, **kwargs):
         return None
 
+try:
+    from src.ui.flash_toast import flash_toast
+except Exception:
+    try:
+        from ui.flash_toast import flash_toast
+    except Exception:
+        def flash_toast(*args, **kwargs):
+            return None
+
 # --- Smart Message Templates (Updated 2026-03-20) ---
 SMART_PART_KEYS = ("header", "intro", "body_start", "body_end", "closing", "final_call", "signature")
 SMART_TEMPLATES = {
@@ -1219,7 +1228,10 @@ def render_whatsapp_page():
                         except Exception:
                             pass
                         if ok:
-                            st.toast(f"✅ {msg}")
+                            flash_toast(
+                                msg or ("تم مسح بيانات الدخول بنجاح" if is_ar else "Login data cleared successfully"),
+                                "success",
+                            )
                             st.rerun()
                         else:
                             st.error(f"❌ {msg}")
@@ -1733,6 +1745,10 @@ def render_whatsapp_page():
                     st.session_state.wa_emp_running = False
                     st.session_state.wa_emp_idx = 0
                     st.session_state.wa_emp_saved_attachments = []
+                    flash_toast(
+                        "تم مسح قائمة العملاء بنجاح" if is_ar else "Target list cleared successfully",
+                        "success",
+                    )
                     st.rerun()
 
             with st.expander("👁️ " + ("عرض وتعديل قائمة العملاء المستخرجين" if is_ar else "View & Edit Target List"), expanded=False):
@@ -1746,6 +1762,10 @@ def render_whatsapp_page():
                     with col_t3:
                         if st.button("❌", key=f"del_emp_trg_{idx_t}", help="حذف من القائمة"):
                             st.session_state.wa_emp_targets.pop(idx_t)
+                            flash_toast(
+                                "تم حذف العميل من القائمة بنجاح" if is_ar else "Customer removed from list successfully",
+                                "success",
+                            )
                             st.rerun()
 
             # 📝 Message Composition
@@ -1850,6 +1870,10 @@ def render_whatsapp_page():
                         if st.button("❌", key=f"del_emp_att_{idx}", help="حذف المرفق"):
                             emp_saved_attachments.pop(idx)
                             st.session_state.wa_emp_saved_attachments = emp_saved_attachments
+                            flash_toast(
+                                "تم حذف المرفق بنجاح" if is_ar else "Attachment deleted successfully",
+                                "success",
+                            )
                             st.rerun()
             
             # معالجة الملفات المرفوعة حديثاً (مجلد خاص بكل مستخدم)
@@ -2266,6 +2290,10 @@ def render_whatsapp_page():
                         except Exception:
                             pass
                         st.session_state.wa_logs = []
+                        flash_toast(
+                            "تم مسح سجل الإرسال بنجاح" if is_ar else "Send log cleared successfully",
+                            "success",
+                        )
                         st.rerun()
                 
                 for entry in reversed(st.session_state.wa_logs):
@@ -2364,7 +2392,10 @@ def render_whatsapp_page():
                     except Exception:
                         pass
                     if ok:
-                        st.toast(f"✅ {msg}")
+                        flash_toast(
+                            msg or ("تم مسح بيانات الدخول بنجاح" if is_ar else "Login data cleared successfully"),
+                            "success",
+                        )
                         st.rerun()
                     else:
                         st.error(f"❌ {msg}")
@@ -2501,6 +2532,10 @@ def render_whatsapp_page():
                                     deleted_item = st.session_state.wa_review_targets.pop(idx)
                                     if st.session_state.wa_data is not None and 'idx' in deleted_item:
                                         st.session_state.wa_data = st.session_state.wa_data.drop(deleted_item['idx'])
+                                flash_toast(
+                                    "تم حذف العميل من القائمة بنجاح" if is_ar else "Customer removed from list successfully",
+                                    "success",
+                                )
                                 st.rerun()
 
                     # 2. EXCLUDED LIST (Items Checked)
@@ -2527,6 +2562,10 @@ def render_whatsapp_page():
                                         deleted_item = st.session_state.wa_review_targets.pop(i)
                                         if st.session_state.wa_data is not None and 'idx' in deleted_item:
                                             st.session_state.wa_data = st.session_state.wa_data.drop(deleted_item['idx'])
+                                        flash_toast(
+                                            "تم حذف العميل من القائمة بنجاح" if is_ar else "Customer removed from list successfully",
+                                            "success",
+                                        )
                                         st.rerun()
 
         with main_col:
@@ -2583,6 +2622,10 @@ def render_whatsapp_page():
                             st.session_state.wa_review_targets = []
                             st.session_state.wa_last_uploaded_name = None
                             st.session_state.wa_upload_key = 'xl_1' if st.session_state.get('wa_upload_key') == 'xl_0' else 'xl_0'
+                            flash_toast(
+                                "تم حذف الملف بنجاح" if is_ar else "File deleted successfully",
+                                "success",
+                            )
                             st.rerun()
                 elif st.session_state.wa_data is not None:
                     xl_col1, xl_col2 = st.columns([3, 1])
@@ -2594,6 +2637,10 @@ def render_whatsapp_page():
                             st.session_state.wa_review_targets = []
                             st.session_state.wa_last_uploaded_name = None
                             st.session_state.wa_upload_key = 'xl_1' if st.session_state.get('wa_upload_key') == 'xl_0' else 'xl_0'
+                            flash_toast(
+                                "تم حذف الملف بنجاح" if is_ar else "File deleted successfully",
+                                "success",
+                            )
                             st.rerun()
 
             with t_db:
@@ -3211,6 +3258,10 @@ def render_whatsapp_page():
                                     except: pass
                             st.session_state.wa_worker_db_attachments = []
                             st.session_state.wa_worker_db_attachments_hashes = set()
+                            flash_toast(
+                                "تم مسح جميع المرفقات بنجاح" if is_ar else "All attachments cleared successfully",
+                                "success",
+                            )
                             st.rerun()
 
                     # 1. معاينة عصرية للصور (Modern Image Gallery Grid)
@@ -3234,6 +3285,10 @@ def render_whatsapp_page():
                                         try: os.remove(a_path)
                                         except: pass
                                     st.session_state.wa_worker_db_attachments = wdb_saved_attachments
+                                    flash_toast(
+                                        "تم حذف الصورة بنجاح" if is_ar else "Image deleted successfully",
+                                        "success",
+                                    )
                                     st.rerun()
 
                     # 2. معاينة مقاطع الفيديو
@@ -3257,6 +3312,10 @@ def render_whatsapp_page():
                                         try: os.remove(a_path)
                                         except: pass
                                     st.session_state.wa_worker_db_attachments = wdb_saved_attachments
+                                    flash_toast(
+                                        "تم حذف الفيديو بنجاح" if is_ar else "Video deleted successfully",
+                                        "success",
+                                    )
                                     st.rerun()
 
                     # 3. معاينة الملفات الصوتية
@@ -3280,6 +3339,10 @@ def render_whatsapp_page():
                                         try: os.remove(a_path)
                                         except: pass
                                     st.session_state.wa_worker_db_attachments = wdb_saved_attachments
+                                    flash_toast(
+                                        "تم حذف الملف الصوتي بنجاح" if is_ar else "Audio deleted successfully",
+                                        "success",
+                                    )
                                     st.rerun()
 
                     # 4. معاينة ملفات PDF والمستندات
@@ -3305,6 +3368,10 @@ def render_whatsapp_page():
                                         try: os.remove(a_path)
                                         except: pass
                                     st.session_state.wa_worker_db_attachments = wdb_saved_attachments
+                                    flash_toast(
+                                        "تم حذف المستند بنجاح" if is_ar else "Document deleted successfully",
+                                        "success",
+                                    )
                                     st.rerun()
 
             
@@ -3501,6 +3568,10 @@ HR Manager"""
                         st.markdown("<br><br><br><br>", unsafe_allow_html=True)
                         if st.button(lbl['remove_msg'], key=f"del_msg_{i}"):
                             st.session_state.wa_messages.pop(i)
+                            flash_toast(
+                                "تم حذف الرسالة بنجاح" if is_ar else "Message removed successfully",
+                                "success",
+                            )
                             st.rerun()
 
             # Add Message Button
@@ -3643,6 +3714,11 @@ HR Manager"""
                             return
                         del templates_data["custom"][name]
                         save_templates(templates_data)
+                        _tpl_is_ar = st.session_state.get("lang", "ar") != "en"
+                        flash_toast(
+                            "تم حذف القالب بنجاح" if _tpl_is_ar else "Template deleted successfully",
+                            "success",
+                        )
 
                     m_col2.button(lbl['wa_delete_template'], key=f"del_tpl_{t_name}", on_click=delete_tpl)
             st.info(lbl['wa_placeholders_guide'])
@@ -4116,6 +4192,10 @@ HR Manager"""
                             pass
                         st.session_state.wa_logs = []
                         st.session_state.wa_done = False
+                        flash_toast(
+                            "تم مسح سجل الإرسال بنجاح" if is_ar else "Send log cleared successfully",
+                            "success",
+                        )
                         st.rerun()
                 
                 # Render logs in reverse (newest first)

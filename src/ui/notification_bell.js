@@ -112,6 +112,7 @@
         ? 'New worker and customer alerts will appear here.'
         : 'ستظهر هنا تنبيهات العمال الجدد وطلبات العملاء الجديدة.',
       clearAll: isEn ? '🗑️ Clear All' : '🗑️ مسح الكل',
+      cleared: isEn ? 'All notifications cleared successfully' : 'تم مسح جميع الإشعارات بنجاح',
       testSound: isEn ? '⚙️ Test Alert Sound' : '⚙️ تجربة صوت التنبيه',
       enableBrowser: isEn ? '🔔 Enable Browser Notifications' : '🔔 تفعيل إشعارات المتصفح',
       close: isEn ? 'Close' : 'إغلاق',
@@ -404,6 +405,24 @@
       setPanelOpen(!root.panelOpen);
     }
 
+    function showToast(text) {
+      if (!text) return;
+      try {
+        var old = document.getElementById('pls-action-toast');
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        var toast = makeEl('div', 'pls-action-toast');
+        toast.id = 'pls-action-toast';
+        toast.setAttribute('role', 'status');
+        toast.setAttribute('dir', lang === 'en' ? 'ltr' : 'rtl');
+        toast.appendChild(makeEl('span', 'pls-action-toast-icon', '✅'));
+        toast.appendChild(makeEl('span', 'pls-action-toast-text', text));
+        document.body.appendChild(toast);
+        setTimeout(function () {
+          if (toast.parentNode) toast.parentNode.removeChild(toast);
+        }, 4200);
+      } catch (e) {}
+    }
+
     function clearAll() {
       var clearedMap = readLsMap(LS_CLEARED);
       var readMap = readLsMap(LS_READ);
@@ -424,6 +443,7 @@
       root.items = [];
       updateBadge();
       setPanelOpen(false);
+      showToast(T.cleared);
     }
 
     function playTestSound() {

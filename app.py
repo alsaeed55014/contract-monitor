@@ -82,6 +82,7 @@ try:
         emit_notification_bell_update as _emit_notification_bell_update,
         notifications_from_snapshot as _notifications_from_snapshot,
     )
+    from src.ui.flash_toast import flash_toast, pop_flash_toast
 except ImportError:
     # Fallback for different environment path configurations
     from core.contracts import ContractManager
@@ -129,6 +130,7 @@ except ImportError:
         emit_notification_bell_update as _emit_notification_bell_update,
         notifications_from_snapshot as _notifications_from_snapshot,
     )
+    from ui.flash_toast import flash_toast, pop_flash_toast
 
 try:
     configure_activity_log(BASE_DIR)
@@ -2907,7 +2909,7 @@ def auto_translate(val, target_lang='en', force_stay_ar=False):
 
 def show_toast(message, typ="success", duration=5, container=None):
     """
-    Renders a floating luxury notification (popup) centered on the screen.
+    Renders a floating modern notification (popup) centered on the screen.
     """
     is_contextual = container is not None
     # Dead Center Positioning (Fixed for Global, Absolute for Local)
@@ -2915,7 +2917,12 @@ def show_toast(message, typ="success", duration=5, container=None):
         pos_css = "position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 340px;"
     else:
         pos_css = "position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 90%; max-width: 440px;"
-    
+    try:
+        _toast_dur = max(1.5, float(duration or 5))
+    except Exception:
+        _toast_dur = 5.0
+    _toast_dir = "ltr" if st.session_state.get("lang") == "en" else "rtl"
+
     # Determine Icon, Colors, and Backgrounds based on type for a Premium Feel
     if typ == "success":
         icon_path = '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z" fill="#D4AF37"/>'
@@ -2938,38 +2945,50 @@ def show_toast(message, typ="success", duration=5, container=None):
     wrapper_start = '<div style="position: relative; width: 100%; height: 0; min-height: 0;">' if is_contextual else ''
     wrapper_end = '</div>' if is_contextual else ''
 
-    # CSS for the Floating Luxury Popup with Entrance/Exit Animations
+    # CSS for the Floating Modern Popup with Entrance/Exit Animations
     toast_html = f"""
     {wrapper_start}
-    <div style="{pos_css} z-index: 2147483647; pointer-events: none; direction: rtl;">
+    <div style="{pos_css} z-index: 2147483647; pointer-events: none; direction: {_toast_dir};">
         <div style="
+            position: relative;
             background: {bg};
             border: 2px solid {accent};
-            border-radius: 16px;
-            box-shadow: 0 40px 100px rgba(0,0,0,0.95), 0 0 30px {accent}33;
+            border-radius: 18px;
+            box-shadow: 0 40px 100px rgba(0,0,0,0.95), 0 0 34px {accent}40;
             display: flex;
             align-items: center;
-            padding: 18px 25px;
+            padding: 18px 25px 20px;
             gap: 18px;
-            animation: luxuryToastCenter 5s cubic-bezier(0.1, 0.9, 0.2, 1) forwards;
+            animation: luxuryToastCenter {_toast_dur}s cubic-bezier(0.16, 1, 0.3, 1) forwards;
             overflow: hidden;
-            backdrop-filter: blur(10px);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
         ">
             <style>
                 @keyframes luxuryToastCenter {{
-                    0%   {{ opacity: 0; transform: scale(0.6) translateY(20px); }}
-                    10%  {{ opacity: 1; transform: scale(1.05) translateY(0); }}
-                    15%  {{ transform: scale(1); }}
-                    85%  {{ opacity: 1; transform: scale(1); }}
-                    100% {{ opacity: 0; transform: scale(0.9) translateY(-20px); visibility: hidden; }}
+                    0%   {{ opacity: 0; transform: scale(0.82) translateY(24px); }}
+                    9%   {{ opacity: 1; transform: scale(1.03) translateY(0); }}
+                    14%  {{ transform: scale(1); }}
+                    86%  {{ opacity: 1; transform: scale(1); }}
+                    100% {{ opacity: 0; transform: scale(0.94) translateY(-18px); visibility: hidden; }}
+                }}
+                @keyframes luxuryToastIcon {{
+                    0%   {{ transform: scale(0.3) rotate(-25deg); opacity: 0; }}
+                    60%  {{ transform: scale(1.15) rotate(4deg); opacity: 1; }}
+                    100% {{ transform: scale(1) rotate(0); opacity: 1; }}
+                }}
+                @keyframes luxuryToastBar {{
+                    0%   {{ width: 100%; }}
+                    100% {{ width: 0%; }}
                 }}
             </style>
-            <div style="width: 32px; height: 32px; flex-shrink: 0;">
+            <div style="width: 34px; height: 34px; flex-shrink: 0; animation: luxuryToastIcon 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;">
                 <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="{accent}22"/>{icon_path}</svg>
             </div>
-            <div style="color: #FFF; font-size: 16px; font-weight: 700; flex-grow: 1; text-align: center; font-family: 'Cairo', sans-serif; line-height: 1.4;">
+            <div style="color: #FFF; font-size: 16px; font-weight: 700; flex-grow: 1; text-align: center; font-family: 'Cairo', 'Inter', sans-serif; line-height: 1.45; letter-spacing: 0.1px;">
                 {message}
             </div>
+            <div style="position: absolute; bottom: 0; left: 0; height: 3px; background: linear-gradient(90deg, {accent}, {accent}55); animation: luxuryToastBar {_toast_dur}s linear forwards;"></div>
         </div>
     </div>
     {wrapper_end}
@@ -2979,6 +2998,18 @@ def show_toast(message, typ="success", duration=5, container=None):
         container.markdown(toast_html, unsafe_allow_html=True)
     else:
         st.markdown(toast_html, unsafe_allow_html=True)
+
+
+def render_flash_toast():
+    """Render a queued one-shot toast (survives an immediate st.rerun())."""
+    try:
+        pending = pop_flash_toast()
+    except Exception:
+        pending = None
+    if not pending:
+        return
+    message, typ = pending
+    show_toast(message, typ)
 
 
 # 2.5 Hourglass Loader Helper
@@ -4362,6 +4393,10 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                                 help=("إخفاء مؤقت لهذا العامل فقط — يعود تلقائياً عند إغلاق النافذة وإعادة فتحها (لا يحذف من الشيت)" if is_ar else "Temporary hide for this worker only — restored automatically on close & reopen (kept in Sheet)"),
                             ):
                                 st.session_state[_hide_key].add(item["col_key"])
+                                flash_toast(
+                                    "تم حذف السؤال من العرض بنجاح" if lang == 'ar' else "Q&A removed from view successfully",
+                                    "success",
+                                )
                                 st.rerun()
 
         with tab_table:
@@ -5221,8 +5256,10 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                     with st.spinner("⏳ جارٍ الحذف النهائي..."):
                         success = st.session_state.db.delete_row(sheet_row)
                         if success == True:
-                            st.success(t("delete_success", lang))
-                            time.sleep(1)
+                            flash_toast(
+                                "تم حذف العامل بنجاح" if lang == 'ar' else "Worker deleted successfully",
+                                "success",
+                            )
                             if f"last_scroll_{key_prefix}" in st.session_state: del st.session_state[f"last_scroll_{key_prefix}"]
                             st.rerun()
                         else:
@@ -7517,6 +7554,9 @@ def dashboard():
     user = st.session_state.user
     lang = st.session_state.lang
 
+    # Show any confirmation queued before the last st.rerun() (e.g. after delete)
+    render_flash_toast()
+
     # Keep Android's persisted UI language synchronized with the active web UI language
     if st.session_state.get('_is_mobile_app'):
         _emit_android_bridge_js(
@@ -7894,8 +7934,10 @@ def dashboard():
                     if any(k.startswith(prefix) for prefix in ["dash_table_", "last_scroll_", "trans_", "search_results"]):
                         del st.session_state[k]
                 st.session_state.db.fetch_data(force=True)
-                st.success("تم تنظيف الذاكرة وتحديث البيانات!")
-                time.sleep(1)
+                flash_toast(
+                    "تم تنظيف الذاكرة وتحديث البيانات بنجاح" if lang == 'ar' else "Memory cleaned and data refreshed successfully",
+                    "success",
+                )
                 st.rerun()
             
             st.sidebar.markdown("---")
@@ -7923,8 +7965,10 @@ def dashboard():
                 for _k in ("_pending_remember_update", "_remember_username"):
                     st.session_state.pop(_k, None)
                 st.session_state["_remember_enabled"] = False
-                st.success("تم مسح بيانات الدخول المحفوظة!" if lang == 'ar' else "Saved login data cleared!")
-                time.sleep(1)
+                flash_toast(
+                    "تم مسح بيانات الدخول المحفوظة بنجاح" if lang == 'ar' else "Saved login data cleared successfully",
+                    "success",
+                )
                 st.rerun()
 
     # --- Background Notifications (Handled by Fragment) ---
@@ -9423,8 +9467,7 @@ def render_login_history_content():
                         )
                     except Exception:
                         pass
-                    show_toast(t("history_cleared", lang), "success")
-                    time.sleep(1)
+                    flash_toast(t("history_cleared", lang), "success")
                     st.rerun()
                 else:
                     show_toast(t("error", lang), "error")
@@ -10262,8 +10305,10 @@ def render_employee_reports_content():
                         )
                     except Exception:
                         pass
-                    show_toast("تم مسح سجل النشاط بنجاح" if is_ar else "Activity log cleared successfully", "success")
-                    time.sleep(1)
+                    flash_toast(
+                        "تم مسح سجل النشاط بنجاح" if is_ar else "Activity log cleared successfully",
+                        "success",
+                    )
                     st.rerun()
                 else:
                     show_toast(t("error", lang), "error")
@@ -10684,7 +10729,7 @@ def render_permissions_content():
                                 )
                             except Exception:
                                 pass
-                            st.session_state.permissions_success = "تم الحذف بنجاح" if lang == 'ar' else "User deleted successfully"
+                            st.session_state.permissions_success = "تم حذف المستخدم بنجاح" if lang == 'ar' else "User deleted successfully"
                             st.rerun()
                         else:
                             show_toast(f"{'خطأ' if lang == 'ar' else 'Error'}: {_perm_msg(message)}", "error")
@@ -11669,8 +11714,10 @@ def render_order_processing_content():
                                             )
                                         except Exception:
                                             pass
-                                        show_toast("✅ تم حذف الطلب بنجاح" if lang == 'ar' else "✅ Request deleted successfully", "success")
-                                        time.sleep(1)
+                                        flash_toast(
+                                            "تم حذف طلب العميل بنجاح" if lang == 'ar' else "Customer request deleted successfully",
+                                            "success",
+                                        )
                                         st.rerun()
                                     else:
                                         st.error("فشل الحذف" if lang == 'ar' else "Delete failed")
@@ -11780,6 +11827,10 @@ def render_order_processing_content():
                             except Exception:
                                 pass
                             st.session_state[follow_up_key] = ""
+                            flash_toast(
+                                "تم مسح الملاحظات بنجاح" if lang == 'ar' else "Notes cleared successfully",
+                                "success",
+                            )
                             st.rerun()
 
             # --- Workers ---
@@ -12592,6 +12643,10 @@ def render_bengali_supply_content():
                                             except Exception:
                                                 pass
                                             bm.delete_worker(w_uuid)
+                                            flash_toast(
+                                                "تم حذف العامل بنجاح" if lang == 'ar' else "Worker deleted successfully",
+                                                "success",
+                                            )
                                             st.rerun()
 
 
@@ -12648,6 +12703,10 @@ def render_bengali_supply_content():
                                         except Exception:
                                             pass
                                         bm.delete_supplier(s['id'])
+                                        flash_toast(
+                                            "تم حذف المورد بنجاح" if lang == 'ar' else "Supplier deleted successfully",
+                                            "success",
+                                        )
                                         st.rerun()
 
         with m_t3:
@@ -12723,6 +12782,10 @@ def render_bengali_supply_content():
                                         except Exception:
                                             pass
                                         bm.delete_employer(e['id'])
+                                        flash_toast(
+                                            "تم حذف صاحب العمل بنجاح" if lang == 'ar' else "Employer deleted successfully",
+                                            "success",
+                                        )
                                         st.rerun()
 
 

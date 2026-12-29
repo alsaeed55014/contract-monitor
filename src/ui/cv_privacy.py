@@ -20,6 +20,15 @@ except Exception:
     def track_current_action(*args, **kwargs):
         return None
 
+try:
+    from src.ui.flash_toast import flash_toast
+except Exception:
+    try:
+        from ui.flash_toast import flash_toast
+    except Exception:
+        def flash_toast(*args, **kwargs):
+            return None
+
 # python-docx (Word) support — optional, falls back gracefully
 try:
     from docx import Document as DocxDocument
@@ -768,6 +777,10 @@ def _render_background_uploader(is_ar: bool):
                     st.session_state.pop(k, None)
                 st.session_state.cv_bg_reset_uploader = True
                 _cv_bg_clear_persisted()
+                flash_toast(
+                    "تم حذف الخلفية بنجاح" if is_ar else "Background removed successfully",
+                    "success",
+                )
                 st.rerun()
 
     with bg_preview_col:
@@ -8813,6 +8826,10 @@ def render_cv_privacy_cleaner_content():
                     pass
                 _cv_clear_cv_state()
                 st.session_state.cv_reset_main_uploader = True
+                flash_toast(
+                    "تم مسح البيانات بنجاح" if is_ar else "Data cleared successfully",
+                    "success",
+                )
                 st.rerun()
 
             # Clean File Button
