@@ -5980,6 +5980,10 @@ def check_notifications():
     # Initialize session state
     if 'notifications' not in st.session_state: st.session_state.notifications = []
     if 'notif_triggered' not in st.session_state: st.session_state.notif_triggered = False
+    
+    # Ensure notification data exists (safety check)
+    if not st.session_state.get('notifications'):
+        st.session_state.notifications = []
 
     # Viewers must not see company/institution names or mobile numbers in notifications.
     _is_viewer = _is_viewer_role(st.session_state.get('user'))

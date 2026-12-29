@@ -713,6 +713,14 @@
       root.data = DATA;
       root.viewerMode = !!DATA.viewer;
       root.scope = str(DATA.scope).trim().toLowerCase();
+      // When scope changes, clear old notification data that no longer applies
+      if (root.previousScope && root.previousScope !== root.scope) {
+        try {
+          window.localStorage.removeItem(readKey());
+          window.localStorage.removeItem(clearedKey());
+        } catch (e) {}
+      }
+      root.previousScope = root.scope;
       refreshItems(root.bridgeMode);
     };
 
