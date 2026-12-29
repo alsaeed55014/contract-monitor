@@ -7,6 +7,7 @@ try:
     from src.core.notification_l10n import (
         build_customer_notification_texts,
         build_worker_notification_texts,
+        is_viewer_role,
         translate_notification_value,
     )
 except ImportError:
@@ -14,11 +15,23 @@ except ImportError:
         from core.notification_l10n import (
             build_customer_notification_texts,
             build_worker_notification_texts,
+            is_viewer_role,
             translate_notification_value,
         )
     except Exception:
         def translate_notification_value(v, default="---"):
             return str(v or default)
+
+        def is_viewer_role(role_or_user):
+            if isinstance(role_or_user, dict):
+                role = str(role_or_user.get("role", "") or "").strip().lower()
+                if role:
+                    return role == "viewer"
+                perms = role_or_user.get("permissions") or []
+                if isinstance(perms, (list, tuple, set)):
+                    return "all" not in {str(p).strip().lower() for p in perms}
+                return True
+            return str(role_or_user or "").strip().lower() != "admin"
 
         def build_worker_notification_texts(**kw):
             return {"title_en": "🆕 New Worker Registered", "body_en": ""}
@@ -36,6 +49,9 @@ def check_notifications():
     if 'notif_last_worker_count' not in st.session_state: st.session_state.notif_last_worker_count = None
     if 'notif_last_cust_count' not in st.session_state: st.session_state.notif_last_cust_count = None
     if 'notif_triggered' not in st.session_state: st.session_state.notif_triggered = False
+
+    # Viewers must not see company/institution names or mobile numbers in notifications.
+    is_viewer = is_viewer_role(st.session_state.get('user'))
 
     def find_col(df, keywords):
         cols = list(df.columns)
@@ -106,17 +122,24 @@ def check_notifications():
                 flag = get_flag(nat)
                 _w_en = build_worker_notification_texts(
                     name=name, nat=nat, job=job, loc="---", phone=phone,
-                    flag=flag, compact=True,
+                    flag=flag, compact=True, is_viewer=is_viewer,
+                )
+                ar_worker_msg = f"👤 {name} | {flag} الجنسية: {nat}\n"
+                en_worker_msg = (
+                    f"👤 {translate_notification_value(name)} | {flag} Nationality: {translate_notification_value(nat)}\n"
+                )
+                if not is_viewer:
+                    ar_worker_msg += f"📱 {phone}\n"
+                    en_worker_msg += f"📱 {translate_notification_value(phone)}\n"
+                ar_worker_msg += f"💼 {job} | ⚧ {gender}"
+                en_worker_msg += (
+                    f"💼 {translate_notification_value(job)} | ⚧ {translate_notification_value(gender)}"
                 )
                 st.session_state.notifications.append({
                     'title': "🆕 تسجيل عامل جديد",
-                    'msg': f"👤 {name} | {flag} الجنسية: {nat}\n📱 {phone}\n💼 {job} | ⚧ {gender}",
+                    'msg': ar_worker_msg,
                     'title_en': _w_en.get('title_en', '🆕 New Worker Registered'),
-                    'msg_en': (
-                        f"👤 {translate_notification_value(name)} | {flag} Nationality: {translate_notification_value(nat)}\n"
-                        f"📱 {translate_notification_value(phone)}\n"
-                        f"💼 {translate_notification_value(job)} | ⚧ {translate_notification_value(gender)}"
-                    ),
+                    'msg_en': en_worker_msg,
                     'time': datetime.now().strftime("%H:%M")
                 })
                 if st.session_state.get('lang', 'ar') == 'en':
@@ -156,20 +179,38 @@ def check_notifications():
                 flag = get_flag(nat)
                 _c_en = build_customer_notification_texts(
                     company=comp, phone=phone, nat=nat, loc=loc, salary=salary,
-                    flag=flag, compact=True,
+                    flag=flag, compact=True, is_viewer=is_viewer,
                 )
-                st.session_state.notifications.append({
-                    'title': "🔔 طلب عميل جديد",
-                    'msg': f"🏢 {comp} | 📱 {phone}\n💰 الراتب المتوقع: {salary} | {flag} الجنسية المطلوبة: {nat}\n📍 {loc}",
-                    'title_en': _c_en.get('title_en', '🔔 New Customer Request'),
-                    'msg_en': (
+                if is_viewer:
+                    ar_cust_msg = (
+                        f"💰 الراتب المتوقع: {salary} | {flag} الجنسية المطلوبة: {nat}\n"
+                        f"📍 {loc}"
+                    )
+                    en_cust_msg = (
+                        f"💰 Expected Salary: {translate_notification_value(salary)} | {flag} Required Nationality: {translate_notification_value(nat)}\n"
+                        f"📍 {translate_notification_value(loc)}"
+                    )
+                else:
+                    ar_cust_msg = (
+                        f"🏢 {comp} | 📱 {phone}\n"
+                        f"💰 الراتب المتوقع: {salary} | {flag} الجنسية المطلوبة: {nat}\n"
+                        f"📍 {loc}"
+                    )
+                    en_cust_msg = (
                         f"🏢 {translate_notification_value(comp)} | 📱 {translate_notification_value(phone)}\n"
                         f"💰 Expected Salary: {translate_notification_value(salary)} | {flag} Required Nationality: {translate_notification_value(nat)}\n"
                         f"📍 {translate_notification_value(loc)}"
-                    ),
+                    )
+                st.session_state.notifications.append({
+                    'title': "🔔 طلب عميل جديد",
+                    'msg': ar_cust_msg,
+                    'title_en': _c_en.get('title_en', '🔔 New Customer Request'),
+                    'msg_en': en_cust_msg,
                     'time': datetime.now().strftime("%H:%M")
                 })
-                if st.session_state.get('lang', 'ar') == 'en':
+                if is_viewer:
+                    st.toast("🔔 New request" if st.session_state.get('lang', 'ar') == 'en' else "🔔 طلب جديد", icon="☕")
+                elif st.session_state.get('lang', 'ar') == 'en':
                     st.toast(f"🔔 New request: {translate_notification_value(comp)}", icon="☕")
                 else:
                     st.toast(f"🔔 طلب جديد: {comp}", icon="☕")

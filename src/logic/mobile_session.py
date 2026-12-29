@@ -29,12 +29,14 @@ try:
     from src.core.notification_l10n import (
         build_customer_notification_texts,
         build_worker_notification_texts,
+        is_viewer_role,
         translate_notification_value,
     )
 except ImportError:
     from core.notification_l10n import (
         build_customer_notification_texts,
         build_worker_notification_texts,
+        is_viewer_role,
         translate_notification_value,
     )
 
@@ -354,7 +356,12 @@ def _saudi_time_hm() -> str:
     return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%H:%M")
 
 
-def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar") -> Dict[str, Any]:
+def build_notification_snapshot(
+    db_client,
+    tail_limit: int = 5,
+    lang: str = "ar",
+    role: Any = "admin",
+) -> Dict[str, Any]:
     """Build a compact JSON-serializable notification snapshot for Android devices.
 
     Each Android device compares row_index against its own saved watermark so every
@@ -365,8 +372,12 @@ def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar"
     Each worker/customer item carries both Arabic (title/body) and English
     (title_en/body_en) payloads so the Android app can render notifications in the
     currently selected UI language (``lang`` is also sent in the snapshot).
+
+    When ``role`` is ``viewer``, customer/company names and mobile numbers are
+    omitted from both Arabic and English payloads (used by the WebView bell too).
     """
     snapshot_lang = "en" if str(lang or "").strip().lower() == "en" else "ar"
+    viewer = is_viewer_role(role)
     snap_time = _saudi_time_hm()
     snapshot: Dict[str, Any] = {
         "worker_count": -1,
@@ -405,6 +416,7 @@ def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar"
                     phone=phone,
                     flag=flag,
                     compact=True,
+                    is_viewer=viewer,
                 )
                 sig = hashlib.md5(f"w|{row_num}|{name}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
                 snapshot["recent_workers"].append({
@@ -445,6 +457,7 @@ def build_notification_snapshot(db_client, tail_limit: int = 5, lang: str = "ar"
                     salary=salary,
                     flag=flag,
                     compact=True,
+                    is_viewer=viewer,
                 )
                 sig = hashlib.md5(f"c|{row_num}|{company}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
                 snapshot["recent_customers"].append({

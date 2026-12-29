@@ -50,6 +50,22 @@
     return 'x_' + (t + '|' + b + '|' + str(item && item.time)).slice(0, 120) + '_' + index;
   }
 
+  function redactViewerBody(text) {
+    var raw = str(text);
+    if (!raw) return '';
+    var lines = raw.split(/\r?\n/);
+    var kept = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var trimmed = line.replace(/^\s+|\s+$/g, '');
+      if (!trimmed) continue;
+      if (trimmed.indexOf('🏢') !== -1 || trimmed.indexOf('📱') !== -1) continue;
+      if (/^(?:الشركة|المؤسسة|اسم المنشأة|company|الجوال|رقم الجوال|الموبايل|mobile|phone)(?:\s|:|：|$)/i.test(trimmed)) continue;
+      kept.push(line);
+    }
+    return kept.join('\n').replace(/^\s+|\s+$/g, '');
+  }
+
   function normalizeItem(raw, index) {
     var item = raw && typeof raw === 'object' ? raw : {};
     var bodyAr = item.body;
@@ -60,8 +76,12 @@
     if (bodyEn === undefined || bodyEn === null) bodyEn = bodyAr;
     var titleAr = item.title || item.title_ar || '';
     var titleEn = item.title_en || titleAr;
-    return {
-      id: cleanId(item, index),
+    if (root.viewerMode) {
+      bodyAr = redactViewerBody(bodyAr);
+      bodyEn = redactViewerBody(bodyEn);
+    }
+    var normalized = {
+      id: str(item.id).trim(),
       title: str(titleAr),
       body: str(bodyAr),
       title_en: str(titleEn),
@@ -70,6 +90,8 @@
       type: str(item.type),
       read: !!item.read
     };
+    if (!normalized.id) normalized.id = cleanId(normalized, index);
+    return normalized;
   }
 
   function pickText(item, lang) {
@@ -171,6 +193,7 @@
 
     root.data = DATA;
     root.lang = lang;
+    root.viewerMode = !!DATA.viewer;
     root.labels = T;
     root.items = [];
     root.unreadCount = 0;
@@ -567,6 +590,7 @@
     root._applyData = function (newData) {
       DATA = newData && typeof newData === 'object' ? newData : {};
       root.data = DATA;
+      root.viewerMode = !!DATA.viewer;
       refreshItems(root.bridgeMode);
     };
 

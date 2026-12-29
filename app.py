@@ -74,6 +74,7 @@ try:
         build_customer_notification_texts as _build_customer_notif_texts,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
+        is_viewer_role as _is_viewer_role,
     )
     from src.ui.notification_bell import (
         bell_slot_html as _bell_slot_html,
@@ -120,6 +121,7 @@ except ImportError:
         build_customer_notification_texts as _build_customer_notif_texts,
         translate_notification_value as _translate_notif_value,
         contains_arabic as _contains_arabic,
+        is_viewer_role as _is_viewer_role,
     )
     from ui.notification_bell import (
         bell_slot_html as _bell_slot_html,
@@ -3208,6 +3210,7 @@ if query_params.get('bg_monitor') == '1':
                 _snap = _build_mobile_notif_snapshot(
                     st.session_state.db,
                     lang=st.session_state.get('lang', 'ar'),
+                    role=((_bg_user or {}).get('role', 'viewer') if isinstance(_bg_user, dict) else 'viewer'),
                 )
                 _snap_js = json.dumps(json.dumps(_snap, ensure_ascii=False))
                 _emit_android_bridge_js(
@@ -5835,6 +5838,16 @@ document.addEventListener('click', function() {
 """, height=0)
         st.session_state.audio_primed = True
 
+    # Viewer accounts must never see company names or mobile numbers in notifications.
+    _mon_user = st.session_state.get('user') or {}
+    _mon_is_viewer = _is_viewer_role(_mon_user)
+    _prev_notif_viewer_mode = st.session_state.get('_notif_viewer_mode')
+    if _prev_notif_viewer_mode is not None and _prev_notif_viewer_mode != _mon_is_viewer:
+        # Role changed mid-session: drop old notifications that may contain restricted fields.
+        st.session_state.notifications = []
+        st.session_state.pop('_last_mob_snapshot', None)
+    st.session_state['_notif_viewer_mode'] = _mon_is_viewer
+
     # 1. Run the check
     check_notifications()
 
@@ -5843,6 +5856,7 @@ document.addEventListener('click', function() {
         _mob_snap = _build_mobile_notif_snapshot(
             st.session_state.db,
             lang=st.session_state.get('lang', 'ar'),
+            role=(_mon_user.get('role', 'viewer') if isinstance(_mon_user, dict) else 'viewer'),
         )
         st.session_state['_last_mob_snapshot'] = _mob_snap
         _mob_snap_js = json.dumps(json.dumps(_mob_snap, ensure_ascii=False))
@@ -5856,7 +5870,7 @@ document.addEventListener('click', function() {
     # 1c. Keep the in-app bell widget in sync between fragment ticks (web/fallback data)
     try:
         _bell_snapshot_notifs = (
-            _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'))
+            _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'), viewer=_mon_is_viewer)
             if st.session_state.get('_is_mobile_app')
             else []
         )
@@ -5864,6 +5878,7 @@ document.addEventListener('click', function() {
             st.session_state.get('lang', 'ar'),
             [] if st.session_state.get('_is_mobile_app') else st.session_state.get('notifications', []),
             _bell_snapshot_notifs,
+            is_viewer=_mon_is_viewer,
         )
     except Exception:
         pass
@@ -5961,6 +5976,9 @@ def check_notifications():
     if 'notifications' not in st.session_state: st.session_state.notifications = []
     if 'notif_triggered' not in st.session_state: st.session_state.notif_triggered = False
 
+    # Viewers must not see company/institution names or mobile numbers in notifications.
+    _is_viewer = _is_viewer_role(st.session_state.get('user'))
+
     # Persistent storage file for counts
     NOTIF_STATE_FILE = os.path.join(BASE_DIR, "notification_state.json")
 
@@ -6042,6 +6060,7 @@ def check_notifications():
                     religion=religion,
                     flag=flag,
                     compact=False,
+                    is_viewer=_is_viewer,
                 )
 
                 notif_id = f"worker_{name}_{get_saudi_time().strftime('%H%M%S')}"
@@ -6098,9 +6117,11 @@ def check_notifications():
                     contract=contract,
                     flag=flag,
                     compact=False,
+                    is_viewer=_is_viewer,
                 )
 
-                notif_id = f"cust_{company}_{get_saudi_time().strftime('%H%M%S')}"
+                # Do not embed the restricted company name in the notification id for viewers.
+                notif_id = f"cust_{'viewer' if _is_viewer else company}_{get_saudi_time().strftime('%H%M%S')}"
                 # Avoid duplicate notifications
                 existing_ids = [n.get('id', '') for n in st.session_state.notifications]
                 if notif_id not in existing_ids:
@@ -7461,15 +7482,16 @@ def render_top_banner():
 
     # 4. Reliable in-app notification bell widget (Android WebView + web fallback)
     _bell_is_mobile_app = bool(st.session_state.get('_is_mobile_app'))
+    _bell_is_viewer = _is_viewer_role(user)
     _bell_session_notifs = (
         [] if _bell_is_mobile_app else (st.session_state.get('notifications', []) or [])
     )
     _bell_snapshot_notifs = (
-        _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'))
+        _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'), viewer=_bell_is_viewer)
         if _bell_is_mobile_app
         else []
     )
-    _render_notification_bell(lang, _bell_session_notifs, _bell_snapshot_notifs)
+    _render_notification_bell(lang, _bell_session_notifs, _bell_snapshot_notifs, is_viewer=_bell_is_viewer)
 
     st.markdown(f"""
     <div class="persistent-top-banner">

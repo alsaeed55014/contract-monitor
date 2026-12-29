@@ -896,6 +896,23 @@ def _en_raw(value: Any, default: str = "---") -> str:
     return translate_notification_value(value, default=default)
 
 
+def is_viewer_role(role_or_user: Any) -> bool:
+    """Return True when the given user/role should see viewer-restricted notifications.
+
+    Viewers must never receive customer/company names or mobile numbers in
+    notifications (web bell, mobile snapshot, native Android alerts).
+    """
+    if isinstance(role_or_user, dict):
+        role = str(role_or_user.get("role", "") or "").strip().lower()
+        if role:
+            return role == "viewer"
+        perms = role_or_user.get("permissions") or []
+        if isinstance(perms, (list, tuple, set)):
+            return "all" not in {str(p).strip().lower() for p in perms}
+        return True
+    return str(role_or_user or "").strip().lower() != "admin"
+
+
 def _gender_icon(value: Any) -> str:
     g = _normalize_ar(value)
     has_male = (
@@ -925,11 +942,13 @@ def build_worker_notification_texts(
     religion: Any = "---",
     flag: str = "🏁",
     compact: bool = False,
+    is_viewer: bool = False,
 ) -> Dict[str, str]:
     """Build worker notification title/body in Arabic and English.
 
     ``compact=True`` matches the shorter Android-snapshot layout; ``compact=False``
-    matches the detailed web notification panel layout.
+    matches the detailed web notification panel layout. When ``is_viewer`` is
+    true, the worker mobile number line is omitted entirely.
     """
     ar_name = _ar_raw(name)
     ar_nat = _ar_raw(nat)
@@ -959,7 +978,7 @@ def build_worker_notification_texts(
         if not _is_missing(loc):
             ar_lines.append(f"📍 المدينة: {ar_loc}")
             en_lines.append(f"📍 City: {en_loc}")
-        if not _is_missing(phone):
+        if not is_viewer and not _is_missing(phone):
             ar_lines.append(f"📱 الجوال: {ar_phone}")
             en_lines.append(f"📱 Phone: {en_phone}")
     else:
@@ -981,7 +1000,7 @@ def build_worker_notification_texts(
         if not _is_missing(religion):
             ar_lines.append(f"الديانة : {ar_religion} 🕌")
             en_lines.append(f"Religion: {en_religion} 🕌")
-        if not _is_missing(phone):
+        if not is_viewer and not _is_missing(phone):
             ar_lines.append(f"الجوال : {ar_phone} 📱")
             en_lines.append(f"Phone: {en_phone} 📱")
 
@@ -1005,8 +1024,13 @@ def build_customer_notification_texts(
     contract: Any = "---",
     flag: str = "🏁",
     compact: bool = False,
+    is_viewer: bool = False,
 ) -> Dict[str, str]:
-    """Build customer-request notification title/body in Arabic and English."""
+    """Build customer-request notification title/body in Arabic and English.
+
+    When ``is_viewer`` is true, both the company/institution name line and the
+    mobile number line are omitted entirely.
+    """
     ar_company = _ar_raw(company)
     ar_pic = _ar_raw(pic, default="")
     ar_phone = _ar_raw(phone, default="")
@@ -1030,30 +1054,32 @@ def build_customer_notification_texts(
 
     if compact:
         # Preserve original Android snapshot layout (company / nationality / location / salary / phone)
-        ar_lines = [
-            f"🏢 الشركة: {ar_company}",
-            f"{flag} الجنسية المطلوبة: {ar_nat}",
-        ]
-        en_lines = [
-            f"🏢 Company: {en_company}",
-            f"{flag} Required Nationality: {en_nat}",
-        ]
+        ar_lines = []
+        en_lines = []
+        if not is_viewer:
+            ar_lines.append(f"🏢 الشركة: {ar_company}")
+            en_lines.append(f"🏢 Company: {en_company}")
+        ar_lines.append(f"{flag} الجنسية المطلوبة: {ar_nat}")
+        en_lines.append(f"{flag} Required Nationality: {en_nat}")
         if not _is_missing(loc):
             ar_lines.append(f"📍 الموقع: {ar_loc}")
             en_lines.append(f"📍 Location: {en_loc}")
         if not _is_missing(salary):
             ar_lines.append(f"💰 الراتب: {ar_salary}")
             en_lines.append(f"💰 Salary: {en_salary}")
-        if not _is_missing(phone):
+        if not is_viewer and not _is_missing(phone):
             ar_lines.append(f"📱 الجوال: {ar_phone}")
             en_lines.append(f"📱 Phone: {en_phone}")
     else:
-        ar_lines = [f"الشركة : {ar_company} 🏢"]
-        en_lines = [f"Company: {en_company} 🏢"]
+        ar_lines = []
+        en_lines = []
+        if not is_viewer:
+            ar_lines.append(f"الشركة : {ar_company} 🏢")
+            en_lines.append(f"Company: {en_company} 🏢")
         if not _is_missing(pic):
             ar_lines.append(f"المسؤول : {ar_pic} 👤")
             en_lines.append(f"Contact Person: {en_pic} 👤")
-        if not _is_missing(phone):
+        if not is_viewer and not _is_missing(phone):
             ar_lines.append(f"الجوال : {ar_phone} 📱")
             en_lines.append(f"Phone: {en_phone} 📱")
         ar_lines.append(f"الفئة : {ar_category} {g_icon}")

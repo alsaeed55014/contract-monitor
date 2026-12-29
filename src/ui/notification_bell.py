@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, Iterable, List, Optional
 
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -52,7 +53,35 @@ def _strip_duplicate_title(title: str, body: str) -> str:
     return b
 
 
-def normalize_session_notifications(raw_items: Iterable[Any]) -> List[Dict[str, str]]:
+_VIEWER_HIDDEN_LINE_RE = re.compile(
+    r"^(?:الشركة|المؤسسة|اسم المنشأة|company|الجوال|رقم الجوال|الموبايل|mobile|phone)"
+    r"(?:\s|:|：|$)",
+    re.IGNORECASE,
+)
+
+
+def _redact_viewer_body(body: str) -> str:
+    """Remove company/institution and mobile-number lines for viewer accounts."""
+    text = _clean_text(body)
+    if not text:
+        return ""
+    kept: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "🏢" in stripped or "📱" in stripped:
+            continue
+        if _VIEWER_HIDDEN_LINE_RE.match(stripped):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def normalize_session_notifications(
+    raw_items: Iterable[Any],
+    viewer: bool = False,
+) -> List[Dict[str, str]]:
     """Normalize session_state.notifications entries into the widget schema."""
     out: List[Dict[str, str]] = []
     for item in raw_items or []:
@@ -70,28 +99,11 @@ def normalize_session_notifications(raw_items: Iterable[Any]) -> List[Dict[str, 
             body_en_raw = item.get("body_en")
         if body_en_raw is None:
             body_en_raw = body_ar_raw
-        out.append({
-            "id": _clean_text(item.get("id")),
-            "title": title_ar,
-            "body": _strip_duplicate_title(title_ar, body_ar_raw),
-            "title_en": title_en,
-            "body_en": _strip_duplicate_title(title_en, body_en_raw),
-            "time": _clean_text(item.get("time")),
-            "type": _clean_text(item.get("type")),
-        })
-    return out
-
-
-def normalize_snapshot_notifications(raw_items: Iterable[Any]) -> List[Dict[str, str]]:
-    """Normalize snapshot recent_workers / recent_customers entries."""
-    out: List[Dict[str, str]] = []
-    for item in raw_items or []:
-        if not isinstance(item, dict):
-            continue
-        title_ar = _clean_text(item.get("title"))
-        title_en = _clean_text(item.get("title_en")) or title_ar
-        body_ar = _clean_text(item.get("body"))
-        body_en = _clean_text(item.get("body_en")) or body_ar
+        body_ar = _strip_duplicate_title(title_ar, body_ar_raw)
+        body_en = _strip_duplicate_title(title_en, body_en_raw)
+        if viewer:
+            body_ar = _redact_viewer_body(body_ar)
+            body_en = _redact_viewer_body(body_en)
         out.append({
             "id": _clean_text(item.get("id")),
             "title": title_ar,
@@ -104,12 +116,43 @@ def normalize_snapshot_notifications(raw_items: Iterable[Any]) -> List[Dict[str,
     return out
 
 
-def notifications_from_snapshot(snapshot: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+def normalize_snapshot_notifications(
+    raw_items: Iterable[Any],
+    viewer: bool = False,
+) -> List[Dict[str, str]]:
+    """Normalize snapshot recent_workers / recent_customers entries."""
+    out: List[Dict[str, str]] = []
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            continue
+        title_ar = _clean_text(item.get("title"))
+        title_en = _clean_text(item.get("title_en")) or title_ar
+        body_ar = _clean_text(item.get("body"))
+        body_en = _clean_text(item.get("body_en")) or body_ar
+        if viewer:
+            body_ar = _redact_viewer_body(body_ar)
+            body_en = _redact_viewer_body(body_en)
+        out.append({
+            "id": _clean_text(item.get("id")),
+            "title": title_ar,
+            "body": body_ar,
+            "title_en": title_en,
+            "body_en": body_en,
+            "time": _clean_text(item.get("time")),
+            "type": _clean_text(item.get("type")),
+        })
+    return out
+
+
+def notifications_from_snapshot(
+    snapshot: Optional[Dict[str, Any]],
+    viewer: bool = False,
+) -> List[Dict[str, str]]:
     """Build newest-first fallback list from a mobile notification snapshot."""
     if not isinstance(snapshot, dict):
         return []
-    workers = normalize_snapshot_notifications(snapshot.get("recent_workers") or [])
-    customers = normalize_snapshot_notifications(snapshot.get("recent_customers") or [])
+    workers = normalize_snapshot_notifications(snapshot.get("recent_workers") or [], viewer=viewer)
+    customers = normalize_snapshot_notifications(snapshot.get("recent_customers") or [], viewer=viewer)
     return list(reversed(workers)) + list(reversed(customers))
 
 
@@ -117,11 +160,13 @@ def build_bell_payload(
     lang: str,
     session_notifications: Optional[Iterable[Any]] = None,
     snapshot_notifications: Optional[Iterable[Any]] = None,
+    is_viewer: bool = False,
 ) -> Dict[str, Any]:
     return {
         "lang": "en" if str(lang or "").strip().lower() == "en" else "ar",
-        "session": normalize_session_notifications(session_notifications or []),
-        "recent": normalize_snapshot_notifications(snapshot_notifications or []),
+        "viewer": bool(is_viewer),
+        "session": normalize_session_notifications(session_notifications or [], viewer=is_viewer),
+        "recent": normalize_snapshot_notifications(snapshot_notifications or [], viewer=is_viewer),
     }
 
 
@@ -140,11 +185,12 @@ def render_notification_bell(
     lang: str,
     session_notifications: Optional[Iterable[Any]] = None,
     snapshot_notifications: Optional[Iterable[Any]] = None,
+    is_viewer: bool = False,
 ) -> None:
     """Inject the bell CSS + JS controller once per top-banner render."""
     import streamlit as st
 
-    payload = build_bell_payload(lang, session_notifications, snapshot_notifications)
+    payload = build_bell_payload(lang, session_notifications, snapshot_notifications, is_viewer=is_viewer)
     css = _read_asset(_CSS_PATH)
     js = _read_asset(_JS_PATH)
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
@@ -159,11 +205,12 @@ def emit_notification_bell_update(
     lang: str,
     session_notifications: Optional[Iterable[Any]] = None,
     snapshot_notifications: Optional[Iterable[Any]] = None,
+    is_viewer: bool = False,
 ) -> None:
     """Push fresh fallback data to an already-mounted bell (every monitor tick)."""
     import streamlit as st
 
-    payload = build_bell_payload(lang, session_notifications, snapshot_notifications)
+    payload = build_bell_payload(lang, session_notifications, snapshot_notifications, is_viewer=is_viewer)
     st.html(
         "<script>(function(){try{var b=window.PLSBell;"
         f"if(b&&typeof b.setData==='function'){{b.setData({_json_for_script(payload)});}}"
