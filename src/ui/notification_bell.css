@@ -383,6 +383,10 @@
     letter-spacing: 0.3px;
 }
 
+.pls-notif-wa-choice-label {
+    line-height: 1.35;
+}
+
 .pls-notif-item {
     cursor: pointer;
 }

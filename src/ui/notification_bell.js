@@ -232,6 +232,57 @@
     return digits;
   }
 
+  function getInstalledWhatsAppApps() {
+    var br = window.AndroidBridge;
+    if (
+      !br
+      || typeof br.getInstalledWhatsAppJson !== 'function'
+      || typeof br.sendSingleWhatsApp !== 'function'
+    ) return [];
+    var raw = null;
+    try {
+      raw = br.getInstalledWhatsAppJson();
+    } catch (e) {
+      return [];
+    }
+    var list = raw;
+    if (typeof list === 'string') {
+      try { list = JSON.parse(list || '[]'); } catch (e2) { return []; }
+    }
+    if (!Array.isArray(list)) return [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var app = list[i];
+      if (!app || typeof app !== 'object') continue;
+      var pkg = str(app.pkg || app.package || '').trim();
+      if (!pkg) continue;
+      var duplicate = false;
+      for (var j = 0; j < out.length; j++) {
+        if (out[j].pkg === pkg) { duplicate = true; break; }
+      }
+      if (duplicate) continue;
+      out.push({
+        pkg: pkg,
+        code: str(app.code).trim().toLowerCase(),
+        labelAr: str(app.label_ar || app.labelAr).trim(),
+        labelEn: str(app.label_en || app.labelEn).trim()
+      });
+    }
+    return out;
+  }
+
+  function whatsAppAppDisplayLabel(app, lang) {
+    var isBusiness = app.code === 'w4b' || app.pkg === 'com.whatsapp.w4b';
+    if (lang === 'en') {
+      if (app.labelEn) return app.labelEn;
+      if (app.labelAr) return app.labelAr;
+      return isBusiness ? 'WhatsApp Business' : 'WhatsApp';
+    }
+    if (app.labelAr) return app.labelAr;
+    if (app.labelEn) return app.labelEn;
+    return isBusiness ? 'واتساب للأعمال (WhatsApp Business)' : 'واتساب العادي (WhatsApp)';
+  }
+
   function cleanId(item, index) {
     var id = str(item && item.id).trim();
     if (id) return id;
@@ -394,6 +445,7 @@
       callPhone: isEn ? '📞 Call' : '📞 اتصال',
       whatsappPhone: isEn ? '💬 WhatsApp' : '💬 واتساب',
       whatsappChooser: isEn ? 'Choose a WhatsApp number' : 'اختر رقم واتساب',
+      whatsappAppChooser: isEn ? 'Choose the right WhatsApp app' : 'اختر الواتساب المناسب',
       phoneCopied: isEn ? 'Phone number copied' : 'تم نسخ رقم الجوال',
       phoneCopyFailed: isEn ? 'Could not copy phone number' : 'تعذّر نسخ رقم الجوال'
     };
@@ -662,6 +714,77 @@
             }
             (function (phonesForCard, box, waBtn, copyBtn, callBtn) {
               var waChooser = null;
+
+              function closeChooser() {
+                if (waChooser && waChooser.parentNode) {
+                  waChooser.parentNode.removeChild(waChooser);
+                }
+                waChooser = null;
+                waBtn.setAttribute('aria-expanded', 'false');
+              }
+
+              function showChooser(title, entries, choiceClass, labelClass, onPick) {
+                var chooser = makeEl('div', 'pls-notif-wa-choices');
+                chooser.setAttribute('role', 'group');
+                chooser.setAttribute('aria-label', title);
+                chooser.appendChild(makeEl('div', 'pls-notif-wa-choices-title', title));
+                for (var ci = 0; ci < entries.length; ci++) {
+                  (function (entry) {
+                    var btnClass = 'pls-notif-wa-choice' + (choiceClass ? ' ' + choiceClass : '');
+                    var choiceBtn = makeEl('button', btnClass);
+                    choiceBtn.type = 'button';
+                    choiceBtn.title = entry.title || title;
+                    choiceBtn.setAttribute('aria-label', entry.title || title);
+                    if (entry.pkg) choiceBtn.dataset.pkg = entry.pkg;
+                    choiceBtn.appendChild(makeEl('span', 'pls-notif-wa-choice-icon', entry.icon || '💬'));
+                    var labelEl = makeEl('span', labelClass, entry.text);
+                    if (labelClass === 'pls-notif-wa-choice-number') {
+                      labelEl.setAttribute('dir', 'ltr');
+                    }
+                    choiceBtn.appendChild(labelEl);
+                    choiceBtn.addEventListener('click', function (choiceEv) {
+                      choiceEv.preventDefault();
+                      choiceEv.stopPropagation();
+                      onPick(entry.value);
+                    });
+                    chooser.appendChild(choiceBtn);
+                  })(entries[ci]);
+                }
+                box.appendChild(chooser);
+                waChooser = chooser;
+                waBtn.setAttribute('aria-expanded', 'true');
+              }
+
+              function openWithAppChoice(phoneNumber) {
+                var apps = getInstalledWhatsAppApps();
+                if (apps.length <= 1) {
+                  openWhatsAppNumber(phoneNumber);
+                  return;
+                }
+                var appEntries = [];
+                for (var ai = 0; ai < apps.length; ai++) {
+                  var appInfo = apps[ai];
+                  var appLabel = whatsAppAppDisplayLabel(appInfo, lang);
+                  appEntries.push({
+                    value: appInfo.pkg,
+                    pkg: appInfo.pkg,
+                    icon: (appInfo.code === 'w4b' || appInfo.pkg === 'com.whatsapp.w4b') ? '💼' : '💬',
+                    text: appLabel,
+                    title: T.whatsappAppChooser + ' - ' + appLabel
+                  });
+                }
+                showChooser(
+                  T.whatsappAppChooser,
+                  appEntries,
+                  'pls-notif-wa-app-choice',
+                  'pls-notif-wa-choice-label',
+                  function (chosenPkg) {
+                    openWhatsAppNumber(phoneNumber, chosenPkg);
+                    closeChooser();
+                  }
+                );
+              }
+
               copyBtn.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
@@ -675,46 +798,33 @@
               waBtn.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
-                if (phonesForCard.length <= 1) {
-                  openWhatsAppNumber(phonesForCard[0]);
-                  return;
-                }
                 if (waChooser && waChooser.parentNode) {
-                  waChooser.parentNode.removeChild(waChooser);
-                  waChooser = null;
-                  waBtn.setAttribute('aria-expanded', 'false');
+                  closeChooser();
                   return;
                 }
-                var chooser = makeEl('div', 'pls-notif-wa-choices');
-                chooser.setAttribute('role', 'group');
-                chooser.setAttribute('aria-label', T.whatsappChooser);
-                chooser.appendChild(makeEl('div', 'pls-notif-wa-choices-title', T.whatsappChooser));
-                for (var ci = 0; ci < phonesForCard.length; ci++) {
-                  (function (choicePhone) {
-                    var choiceBtn = makeEl('button', 'pls-notif-wa-choice');
-                    choiceBtn.type = 'button';
-                    choiceBtn.title = T.whatsappPhone + ' ' + choicePhone;
-                    choiceBtn.setAttribute('aria-label', T.whatsappPhone + ' ' + choicePhone);
-                    choiceBtn.appendChild(makeEl('span', 'pls-notif-wa-choice-icon', '💬'));
-                    var choiceNum = makeEl('span', 'pls-notif-wa-choice-number', choicePhone);
-                    choiceNum.setAttribute('dir', 'ltr');
-                    choiceBtn.appendChild(choiceNum);
-                    choiceBtn.addEventListener('click', function (choiceEv) {
-                      choiceEv.preventDefault();
-                      choiceEv.stopPropagation();
-                      openWhatsAppNumber(choicePhone);
-                      if (waChooser && waChooser.parentNode) {
-                        waChooser.parentNode.removeChild(waChooser);
-                      }
-                      waChooser = null;
-                      waBtn.setAttribute('aria-expanded', 'false');
+                if (phonesForCard.length > 1) {
+                  var numberEntries = [];
+                  for (var ni = 0; ni < phonesForCard.length; ni++) {
+                    numberEntries.push({
+                      value: phonesForCard[ni],
+                      icon: '💬',
+                      text: phonesForCard[ni],
+                      title: T.whatsappPhone + ' ' + phonesForCard[ni]
                     });
-                    chooser.appendChild(choiceBtn);
-                  })(phonesForCard[ci]);
+                  }
+                  showChooser(
+                    T.whatsappChooser,
+                    numberEntries,
+                    '',
+                    'pls-notif-wa-choice-number',
+                    function (chosenPhone) {
+                      closeChooser();
+                      openWithAppChoice(chosenPhone);
+                    }
+                  );
+                  return;
                 }
-                box.appendChild(chooser);
-                waChooser = chooser;
-                waBtn.setAttribute('aria-expanded', 'true');
+                openWithAppChoice(phonesForCard[0]);
               });
             })(phoneList, phoneBox, waPhoneBtn, copyPhoneBtn, callPhoneBtn);
             phoneActions.appendChild(copyPhoneBtn);
@@ -1044,13 +1154,13 @@
       }
     }
 
-    function openWhatsAppNumber(phone) {
+    function openWhatsAppNumber(phone, pkgOverride) {
       var digits = normalizeWhatsAppPhone(phone);
       if (!digits) return;
       var br = window.AndroidBridge;
       if (br && typeof br.sendSingleWhatsApp === 'function') {
         try {
-          br.sendSingleWhatsApp(digits, '', '');
+          br.sendSingleWhatsApp(digits, '', pkgOverride || '');
           return;
         } catch (e) {}
       }
