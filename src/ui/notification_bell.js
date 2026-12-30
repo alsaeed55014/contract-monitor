@@ -95,13 +95,14 @@
     return !root.viewerMode || getItemType(item) === 'worker';
   }
 
-  function cleanPhoneNumber(raw) {
+  function cleanPhoneNumbers(raw) {
     var text = normalizeDigits(raw);
-    if (!text.replace(/^\s+|\s+$/g, '')) return '';
+    if (!text.replace(/^\s+|\s+$/g, '')) return [];
     // Spreadsheet cells sometimes expose numeric mobile values as "050... .0".
     text = text.replace(/(\d)\.0(?!\d)/g, '$1');
     var re = /(?:\+|00)?\d(?:[\s().\-]{0,2}\d){6,14}(?!\d)/g;
     var dateRe = /^\d{4}[-\/.]\d{1,2}[-\/.]\d{1,2}$|^\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4}$/;
+    var out = [];
     var match;
     while ((match = re.exec(text))) {
       var token = match[0].replace(/^\s+|\s+$/g, '');
@@ -112,58 +113,112 @@
       if (token.charAt(0) === '+' || digits.indexOf('00') === 0) {
         var rest = digits.indexOf('00') === 0 ? digits.slice(2) : digits;
         if (rest.length < 7 || rest.length > 15) continue;
-        return '+' + rest;
+        out.push('+' + rest);
+        continue;
       }
       if (digits.length > 15) continue;
       // Leading zero lost by a numeric spreadsheet cell (Saudi 5XXXXXXXX).
-      if (digits.length === 9 && digits.charAt(0) === '5') return '0' + digits;
-      return digits;
+      if (digits.length === 9 && digits.charAt(0) === '5') {
+        out.push('0' + digits);
+        continue;
+      }
+      out.push(digits);
     }
-    return '';
+    return out;
   }
 
-  function strictMobileFromText(text) {
+  function cleanPhoneNumber(raw) {
+    var list = cleanPhoneNumbers(raw);
+    return list.length ? list[0] : '';
+  }
+
+  function strictMobilesFromText(text) {
     var normalized = normalizeDigits(text);
-    if (!normalized) return '';
+    if (!normalized) return [];
     var re = /(?:^|[^\d+])((?:\+|00)?966[\s\-]?5|05)[\s\-]?\d(?:[\s\-]?\d){7}(?!\d)/g;
+    var out = [];
     var match;
     while ((match = re.exec(normalized))) {
       var phone = cleanPhoneNumber(match[0]);
-      if (phone) return phone;
+      if (phone) out.push(phone);
     }
-    return '';
+    return out;
   }
 
-  function extractPhoneFromItem(item, bodyAr, bodyEn, details) {
-    if (!viewerAllowsPhone(item)) return '';
-    var explicit = cleanPhoneNumber(item && item.phone);
-    if (explicit) return explicit;
+  function strictMobileFromText(text) {
+    var list = strictMobilesFromText(text);
+    return list.length ? list[0] : '';
+  }
+
+  function extractPhonesFromItem(item, bodyAr, bodyEn, details) {
+    if (!viewerAllowsPhone(item)) return [];
+    var out = [];
+    var seen = {};
+    function add(phone) {
+      var value = cleanPhoneNumber(phone) || str(phone).replace(/^\s+|\s+$/g, '');
+      if (!value) return;
+      var key = normalizeWhatsAppPhone(value) || value;
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      out.push(value);
+    }
+    function addCandidates(raw) {
+      var list = cleanPhoneNumbers(raw);
+      for (var i = 0; i < list.length; i++) add(list[i]);
+    }
+    function addStrict(raw) {
+      var list = strictMobilesFromText(raw);
+      for (var i = 0; i < list.length; i++) add(list[i]);
+    }
+
+    // 1) Explicit phone field(s) — may itself contain more than one number.
+    var rawPhones = item && item.phones;
+    if (Array.isArray(rawPhones)) {
+      for (var pi = 0; pi < rawPhones.length; pi++) addCandidates(rawPhones[pi]);
+    } else if (rawPhones) {
+      addCandidates(rawPhones);
+    }
+    addCandidates(item && item.phone);
+
+    // 2) Explicitly labeled lines (or lines marked with 📱) in bodies/titles.
     var texts = [str(bodyAr), str(bodyEn)];
-    var t, lines, line, phone;
+    var t, lines, line, li;
     for (t = 0; t < texts.length; t++) {
       lines = texts[t].split(/\r?\n/);
-      for (var li = 0; li < lines.length; li++) {
+      for (li = 0; li < lines.length; li++) {
         line = lines[li];
         if (!line) continue;
         if (line.indexOf('📱') !== -1 || hasPhoneLabel(line)) {
-          phone = strictMobileFromText(line) || cleanPhoneNumber(line);
-          if (phone) return phone;
+          addStrict(line);
+          addCandidates(line);
         }
       }
     }
+
+    // 3) Detail cells whose label is a phone/mobile/WhatsApp field.
     var cells = asArray(details);
-    for (var d = 0; d < cells.length; d++) {
+    var d;
+    for (d = 0; d < cells.length; d++) {
       var cell = cells[d] || {};
       if (hasPhoneLabel(cell.label) || hasPhoneLabel(cell.label_en)) {
-        phone = cleanPhoneNumber(cell.value) || cleanPhoneNumber(cell.value_en);
-        if (phone) return phone;
+        addCandidates(cell.value);
+        addCandidates(cell.value_en);
       }
     }
-    for (t = 0; t < texts.length; t++) {
-      phone = strictMobileFromText(texts[t]);
-      if (phone) return phone;
+
+    // 4) Conservative fallbacks for recognizable mobiles in unlabeled values.
+    for (t = 0; t < texts.length; t++) addStrict(texts[t]);
+    for (d = 0; d < cells.length; d++) {
+      var c2 = cells[d] || {};
+      addStrict(c2.value);
+      addStrict(c2.value_en);
     }
-    return '';
+    return out;
+  }
+
+  function extractPhoneFromItem(item, bodyAr, bodyEn, details) {
+    var list = extractPhonesFromItem(item, bodyAr, bodyEn, details);
+    return list.length ? list[0] : '';
   }
 
   function normalizeWhatsAppPhone(phone) {
@@ -197,7 +252,7 @@
       if (trimmed.indexOf('🏢') !== -1) continue;
       if (!allowPhone && (
         trimmed.indexOf('📱') !== -1
-        || /^(?:الجوال|جوال|رقم الجوال|الموبايل|موبايل|الموبيل|هاتف|رقم الهاتف|phone|mobile|telephone|whatsapp|contact\s*number|\btel\b|\bcell\b)(?:\s|:|：|$)/i.test(trimmed)
+        || /^(?:الجوال|جوال|رقم الجوال|الموبايل|موبايل|الموبيل|هاتف|الهاتف|رقم الهاتف|تليفون|التليفون|تلفون|التلفون|واتساب|الواتساب|رقم الواتساب|phone|mobile|telephone|whatsapp|contact\s*number|\btel\b|\bcell\b)(?:\s|:|：|$)/i.test(trimmed)
       )) continue;
       if (/^(?:الشركة|المؤسسة|اسم المنشأة|company|institution|employer|establishment)(?:\s|:|：|$)/i.test(trimmed)) continue;
       kept.push(line);
@@ -276,6 +331,9 @@
       bodyEn = redactViewerBody(bodyEn, allowViewerPhone);
     }
     var details = normalizeDetails(item.details, allowViewerPhone);
+    var phones = viewerAllowsPhone(item)
+      ? extractPhonesFromItem(item, bodyAr, bodyEn, details)
+      : [];
     var normalized = {
       id: str(item.id).trim(),
       title: str(titleAr),
@@ -286,7 +344,8 @@
       type: str(item.type),
       read: !!item.read,
       details: details,
-      phone: viewerAllowsPhone(item) ? extractPhoneFromItem(item, bodyAr, bodyEn, details) : ''
+      phone: phones.length ? phones[0] : '',
+      phones: phones
     };
     if (!normalized.id) normalized.id = cleanId(normalized, index);
     return normalized;
@@ -334,6 +393,7 @@
       copyPhone: isEn ? '📋 Copy Number' : '📋 نسخ الرقم',
       callPhone: isEn ? '📞 Call' : '📞 اتصال',
       whatsappPhone: isEn ? '💬 WhatsApp' : '💬 واتساب',
+      whatsappChooser: isEn ? 'Choose a WhatsApp number' : 'اختر رقم واتساب',
       phoneCopied: isEn ? 'Phone number copied' : 'تم نسخ رقم الجوال',
       phoneCopyFailed: isEn ? 'Could not copy phone number' : 'تعذّر نسخ رقم الجوال'
     };
@@ -555,45 +615,108 @@
           if (texts.body) {
             card.appendChild(makeEl('div', 'pls-notif-item-body', texts.body));
           }
-          // Extracted mobile number (when present in the notification details/body).
+          // Extracted mobile number(s) (when present in the notification details/body).
           // Viewers see worker numbers only; customer numbers stay hidden.
-          if (it.phone && viewerAllowsPhone(it)) {
+          var phoneList = [];
+          if (viewerAllowsPhone(it)) {
+            var sourcePhones = Array.isArray(it.phones) ? it.phones : [];
+            for (var sp = 0; sp < sourcePhones.length; sp++) {
+              var spVal = cleanPhoneNumber(sourcePhones[sp]) || str(sourcePhones[sp]);
+              if (spVal) phoneList.push(spVal);
+            }
+            if (!phoneList.length && it.phone) {
+              var singlePhone = cleanPhoneNumber(it.phone) || str(it.phone);
+              if (singlePhone) phoneList.push(singlePhone);
+            }
+          }
+          if (phoneList.length) {
+            var primaryPhone = phoneList[0];
             var phoneBox = makeEl('div', 'pls-notif-phone');
-            phoneBox.dataset.phone = it.phone;
+            phoneBox.dataset.phone = primaryPhone;
             phoneBox.appendChild(makeEl('span', 'pls-notif-phone-icon', '📱'));
-            var phoneNum = makeEl('span', 'pls-notif-phone-number', it.phone);
+            var phoneNum = makeEl('span', 'pls-notif-phone-number', primaryPhone);
             phoneNum.setAttribute('dir', 'ltr');
             phoneBox.appendChild(phoneNum);
             var phoneActions = makeEl('div', 'pls-notif-phone-actions');
             var copyPhoneBtn = makeEl('button', 'pls-notif-phone-btn pls-notif-phone-copy', T.copyPhone);
             copyPhoneBtn.type = 'button';
             copyPhoneBtn.title = T.copyPhone;
-            copyPhoneBtn.setAttribute('aria-label', T.copyPhone + ' ' + it.phone);
+            copyPhoneBtn.setAttribute('aria-label', T.copyPhone + ' ' + primaryPhone);
             var callPhoneBtn = makeEl('button', 'pls-notif-phone-btn pls-notif-phone-call', T.callPhone);
             callPhoneBtn.type = 'button';
             callPhoneBtn.title = T.callPhone;
-            callPhoneBtn.setAttribute('aria-label', T.callPhone + ' ' + it.phone);
-            var waPhoneBtn = makeEl('button', 'pls-notif-phone-btn pls-notif-phone-wa', T.whatsappPhone);
+            callPhoneBtn.setAttribute('aria-label', T.callPhone + ' ' + primaryPhone);
+            var waPhoneBtn = makeEl(
+              'button',
+              'pls-notif-phone-btn pls-notif-phone-wa',
+              T.whatsappPhone + (phoneList.length > 1 ? ' ▾' : '')
+            );
             waPhoneBtn.type = 'button';
-            waPhoneBtn.title = T.whatsappPhone;
-            waPhoneBtn.setAttribute('aria-label', T.whatsappPhone + ' ' + it.phone);
-            (function (phoneNumber) {
-              copyPhoneBtn.addEventListener('click', function (ev) {
+            waPhoneBtn.title = phoneList.length > 1 ? T.whatsappChooser : T.whatsappPhone;
+            waPhoneBtn.setAttribute('aria-label', phoneList.length > 1
+              ? T.whatsappChooser
+              : (T.whatsappPhone + ' ' + primaryPhone));
+            if (phoneList.length > 1) {
+              waPhoneBtn.setAttribute('aria-expanded', 'false');
+              waPhoneBtn.setAttribute('aria-haspopup', 'true');
+            }
+            (function (phonesForCard, box, waBtn, copyBtn, callBtn) {
+              var waChooser = null;
+              copyBtn.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
-                copyPhoneNumber(phoneNumber);
+                copyPhoneNumber(phonesForCard[0]);
               });
-              callPhoneBtn.addEventListener('click', function (ev) {
+              callBtn.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
-                dialPhoneNumber(phoneNumber);
+                dialPhoneNumber(phonesForCard[0]);
               });
-              waPhoneBtn.addEventListener('click', function (ev) {
+              waBtn.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
-                openWhatsAppNumber(phoneNumber);
+                if (phonesForCard.length <= 1) {
+                  openWhatsAppNumber(phonesForCard[0]);
+                  return;
+                }
+                if (waChooser && waChooser.parentNode) {
+                  waChooser.parentNode.removeChild(waChooser);
+                  waChooser = null;
+                  waBtn.setAttribute('aria-expanded', 'false');
+                  return;
+                }
+                var chooser = makeEl('div', 'pls-notif-wa-choices');
+                chooser.setAttribute('role', 'group');
+                chooser.setAttribute('aria-label', T.whatsappChooser);
+                chooser.appendChild(makeEl('div', 'pls-notif-wa-choices-title', T.whatsappChooser));
+                for (var ci = 0; ci < phonesForCard.length; ci++) {
+                  (function (choicePhone) {
+                    var choiceBtn = makeEl('button', 'pls-notif-wa-choice');
+                    choiceBtn.type = 'button';
+                    choiceBtn.title = T.whatsappPhone + ' ' + choicePhone;
+                    choiceBtn.setAttribute('aria-label', T.whatsappPhone + ' ' + choicePhone);
+                    choiceBtn.appendChild(makeEl('span', 'pls-notif-wa-choice-icon', '💬'));
+                    var choiceNum = makeEl('span', 'pls-notif-wa-choice-number', choicePhone);
+                    choiceNum.setAttribute('dir', 'ltr');
+                    choiceBtn.appendChild(choiceNum);
+                    choiceBtn.addEventListener('click', function (choiceEv) {
+                      choiceEv.preventDefault();
+                      choiceEv.stopPropagation();
+                      openWhatsAppNumber(choicePhone);
+                      if (waChooser && waChooser.parentNode) {
+                        waChooser.parentNode.removeChild(waChooser);
+                      }
+                      waChooser = null;
+                      waBtn.setAttribute('aria-expanded', 'false');
+                    });
+                    chooser.appendChild(choiceBtn);
+                  })(phonesForCard[ci]);
+                }
+                box.appendChild(chooser);
+                waChooser = chooser;
+                waBtn.setAttribute('aria-expanded', 'true');
               });
-            })(it.phone);
+            })(phoneList, phoneBox, waPhoneBtn, copyPhoneBtn, callPhoneBtn);
             phoneActions.appendChild(copyPhoneBtn);
             phoneActions.appendChild(callPhoneBtn);
             phoneActions.appendChild(waPhoneBtn);
@@ -748,14 +871,15 @@
             if ((!nativeItem.details || !nativeItem.details.length) && fromPayload && fromPayload.length) {
               nativeItem.details = normalizeDetails(fromPayload, viewerAllowsPhone(nativeItem));
             }
-            nativeItem.phone = viewerAllowsPhone(nativeItem)
-              ? extractPhoneFromItem(
+            nativeItem.phones = viewerAllowsPhone(nativeItem)
+              ? extractPhonesFromItem(
                   nativeItem,
                   nativeItem.body,
                   nativeItem.body_en,
                   nativeItem.details
                 )
-              : '';
+              : [];
+            nativeItem.phone = nativeItem.phones.length ? nativeItem.phones[0] : '';
             nativeIds[nativeItem.id] = true;
             nativeItems.push(nativeItem);
           }

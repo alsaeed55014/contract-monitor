@@ -33,7 +33,7 @@ try:
         is_viewer_role,
         translate_notification_value,
     )
-    from src.core.phone_extract import extract_phone_from_item
+    from src.core.phone_extract import extract_phones_from_item
 except ImportError:
     from core.notification_l10n import (
         build_customer_notification_texts,
@@ -42,7 +42,7 @@ except ImportError:
         is_viewer_role,
         translate_notification_value,
     )
-    from core.phone_extract import extract_phone_from_item
+    from core.phone_extract import extract_phones_from_item
 
 _MOBILE_SECRET_DEFAULT = "alsaeed_philippine_labor_supply_mobile_auth_v1_2026"
 _CLOUD_USERS_LOCK = threading.Lock()
@@ -436,14 +436,15 @@ def build_notification_snapshot(
                     "time": snap_time,
                     "details": details,
                 }
-                phone_value = extract_phone_from_item({
+                phone_values = extract_phones_from_item({
                     "phone": phone,
                     "body": texts["body_ar"],
                     "body_en": texts["body_en"],
                     "details": details,
                 })
-                if phone_value:
-                    item_payload["phone"] = phone_value
+                if phone_values:
+                    item_payload["phone"] = phone_values[0]
+                    item_payload["phones"] = phone_values
                 snapshot["recent_workers"].append(item_payload)
     except Exception as e:
         print(f"[MOBILE_NOTIF] workers snapshot failed: {e}")
@@ -489,14 +490,15 @@ def build_notification_snapshot(
                     "details": details,
                 }
                 if not viewer:
-                    phone_value = extract_phone_from_item({
+                    phone_values = extract_phones_from_item({
                         "phone": phone,
                         "body": texts["body_ar"],
                         "body_en": texts["body_en"],
                         "details": details,
                     })
-                    if phone_value:
-                        item_payload["phone"] = phone_value
+                    if phone_values:
+                        item_payload["phone"] = phone_values[0]
+                        item_payload["phones"] = phone_values
                 snapshot["recent_customers"].append(item_payload)
     except Exception as e:
         print(f"[MOBILE_NOTIF] customers snapshot failed: {e}")

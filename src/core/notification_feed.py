@@ -35,14 +35,14 @@ try:
         build_row_details,
         build_worker_notification_texts,
     )
-    from src.core.phone_extract import extract_phone_from_item
+    from src.core.phone_extract import extract_phones_from_item
 except ImportError:
     from core.notification_l10n import (
         build_customer_notification_texts,
         build_row_details,
         build_worker_notification_texts,
     )
-    from core.phone_extract import extract_phone_from_item
+    from core.phone_extract import extract_phones_from_item
 
 FEED_VERSION = 2
 MAX_FEED_ITEMS = 100
@@ -138,14 +138,15 @@ def build_worker_feed_item(
         "created_ts": int(created_ts),
         "details": details,
     }
-    phone_value = extract_phone_from_item({
+    phone_values = extract_phones_from_item({
         "phone": phone,
         "body": texts["body_ar"],
         "body_en": texts["body_en"],
         "details": details,
     })
-    if phone_value:
-        item["phone"] = phone_value
+    if phone_values:
+        item["phone"] = phone_values[0]
+        item["phones"] = phone_values
     return item
 
 
@@ -205,14 +206,15 @@ def build_customer_feed_item(
         "created_ts": int(created_ts),
         "details": details,
     }
-    phone_value = extract_phone_from_item({
+    phone_values = extract_phones_from_item({
         "phone": phone,
         "body": texts["body_ar"],
         "body_en": texts["body_en"],
         "details": details,
     })
-    if phone_value:
-        item["phone"] = phone_value
+    if phone_values:
+        item["phone"] = phone_values[0]
+        item["phones"] = phone_values
     return item
 
 

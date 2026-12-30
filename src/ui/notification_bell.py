@@ -20,9 +20,9 @@ import re
 from typing import Any, Dict, Iterable, List, Optional
 
 try:
-    from src.core.phone_extract import extract_phone_from_item, has_phone_label
+    from src.core.phone_extract import extract_phones_from_item, has_phone_label
 except ImportError:
-    from core.phone_extract import extract_phone_from_item, has_phone_label
+    from core.phone_extract import extract_phones_from_item, has_phone_label
 
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
 _CSS_PATH = os.path.join(_UI_DIR, "notification_bell.css")
@@ -77,7 +77,8 @@ _VIEWER_HIDDEN_LINE_RE = re.compile(
 )
 
 _VIEWER_PHONE_LINE_RE = re.compile(
-    r"^(?:الجوال|جوال|رقم الجوال|الموبايل|موبايل|الموبيل|هاتف|رقم الهاتف|"
+    r"^(?:الجوال|جوال|رقم الجوال|الموبايل|موبايل|الموبيل|هاتف|الهاتف|رقم الهاتف|"
+    r"تليفون|التليفون|تلفون|التلفون|واتساب|الواتساب|رقم الواتساب|"
     r"phone|mobile|telephone|whatsapp|contact\s*number|\btel\b|\bcell\b)"
     r"(?:\s|:|：|$)",
     re.IGNORECASE,
@@ -235,12 +236,13 @@ def normalize_session_notifications(
             viewer=viewer,
             allow_phone=allow_viewer_phone,
         )
-        phone = ""
+        phones = []
         if viewer:
             body_ar = _redact_viewer_body(body_ar, allow_phone=allow_viewer_phone)
             body_en = _redact_viewer_body(body_en, allow_phone=allow_viewer_phone)
         if not viewer or allow_viewer_phone:
-            phone = extract_phone_from_item({
+            phones = extract_phones_from_item({
+                "phones": item.get("phones"),
                 "phone": item.get("phone"),
                 "title": title_ar,
                 "title_en": title_en,
@@ -258,8 +260,9 @@ def normalize_session_notifications(
             "type": _clean_text(item.get("type")),
             "details": details,
         }
-        if phone:
-            normalized["phone"] = phone
+        if phones:
+            normalized["phone"] = phones[0]
+            normalized["phones"] = phones
         out.append(normalized)
     return out
 
@@ -296,12 +299,13 @@ def normalize_snapshot_notifications(
             viewer=viewer,
             allow_phone=allow_viewer_phone,
         )
-        phone = ""
+        phones = []
         if viewer:
             body_ar = _redact_viewer_body(body_ar, allow_phone=allow_viewer_phone)
             body_en = _redact_viewer_body(body_en, allow_phone=allow_viewer_phone)
         if not viewer or allow_viewer_phone:
-            phone = extract_phone_from_item({
+            phones = extract_phones_from_item({
+                "phones": item.get("phones"),
                 "phone": item.get("phone"),
                 "title": title_ar,
                 "title_en": title_en,
@@ -319,8 +323,9 @@ def normalize_snapshot_notifications(
             "type": _clean_text(item.get("type")),
             "details": details,
         }
-        if phone:
-            normalized["phone"] = phone
+        if phones:
+            normalized["phone"] = phones[0]
+            normalized["phones"] = phones
         out.append(normalized)
     return out
 

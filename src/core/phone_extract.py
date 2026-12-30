@@ -65,17 +65,18 @@ def has_phone_label(value: Any) -> bool:
     return bool(_PHONE_LABEL_RE.search(raw) or _PHONE_LABEL_RE.search(_normalize_label(raw)))
 
 
-def normalize_phone_candidate(raw: Any) -> str:
-    """Extract and normalize the first valid phone number from a text fragment.
+def normalize_phone_candidates(raw: Any) -> List[str]:
+    """Extract and normalize every valid phone number from a text fragment.
 
-    Returns a copy/dial friendly number (digits, optionally prefixed by ``+``)
-    or ``""`` when no plausible phone number exists.
+    Returns copy/dial friendly numbers (digits, optionally prefixed by ``+``)
+    in the order they appear in the text.
     """
     text = normalize_arabic_digits(raw)
     if not text.strip():
-        return ""
+        return []
     # Spreadsheet cells sometimes expose numeric mobile values as "050... .0".
     text = _FLOAT_SUFFIX_RE.sub("", text)
+    out: List[str] = []
     for match in _CANDIDATE_RE.finditer(text):
         token = match.group(0).strip()
         if _DATE_TOKEN_RE.match(token):
@@ -89,23 +90,60 @@ def normalize_phone_candidate(raw: Any) -> str:
             rest = digits[2:] if digits.startswith("00") else digits
             if len(rest) < 7 or len(rest) > 15:
                 continue
-            return "+" + rest
+            out.append("+" + rest)
+            continue
         if len(digits) > 15:
             continue
         # Leading zero lost by a numeric spreadsheet cell (Saudi 5XXXXXXXX).
         if len(digits) == 9 and digits.startswith("5"):
-            return "0" + digits
-        return digits
-    return ""
+            out.append("0" + digits)
+            continue
+        out.append(digits)
+    return out
 
 
-def _strict_mobile_from_text(text: Any) -> str:
+def normalize_phone_candidate(raw: Any) -> str:
+    """Extract and normalize the first valid phone number from a text fragment."""
+    candidates = normalize_phone_candidates(raw)
+    return candidates[0] if candidates else ""
+
+
+def _phone_dedupe_key(phone: Any) -> str:
+    """Canonical digits used to dedupe e.g. 050... and +96650... for WhatsApp."""
+    digits = re.sub(r"\D", "", normalize_arabic_digits(phone))
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) == 10 and digits.startswith("05"):
+        return "966" + digits[1:]
+    if len(digits) == 9 and digits.startswith("5"):
+        return "966" + digits
+    return digits
+
+
+def _add_unique_phone(out: List[str], seen: set, phone: Any) -> None:
+    value = normalize_phone_candidate(phone) or str(phone or "").strip()
+    if not value:
+        return
+    key = _phone_dedupe_key(value)
+    if not key or key in seen:
+        return
+    seen.add(key)
+    out.append(value)
+
+
+def _strict_mobiles_from_text(text: Any) -> List[str]:
     normalized = normalize_arabic_digits(text)
+    out: List[str] = []
     for match in _STRICT_MOBILE_RE.finditer(normalized):
         phone = normalize_phone_candidate(match.group(0))
         if phone:
-            return phone
-    return ""
+            out.append(phone)
+    return out
+
+
+def _strict_mobile_from_text(text: Any) -> str:
+    mobiles = _strict_mobiles_from_text(text)
+    return mobiles[0] if mobiles else ""
 
 
 def _iter_detail_cells(details: Any) -> Iterator[Dict[str, Any]]:
@@ -127,15 +165,21 @@ def _iter_detail_cells(details: Any) -> Iterator[Dict[str, Any]]:
             yield {"label": cell[0], "value": cell[1]}
 
 
-def extract_phone(
+def extract_phones(
     explicit: Any = "",
     texts: Iterable[Any] = (),
     details: Any = None,
-) -> str:
-    """Extract a phone number from an explicit field, body texts, or detail cells."""
-    phone = normalize_phone_candidate(explicit)
-    if phone:
-        return phone
+) -> List[str]:
+    """Extract all unique phone numbers from an explicit field, bodies, details."""
+    out: List[str] = []
+    seen: set = set()
+
+    def add_candidates(raw: Any) -> None:
+        for candidate in normalize_phone_candidates(raw):
+            _add_unique_phone(out, seen, candidate)
+
+    # 1) Explicit field(s) — may itself contain more than one number.
+    add_candidates(explicit)
 
     text_list: List[str] = []
     for value in texts or ():
@@ -145,43 +189,74 @@ def extract_phone(
         if text:
             text_list.append(text)
 
-    # 1) Explicitly labeled lines (or lines marked with 📱) in bodies/titles.
+    # 2) Explicitly labeled lines (or lines marked with 📱) in bodies/titles.
     for text in text_list:
         for line in text.splitlines():
             if "📱" in line or has_phone_label(line):
-                phone = _strict_mobile_from_text(line) or normalize_phone_candidate(line)
-                if phone:
-                    return phone
+                for candidate in _strict_mobiles_from_text(line):
+                    _add_unique_phone(out, seen, candidate)
+                add_candidates(line)
 
-    # 2) Detail cells whose label is a phone/mobile/WhatsApp field.
+    # 3) Detail cells whose label is a phone/mobile/WhatsApp field.
     for cell in _iter_detail_cells(details):
         label = cell.get("label") or cell.get("label_ar") or cell.get("key") or ""
         label_en = cell.get("label_en") or ""
         if has_phone_label(label) or has_phone_label(label_en):
             for key in ("value", "value_en"):
-                phone = normalize_phone_candidate(cell.get(key))
-                if phone:
-                    return phone
+                add_candidates(cell.get(key))
 
-    # 3) Conservative fallback for unlabeled body text with a recognizable mobile.
+    # 4) Conservative fallbacks for recognizable mobiles in unlabeled values.
     for text in text_list:
-        phone = _strict_mobile_from_text(text)
-        if phone:
-            return phone
-    return ""
+        for candidate in _strict_mobiles_from_text(text):
+            _add_unique_phone(out, seen, candidate)
+    for cell in _iter_detail_cells(details):
+        for key in ("value", "value_en"):
+            for candidate in _strict_mobiles_from_text(cell.get(key)):
+                _add_unique_phone(out, seen, candidate)
+
+    return out
 
 
-def extract_phone_from_item(item: Any) -> str:
-    """Extract a phone number from a normalized/bilingual notification item."""
+def extract_phone(
+    explicit: Any = "",
+    texts: Iterable[Any] = (),
+    details: Any = None,
+) -> str:
+    """Extract the primary phone number from an explicit field, bodies, or details."""
+    phones = extract_phones(explicit=explicit, texts=texts, details=details)
+    return phones[0] if phones else ""
+
+
+def extract_phones_from_item(item: Any) -> List[str]:
+    """Extract all unique phone numbers from a normalized/bilingual notification item."""
     if not isinstance(item, dict):
-        return ""
+        return []
+    out: List[str] = []
+    seen: set = set()
+
+    def add_raw(raw: Any) -> None:
+        for candidate in normalize_phone_candidates(raw):
+            _add_unique_phone(out, seen, candidate)
+
+    for key in ("phones", "phone"):
+        raw = item.get(key)
+        if isinstance(raw, (list, tuple)):
+            for value in raw:
+                add_raw(value)
+        elif raw:
+            add_raw(raw)
+
     texts: List[Any] = []
     for key in ("body", "msg", "body_ar", "body_en", "msg_en", "title", "title_en"):
         value = item.get(key)
         if value:
             texts.append(value)
-    return extract_phone(
-        explicit=item.get("phone"),
-        texts=texts,
-        details=item.get("details"),
-    )
+    for candidate in extract_phones(texts=texts, details=item.get("details")):
+        _add_unique_phone(out, seen, candidate)
+    return out
+
+
+def extract_phone_from_item(item: Any) -> str:
+    """Extract the primary phone number from a normalized/bilingual notification item."""
+    phones = extract_phones_from_item(item)
+    return phones[0] if phones else ""
