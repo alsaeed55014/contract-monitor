@@ -724,7 +724,12 @@ def get_css(lang='ar'):
     <style>
         /* Modern 2026 Luxury Executive Design System */
         @import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400;500;700&family=Inter:wght@300;400;500;600;700&family=Cinzel:wght@500;700&family=Alex+Brush&family=Cairo:wght@400;600;700&family=My+Soul&display=swap');
-        @import url('https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap');
+        /* Do NOT re-add a Google Fonts @import for 'Material Symbols Rounded':
+           Streamlit 1.54 already bundles this font locally (same-origin,
+           font-display: block). The remote face is much larger and overrides
+           the local one, so on slow/mobile connections the raw ligature text
+           ("keyboard_double_arrow_right", "visibility", ...) becomes visible
+           before the icon font finishes loading. */
         
         :root {{
             --luxury-gold: #D4AF37;
@@ -1838,6 +1843,38 @@ def get_css(lang='ar'):
                 opacity: 1 !important;
                 width: auto !important;
                 height: auto !important;
+            }}
+
+            /* Sidebar toggle arrow is drawn as inline SVG instead of relying on
+               the icon font: no raw "keyboard_double_arrow_..." text can ever
+               appear at startup, while fonts load, or if a device blocks fonts. */
+            button[data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"],
+            [data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"],
+            [data-testid="stSidebarCollapsedControl"] [data-testid="stIconMaterial"],
+            [data-testid="stSidebarCollapsedControl"] button [data-testid="stIconMaterial"] {{
+                font-size: 0 !important;
+                color: transparent !important;
+                width: 24px !important;
+                height: 24px !important;
+                display: inline-block !important;
+                background-repeat: no-repeat !important;
+                background-position: center !important;
+                background-size: 22px 22px !important;
+                background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23F2D57E' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 5l7 7-7 7'/%3E%3Cpath d='M13 5l7 7-7 7'/%3E%3C/svg%3E") !important;
+            }}
+
+            [data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+            [data-testid="stSidebarCollapseButton"] button [data-testid="stIconMaterial"],
+            button[data-testid="stSidebarCollapse"] [data-testid="stIconMaterial"] {{
+                font-size: 0 !important;
+                color: transparent !important;
+                width: 24px !important;
+                height: 24px !important;
+                display: inline-block !important;
+                background-repeat: no-repeat !important;
+                background-position: center !important;
+                background-size: 22px 22px !important;
+                background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23F2D57E' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 5l-7 7 7 7'/%3E%3Cpath d='M11 5l-7 7 7 7'/%3E%3C/svg%3E") !important;
             }}
 
             /* Smooth native touch scrolling across Streamlit 1.54 containers */
