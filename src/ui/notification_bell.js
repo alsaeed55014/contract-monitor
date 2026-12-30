@@ -81,6 +81,20 @@
     return re.test(raw) || re.test(normalizePhoneLabel(raw));
   }
 
+  function getItemType(item) {
+    var t = str(item && item.type).trim().toLowerCase();
+    if (t === 'worker' || t === 'customer') return t;
+    var id = str(item && item.id).trim().toLowerCase();
+    if (id.indexOf('w_') === 0) return 'worker';
+    if (id.indexOf('c_') === 0) return 'customer';
+    return t;
+  }
+
+  // Viewers may see/copy the worker mobile number, but never customer numbers.
+  function viewerAllowsPhone(item) {
+    return !root.viewerMode || getItemType(item) === 'worker';
+  }
+
   function cleanPhoneNumber(raw) {
     var text = normalizeDigits(raw);
     if (!text.replace(/^\s+|\s+$/g, '')) return '';
@@ -121,7 +135,7 @@
   }
 
   function extractPhoneFromItem(item, bodyAr, bodyEn, details) {
-    if (root.viewerMode) return '';
+    if (!viewerAllowsPhone(item)) return '';
     var explicit = cleanPhoneNumber(item && item.phone);
     if (explicit) return explicit;
     var texts = [str(bodyAr), str(bodyEn)];
@@ -171,7 +185,7 @@
     return 'x_' + (t + '|' + b + '|' + str(item && item.time)).slice(0, 120) + '_' + index;
   }
 
-  function redactViewerBody(text) {
+  function redactViewerBody(text, allowPhone) {
     var raw = str(text);
     if (!raw) return '';
     var lines = raw.split(/\r?\n/);
@@ -180,8 +194,12 @@
       var line = lines[i];
       var trimmed = line.replace(/^\s+|\s+$/g, '');
       if (!trimmed) continue;
-      if (trimmed.indexOf('🏢') !== -1 || trimmed.indexOf('📱') !== -1) continue;
-      if (/^(?:الشركة|المؤسسة|اسم المنشأة|company|الجوال|رقم الجوال|الموبايل|mobile|phone)(?:\s|:|：|$)/i.test(trimmed)) continue;
+      if (trimmed.indexOf('🏢') !== -1) continue;
+      if (!allowPhone && (
+        trimmed.indexOf('📱') !== -1
+        || /^(?:الجوال|جوال|رقم الجوال|الموبايل|موبايل|الموبيل|هاتف|رقم الهاتف|phone|mobile|telephone|whatsapp|contact\s*number|\btel\b|\bcell\b)(?:\s|:|：|$)/i.test(trimmed)
+      )) continue;
+      if (/^(?:الشركة|المؤسسة|اسم المنشأة|company|institution|employer|establishment)(?:\s|:|：|$)/i.test(trimmed)) continue;
       kept.push(line);
     }
     return kept.join('\n').replace(/^\s+|\s+$/g, '');
@@ -198,7 +216,7 @@
     return re.test(raw) || re.test(norm);
   }
 
-  function normalizeDetails(raw) {
+  function normalizeDetails(raw, allowPhone) {
     var source = raw;
     if (typeof source === 'string') {
       try { source = JSON.parse(source); } catch (e) { return []; }
@@ -234,7 +252,8 @@
       }
       if (!label || !value) continue;
       if (root.viewerMode && (isRestrictedDetailLabel(label) || isRestrictedDetailLabel(labelEn))) {
-        continue;
+        var isPhoneLabel = hasPhoneLabel(label) || hasPhoneLabel(labelEn);
+        if (!(allowPhone && isPhoneLabel)) continue;
       }
       out.push({ label: label, label_en: labelEn, value: value, value_en: valueEn });
     }
@@ -251,11 +270,12 @@
     if (bodyEn === undefined || bodyEn === null) bodyEn = bodyAr;
     var titleAr = item.title || item.title_ar || '';
     var titleEn = item.title_en || titleAr;
+    var allowViewerPhone = viewerAllowsPhone(item);
     if (root.viewerMode) {
-      bodyAr = redactViewerBody(bodyAr);
-      bodyEn = redactViewerBody(bodyEn);
+      bodyAr = redactViewerBody(bodyAr, allowViewerPhone);
+      bodyEn = redactViewerBody(bodyEn, allowViewerPhone);
     }
-    var details = normalizeDetails(item.details);
+    var details = normalizeDetails(item.details, allowViewerPhone);
     var normalized = {
       id: str(item.id).trim(),
       title: str(titleAr),
@@ -266,7 +286,7 @@
       type: str(item.type),
       read: !!item.read,
       details: details,
-      phone: root.viewerMode ? '' : extractPhoneFromItem(item, bodyAr, bodyEn, details)
+      phone: viewerAllowsPhone(item) ? extractPhoneFromItem(item, bodyAr, bodyEn, details) : ''
     };
     if (!normalized.id) normalized.id = cleanId(normalized, index);
     return normalized;
@@ -536,8 +556,8 @@
             card.appendChild(makeEl('div', 'pls-notif-item-body', texts.body));
           }
           // Extracted mobile number (when present in the notification details/body).
-          // Hidden for viewer accounts and when no usable number was found.
-          if (it.phone && !root.viewerMode) {
+          // Viewers see worker numbers only; customer numbers stay hidden.
+          if (it.phone && viewerAllowsPhone(it)) {
             var phoneBox = makeEl('div', 'pls-notif-phone');
             phoneBox.dataset.phone = it.phone;
             phoneBox.appendChild(makeEl('span', 'pls-notif-phone-icon', '📱'));
@@ -726,18 +746,16 @@
             nativeItem.read = !!(arr[nIdx] && arr[nIdx].read);
             var fromPayload = payloadDetailsById[nativeItem.id];
             if ((!nativeItem.details || !nativeItem.details.length) && fromPayload && fromPayload.length) {
-              nativeItem.details = fromPayload;
+              nativeItem.details = normalizeDetails(fromPayload, viewerAllowsPhone(nativeItem));
             }
-            if (!root.viewerMode) {
-              nativeItem.phone = extractPhoneFromItem(
-                nativeItem,
-                nativeItem.body,
-                nativeItem.body_en,
-                nativeItem.details
-              );
-            } else {
-              nativeItem.phone = '';
-            }
+            nativeItem.phone = viewerAllowsPhone(nativeItem)
+              ? extractPhoneFromItem(
+                  nativeItem,
+                  nativeItem.body,
+                  nativeItem.body_en,
+                  nativeItem.details
+                )
+              : '';
             nativeIds[nativeItem.id] = true;
             nativeItems.push(nativeItem);
           }

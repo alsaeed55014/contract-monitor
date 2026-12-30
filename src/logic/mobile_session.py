@@ -377,8 +377,9 @@ def build_notification_snapshot(
     (title_en/body_en) payloads so the Android app can render notifications in the
     currently selected UI language (``lang`` is also sent in the snapshot).
 
-    When ``role`` is ``viewer``, customer/company names and mobile numbers are
-    omitted from both Arabic and English payloads (used by the WebView bell too).
+    When ``role`` is ``viewer``, customer/company names and customer mobile
+    numbers are omitted from Arabic and English payloads; worker mobile numbers
+    stay visible so viewers can copy them (used by the WebView bell too).
     """
     snapshot_lang = "en" if str(lang or "").strip().lower() == "en" else "ar"
     viewer = is_viewer_role(role)
@@ -423,7 +424,7 @@ def build_notification_snapshot(
                     is_viewer=viewer,
                 )
                 sig = hashlib.md5(f"w|{row_num}|{name}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
-                details = build_row_details(rd, is_viewer=viewer)
+                details = build_row_details(rd, is_viewer=viewer, allow_viewer_phone=True)
                 item_payload = {
                     "row_index": row_num,
                     "id": f"w_{row_num}_{sig}",
@@ -435,15 +436,14 @@ def build_notification_snapshot(
                     "time": snap_time,
                     "details": details,
                 }
-                if not viewer:
-                    phone_value = extract_phone_from_item({
-                        "phone": phone,
-                        "body": texts["body_ar"],
-                        "body_en": texts["body_en"],
-                        "details": details,
-                    })
-                    if phone_value:
-                        item_payload["phone"] = phone_value
+                phone_value = extract_phone_from_item({
+                    "phone": phone,
+                    "body": texts["body_ar"],
+                    "body_en": texts["body_en"],
+                    "details": details,
+                })
+                if phone_value:
+                    item_payload["phone"] = phone_value
                 snapshot["recent_workers"].append(item_payload)
     except Exception as e:
         print(f"[MOBILE_NOTIF] workers snapshot failed: {e}")

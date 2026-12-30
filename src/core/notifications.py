@@ -50,7 +50,8 @@ def check_notifications():
     if 'notif_last_cust_count' not in st.session_state: st.session_state.notif_last_cust_count = None
     if 'notif_triggered' not in st.session_state: st.session_state.notif_triggered = False
 
-    # Viewers must not see company/institution names or mobile numbers in notifications.
+    # Viewers see worker mobile numbers (to copy), but customer/company names
+    # and customer mobile numbers stay hidden in notifications.
     is_viewer = is_viewer_role(st.session_state.get('user'))
 
     def find_col(df, keywords):
@@ -128,9 +129,8 @@ def check_notifications():
                 en_worker_msg = (
                     f"👤 {translate_notification_value(name)} | {flag} Nationality: {translate_notification_value(nat)}\n"
                 )
-                if not is_viewer:
-                    ar_worker_msg += f"📱 {phone}\n"
-                    en_worker_msg += f"📱 {translate_notification_value(phone)}\n"
+                ar_worker_msg += f"📱 {phone}\n"
+                en_worker_msg += f"📱 {translate_notification_value(phone)}\n"
                 ar_worker_msg += f"💼 {job} | ⚧ {gender}"
                 en_worker_msg += (
                     f"💼 {translate_notification_value(job)} | ⚧ {translate_notification_value(gender)}"
@@ -140,7 +140,8 @@ def check_notifications():
                     'msg': ar_worker_msg,
                     'title_en': _w_en.get('title_en', '🆕 New Worker Registered'),
                     'msg_en': en_worker_msg,
-                    'time': datetime.now().strftime("%H:%M")
+                    'time': datetime.now().strftime("%H:%M"),
+                    'type': 'worker'
                 })
                 if st.session_state.get('lang', 'ar') == 'en':
                     st.toast(f"🆕 New worker: {translate_notification_value(name)}", icon="🔔")
@@ -206,7 +207,8 @@ def check_notifications():
                     'msg': ar_cust_msg,
                     'title_en': _c_en.get('title_en', '🔔 New Customer Request'),
                     'msg_en': en_cust_msg,
-                    'time': datetime.now().strftime("%H:%M")
+                    'time': datetime.now().strftime("%H:%M"),
+                    'type': 'customer'
                 })
                 if is_viewer:
                     st.toast("🔔 New request" if st.session_state.get('lang', 'ar') == 'en' else "🔔 طلب جديد", icon="☕")

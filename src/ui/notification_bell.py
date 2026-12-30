@@ -20,9 +20,9 @@ import re
 from typing import Any, Dict, Iterable, List, Optional
 
 try:
-    from src.core.phone_extract import extract_phone_from_item
+    from src.core.phone_extract import extract_phone_from_item, has_phone_label
 except ImportError:
-    from core.phone_extract import extract_phone_from_item
+    from core.phone_extract import extract_phone_from_item, has_phone_label
 
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
 _CSS_PATH = os.path.join(_UI_DIR, "notification_bell.css")
@@ -71,7 +71,14 @@ def _strip_duplicate_title(title: str, body: str) -> str:
 
 
 _VIEWER_HIDDEN_LINE_RE = re.compile(
-    r"^(?:الشركة|المؤسسة|اسم المنشأة|company|الجوال|رقم الجوال|الموبايل|mobile|phone)"
+    r"^(?:الشركة|المؤسسة|اسم المنشأة|company|institution|employer|establishment)"
+    r"(?:\s|:|：|$)",
+    re.IGNORECASE,
+)
+
+_VIEWER_PHONE_LINE_RE = re.compile(
+    r"^(?:الجوال|جوال|رقم الجوال|الموبايل|موبايل|الموبيل|هاتف|رقم الهاتف|"
+    r"phone|mobile|telephone|whatsapp|contact\s*number|\btel\b|\bcell\b)"
     r"(?:\s|:|：|$)",
     re.IGNORECASE,
 )
@@ -85,8 +92,8 @@ _VIEWER_HIDDEN_DETAIL_RE = re.compile(
 )
 
 
-def _redact_viewer_body(body: str) -> str:
-    """Remove company/institution and mobile-number lines for viewer accounts."""
+def _redact_viewer_body(body: str, allow_phone: bool = False) -> str:
+    """Remove company/customer-mobile lines for viewers; keep worker mobile."""
     text = _clean_text(body)
     if not text:
         return ""
@@ -95,7 +102,9 @@ def _redact_viewer_body(body: str) -> str:
         stripped = line.strip()
         if not stripped:
             continue
-        if "🏢" in stripped or "📱" in stripped:
+        if "🏢" in stripped:
+            continue
+        if not allow_phone and ("📱" in stripped or _VIEWER_PHONE_LINE_RE.match(stripped)):
             continue
         if _VIEWER_HIDDEN_LINE_RE.match(stripped):
             continue
@@ -118,8 +127,16 @@ def _is_restricted_detail_label(label: str) -> bool:
     )
 
 
-def _sanitize_details(raw_details: Any, viewer: bool = False) -> List[Dict[str, str]]:
-    """Normalize full-row detail cells and hide restricted fields for viewers."""
+def _sanitize_details(
+    raw_details: Any,
+    viewer: bool = False,
+    allow_phone: bool = False,
+) -> List[Dict[str, str]]:
+    """Normalize detail cells and hide restricted fields for viewers.
+
+    ``allow_phone`` keeps phone/mobile detail cells for viewers on worker
+    notifications (while company/customer fields stay hidden).
+    """
     if isinstance(raw_details, dict):
         cells: Iterable[Any] = [
             {"label": k, "value": v} for k, v in raw_details.items()
@@ -149,7 +166,9 @@ def _sanitize_details(raw_details: Any, viewer: bool = False) -> List[Dict[str, 
             _is_restricted_detail_label(label)
             or _is_restricted_detail_label(label_en)
         ):
-            continue
+            is_phone_label = has_phone_label(label) or has_phone_label(label_en)
+            if not (allow_phone and is_phone_label):
+                continue
         # Localize the Arabic display columns (also upgrades notifications that
         # were persisted before local Arabic normalization existed).  The
         # English columns (label_en / value_en) are preserved as-is.
@@ -203,12 +222,24 @@ def normalize_session_notifications(
                 body_ar = to_ar_body(body_ar)
             except Exception:
                 pass
-        details = _sanitize_details(item.get("details"), viewer=viewer)
+        item_type = _clean_text(item.get("type")).lower()
+        if not item_type:
+            _id_low = _clean_text(item.get("id")).lower()
+            if _id_low.startswith("w_"):
+                item_type = "worker"
+            elif _id_low.startswith("c_"):
+                item_type = "customer"
+        allow_viewer_phone = bool(viewer and item_type == "worker")
+        details = _sanitize_details(
+            item.get("details"),
+            viewer=viewer,
+            allow_phone=allow_viewer_phone,
+        )
         phone = ""
         if viewer:
-            body_ar = _redact_viewer_body(body_ar)
-            body_en = _redact_viewer_body(body_en)
-        else:
+            body_ar = _redact_viewer_body(body_ar, allow_phone=allow_viewer_phone)
+            body_en = _redact_viewer_body(body_en, allow_phone=allow_viewer_phone)
+        if not viewer or allow_viewer_phone:
             phone = extract_phone_from_item({
                 "phone": item.get("phone"),
                 "title": title_ar,
@@ -252,12 +283,24 @@ def normalize_snapshot_notifications(
                 body_ar = to_ar_body(body_ar)
             except Exception:
                 pass
-        details = _sanitize_details(item.get("details"), viewer=viewer)
+        item_type = _clean_text(item.get("type")).lower()
+        if not item_type:
+            _id_low = _clean_text(item.get("id")).lower()
+            if _id_low.startswith("w_"):
+                item_type = "worker"
+            elif _id_low.startswith("c_"):
+                item_type = "customer"
+        allow_viewer_phone = bool(viewer and item_type == "worker")
+        details = _sanitize_details(
+            item.get("details"),
+            viewer=viewer,
+            allow_phone=allow_viewer_phone,
+        )
         phone = ""
         if viewer:
-            body_ar = _redact_viewer_body(body_ar)
-            body_en = _redact_viewer_body(body_en)
-        else:
+            body_ar = _redact_viewer_body(body_ar, allow_phone=allow_viewer_phone)
+            body_en = _redact_viewer_body(body_en, allow_phone=allow_viewer_phone)
+        if not viewer or allow_viewer_phone:
             phone = extract_phone_from_item({
                 "phone": item.get("phone"),
                 "title": title_ar,

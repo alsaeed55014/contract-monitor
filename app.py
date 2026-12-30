@@ -5836,7 +5836,7 @@ document.addEventListener('click', function() {
 """, height=0)
         st.session_state.audio_primed = True
 
-    # Viewer accounts must never see company names or mobile numbers in notifications.
+    # Viewer accounts see worker mobile numbers (for copying) but never customer/company names or customer mobile numbers.
     _mon_user = st.session_state.get('user') or {}
     _mon_user_key = str((_mon_user.get('username', '') if isinstance(_mon_user, dict) else '') or '').strip().lower()
     if st.session_state.get('_notif_user_key') != _mon_user_key:

@@ -28,6 +28,11 @@ except ImportError:
         to_arabic_value as _to_arabic_value,
     )
 
+try:
+    from src.core.phone_extract import has_phone_label as _has_phone_label
+except ImportError:
+    from core.phone_extract import has_phone_label as _has_phone_label
+
 TITLE_WORKER_AR = "🆕 تسجيل عامل جديد"
 TITLE_WORKER_EN = "🆕 New Worker Registered"
 TITLE_CUSTOMER_AR = "🔔 طلب عميل جديد"
@@ -970,8 +975,9 @@ def _en_raw(value: Any, default: str = "---") -> str:
 def is_viewer_role(role_or_user: Any) -> bool:
     """Return True when the given user/role should see viewer-restricted notifications.
 
-    Viewers must never receive customer/company names or mobile numbers in
-    notifications (web bell, mobile snapshot, native Android alerts).
+    Viewers receive worker notifications including the worker mobile number
+    (so they can copy it), but customer/company names, customer mobile numbers,
+    and other restricted customer fields stay hidden in notifications.
     """
     if isinstance(role_or_user, dict):
         role = str(role_or_user.get("role", "") or "").strip().lower()
@@ -1124,13 +1130,15 @@ def build_row_details(
     row: Any,
     is_viewer: bool = False,
     exclude_columns: Any = None,
+    allow_viewer_phone: bool = False,
 ) -> List[Dict[str, str]]:
     """Return full table-row data as bilingual detail cells.
 
     Each cell: ``{label, label_en, value, value_en}``. Internal tracking
     columns (starting with ``_``) and empty placeholders are skipped. When
     ``is_viewer`` is true, company/institution and phone/mobile columns are
-    removed completely so viewers never receive restricted data.
+    removed unless ``allow_viewer_phone`` is set (worker rows, where viewers
+    may see/copy the worker mobile number).
     """
     try:
         items = dict(row).items() if row is not None else []
@@ -1148,7 +1156,8 @@ def build_row_details(
         if raw == "" or raw.lower() in ("nan", "none", "null", "<na>", "nat", "---", "-"):
             continue
         if is_viewer and is_restricted_detail_label(col):
-            continue
+            if not (allow_viewer_phone and _has_phone_label(col)):
+                continue
         label_ar, label_en = _detail_label_pair(col)
         value_en = raw if not contains_arabic(raw) else translate_notification_value(raw, default=raw)
         out.append({
@@ -1194,8 +1203,8 @@ def build_worker_notification_texts(
     """Build worker notification title/body in Arabic and English.
 
     ``compact=True`` matches the shorter Android-snapshot layout; ``compact=False``
-    matches the detailed web notification panel layout. When ``is_viewer`` is
-    true, the worker mobile number line is omitted entirely.
+    matches the detailed web notification panel layout. The worker mobile number
+    line is included for viewers too so they can see and copy it.
     """
     raw_name = _ar_raw(name)
     raw_nat = _ar_raw(nat)
@@ -1233,7 +1242,7 @@ def build_worker_notification_texts(
         if not _is_missing(loc):
             ar_lines.append(f"📍 المدينة: {ar_loc}")
             en_lines.append(f"📍 City: {en_loc}")
-        if not is_viewer and not _is_missing(phone):
+        if not _is_missing(phone):
             ar_lines.append(f"📱 الجوال: {ar_phone}")
             en_lines.append(f"📱 Phone: {en_phone}")
     else:
@@ -1255,7 +1264,7 @@ def build_worker_notification_texts(
         if not _is_missing(religion):
             ar_lines.append(f"الديانة : {ar_religion} 🕌")
             en_lines.append(f"Religion: {en_religion} 🕌")
-        if not is_viewer and not _is_missing(phone):
+        if not _is_missing(phone):
             ar_lines.append(f"الجوال : {ar_phone} 📱")
             en_lines.append(f"Phone: {en_phone} 📱")
 
