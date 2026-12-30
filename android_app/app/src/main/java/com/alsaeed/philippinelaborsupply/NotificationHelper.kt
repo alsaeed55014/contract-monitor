@@ -234,6 +234,7 @@ object NotificationHelper {
             }
             if (rowIndex > previousCount && id.isNotBlank() && !SessionStore.isNotifSeen(context, id)) {
                 SessionStore.markNotifSeen(context, id)
+                val phone = PhoneExtractor.extractFromItem(item)
                 try {
                     val inboxItem = JSONObject()
                     inboxItem.put("id", id)
@@ -243,6 +244,7 @@ object NotificationHelper {
                     inboxItem.put("body_en", item.optString("body_en", ""))
                     inboxItem.put("type", item.optString("type", ""))
                     inboxItem.put("time", item.optString("time", ""))
+                    if (phone.isNotBlank()) inboxItem.put("phone", phone)
                     // Full table-row details (worker staff row / customer request row)
                     // power the in-panel "View Details" viewer without any navigation.
                     item.optJSONArray("details")?.let { inboxItem.put("details", it) }
@@ -251,7 +253,7 @@ object NotificationHelper {
                     SessionStore.addNotificationInboxItem(context, inboxItem)
                 } catch (_: Exception) {
                 }
-                showAlertNotification(context, title, body, id.hashCode())
+                showAlertNotification(context, title, body, id.hashCode(), phone)
                 if (!playedDirectChime) {
                     playedDirectChime = true
                     // Play direct audible chime whenever ringer is normal (guarantees clear alert sound
@@ -262,7 +264,13 @@ object NotificationHelper {
         }
     }
 
-    fun showAlertNotification(context: Context, title: String, body: String, notifId: Int) {
+    fun showAlertNotification(
+        context: Context,
+        title: String,
+        body: String,
+        notifId: Int,
+        phone: String = ""
+    ) {
         createChannels(context)
         if (!canPostNotifications(context)) return
 
@@ -289,6 +297,41 @@ object NotificationHelper {
             .setContentIntent(pi)
             .setSound(getChimeUri(context))
             .setVibrate(longArrayOf(0L, 280L, 140L, 280L))
+
+        // If the alert contains a worker/customer mobile number, expose direct
+        // Copy Number and Call actions right on the system notification.
+        val resolvedPhone = PhoneExtractor.cleanCandidate(phone)
+        if (resolvedPhone.isNotEmpty()) {
+            val copyIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+                action = NotificationActionReceiver.ACTION_COPY_PHONE
+                putExtra(NotificationActionReceiver.EXTRA_PHONE, resolvedPhone)
+            }
+            val copyPi = PendingIntent.getBroadcast(
+                context,
+                notifId + 101,
+                copyIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val callIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$resolvedPhone")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val callPi = PendingIntent.getActivity(
+                context,
+                notifId + 102,
+                callIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                R.drawable.ic_action_copy,
+                NativeStrings.s(context, R.string.notif_action_copy_phone, R.string.notif_action_copy_phone_en),
+                copyPi
+            )
+            builder.addAction(
+                R.drawable.ic_action_call,
+                NativeStrings.s(context, R.string.notif_action_call, R.string.notif_action_call_en),
+                callPi
+            )
+        }
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(notifId, builder.build())

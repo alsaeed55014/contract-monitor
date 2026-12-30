@@ -33,6 +33,7 @@ try:
         is_viewer_role,
         translate_notification_value,
     )
+    from src.core.phone_extract import extract_phone_from_item
 except ImportError:
     from core.notification_l10n import (
         build_customer_notification_texts,
@@ -41,6 +42,7 @@ except ImportError:
         is_viewer_role,
         translate_notification_value,
     )
+    from core.phone_extract import extract_phone_from_item
 
 _MOBILE_SECRET_DEFAULT = "alsaeed_philippine_labor_supply_mobile_auth_v1_2026"
 _CLOUD_USERS_LOCK = threading.Lock()
@@ -421,7 +423,8 @@ def build_notification_snapshot(
                     is_viewer=viewer,
                 )
                 sig = hashlib.md5(f"w|{row_num}|{name}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
-                snapshot["recent_workers"].append({
+                details = build_row_details(rd, is_viewer=viewer)
+                item_payload = {
                     "row_index": row_num,
                     "id": f"w_{row_num}_{sig}",
                     "title": texts["title_ar"],
@@ -430,8 +433,18 @@ def build_notification_snapshot(
                     "body_en": texts["body_en"],
                     "type": "worker",
                     "time": snap_time,
-                    "details": build_row_details(rd, is_viewer=viewer),
-                })
+                    "details": details,
+                }
+                if not viewer:
+                    phone_value = extract_phone_from_item({
+                        "phone": phone,
+                        "body": texts["body_ar"],
+                        "body_en": texts["body_en"],
+                        "details": details,
+                    })
+                    if phone_value:
+                        item_payload["phone"] = phone_value
+                snapshot["recent_workers"].append(item_payload)
     except Exception as e:
         print(f"[MOBILE_NOTIF] workers snapshot failed: {e}")
 
@@ -463,7 +476,8 @@ def build_notification_snapshot(
                     is_viewer=viewer,
                 )
                 sig = hashlib.md5(f"c|{row_num}|{company}|{phone}".encode("utf-8", errors="ignore")).hexdigest()[:12]
-                snapshot["recent_customers"].append({
+                details = build_row_details(rd, is_viewer=viewer)
+                item_payload = {
                     "row_index": row_num,
                     "id": f"c_{row_num}_{sig}",
                     "title": texts["title_ar"],
@@ -472,8 +486,18 @@ def build_notification_snapshot(
                     "body_en": texts["body_en"],
                     "type": "customer",
                     "time": snap_time,
-                    "details": build_row_details(rd, is_viewer=viewer),
-                })
+                    "details": details,
+                }
+                if not viewer:
+                    phone_value = extract_phone_from_item({
+                        "phone": phone,
+                        "body": texts["body_ar"],
+                        "body_en": texts["body_en"],
+                        "details": details,
+                    })
+                    if phone_value:
+                        item_payload["phone"] = phone_value
+                snapshot["recent_customers"].append(item_payload)
     except Exception as e:
         print(f"[MOBILE_NOTIF] customers snapshot failed: {e}")
 

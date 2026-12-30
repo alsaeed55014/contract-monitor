@@ -35,12 +35,14 @@ try:
         build_row_details,
         build_worker_notification_texts,
     )
+    from src.core.phone_extract import extract_phone_from_item
 except ImportError:
     from core.notification_l10n import (
         build_customer_notification_texts,
         build_row_details,
         build_worker_notification_texts,
     )
+    from core.phone_extract import extract_phone_from_item
 
 FEED_VERSION = 2
 MAX_FEED_ITEMS = 100
@@ -124,7 +126,8 @@ def build_worker_feed_item(
     sig = hashlib.md5(
         f"w|{row_num}|{name}|{phone}".encode("utf-8", errors="ignore")
     ).hexdigest()[:12]
-    return {
+    details = build_row_details(rd, is_viewer=False)
+    item = {
         "id": f"w_{row_num}_{sig}",
         "title": texts["title_ar"],
         "msg": f"{texts['title_ar']}\n{texts['body_ar']}",
@@ -133,8 +136,17 @@ def build_worker_feed_item(
         "time": time_text,
         "type": "worker",
         "created_ts": int(created_ts),
-        "details": build_row_details(rd, is_viewer=False),
+        "details": details,
     }
+    phone_value = extract_phone_from_item({
+        "phone": phone,
+        "body": texts["body_ar"],
+        "body_en": texts["body_en"],
+        "details": details,
+    })
+    if phone_value:
+        item["phone"] = phone_value
+    return item
 
 
 def build_customer_feed_item(
@@ -181,7 +193,8 @@ def build_customer_feed_item(
     sig = hashlib.md5(
         f"c|{row_num}|{company}|{phone}".encode("utf-8", errors="ignore")
     ).hexdigest()[:12]
-    return {
+    details = build_row_details(rd, is_viewer=False)
+    item = {
         "id": f"c_{row_num}_{sig}",
         "title": texts["title_ar"],
         "msg": f"{texts['title_ar']}\n{texts['body_ar']}",
@@ -190,8 +203,17 @@ def build_customer_feed_item(
         "time": time_text,
         "type": "customer",
         "created_ts": int(created_ts),
-        "details": build_row_details(rd, is_viewer=False),
+        "details": details,
     }
+    phone_value = extract_phone_from_item({
+        "phone": phone,
+        "body": texts["body_ar"],
+        "body_en": texts["body_en"],
+        "details": details,
+    })
+    if phone_value:
+        item["phone"] = phone_value
+    return item
 
 
 def _tail_items(

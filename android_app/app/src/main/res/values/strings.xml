@@ -135,4 +135,14 @@
     <string name="wa_no_valid_numbers_en">No valid numbers to send</string>
     <string name="wa_recipient_skipped">تم تخطي المستلم — جاهز للتالي</string>
     <string name="wa_recipient_skipped_en">Recipient skipped — ready for the next one</string>
+
+    <!-- Phone actions on notifications -->
+    <string name="notif_action_copy_phone">📋 نسخ الرقم</string>
+    <string name="notif_action_copy_phone_en">📋 Copy Number</string>
+    <string name="notif_action_call">📞 اتصال</string>
+    <string name="notif_action_call_en">📞 Call</string>
+    <string name="notif_phone_copied">✅ تم نسخ رقم الجوال: %1$s</string>
+    <string name="notif_phone_copied_en">✅ Phone number copied: %1$s</string>
+    <string name="dialer_not_found">تعذّر فتح تطبيق الاتصال</string>
+    <string name="dialer_not_found_en">Could not open phone dialer</string>
 </resources>

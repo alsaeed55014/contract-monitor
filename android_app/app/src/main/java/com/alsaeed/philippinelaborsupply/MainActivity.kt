@@ -7,6 +7,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -1997,6 +1999,41 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun deleteNotificationFromInbox(id: String) {
             SessionStore.deleteNotificationFromInbox(this@MainActivity, id)
+        }
+
+        @JavascriptInterface
+        fun copyToClipboard(text: String?) {
+            val clean = text?.trim().orEmpty()
+            if (clean.isEmpty()) return
+            mainHandler.post {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("phone", clean))
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openDialer(phone: String?) {
+            val clean = PhoneExtractor.cleanCandidate(phone)
+            if (clean.isEmpty()) return
+            mainHandler.post {
+                val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (!openExternalIntent(intent)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        NativeStrings.s(
+                            this@MainActivity,
+                            R.string.dialer_not_found,
+                            R.string.dialer_not_found_en
+                        ),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
 
         @JavascriptInterface

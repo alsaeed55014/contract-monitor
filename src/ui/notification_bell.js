@@ -60,6 +60,109 @@
     return String(v);
   }
 
+  function normalizeDigits(text) {
+    var raw = str(text);
+    if (!raw) return '';
+    return raw
+      .replace(/[٠-٩]/g, function (ch) { return String(ch.charCodeAt(0) - 0x0660); })
+      .replace(/[۰-۹]/g, function (ch) { return String(ch.charCodeAt(0) - 0x06F0); });
+  }
+
+  function normalizePhoneLabel(text) {
+    var s = normalizeDigits(text).toLowerCase();
+    s = s.replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+    return s.replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+  }
+
+  function hasPhoneLabel(text) {
+    var raw = str(text);
+    if (!raw.replace(/^\s+|\s+$/g, '')) return false;
+    var re = /(?:phone|mobile|telephone|whatsapp|contact\s*number|\btel\b|\bcell\b|جوال|موبايل|موبيل|هاتف|تليفون|تلفون|واتساب)/i;
+    return re.test(raw) || re.test(normalizePhoneLabel(raw));
+  }
+
+  function cleanPhoneNumber(raw) {
+    var text = normalizeDigits(raw);
+    if (!text.replace(/^\s+|\s+$/g, '')) return '';
+    // Spreadsheet cells sometimes expose numeric mobile values as "050... .0".
+    text = text.replace(/(\d)\.0(?!\d)/g, '$1');
+    var re = /(?:\+|00)?\d(?:[\s().\-]{0,2}\d){6,14}(?!\d)/g;
+    var dateRe = /^\d{4}[-\/.]\d{1,2}[-\/.]\d{1,2}$|^\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4}$/;
+    var match;
+    while ((match = re.exec(text))) {
+      var token = match[0].replace(/^\s+|\s+$/g, '');
+      if (dateRe.test(token)) continue;
+      var digits = token.replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 17) continue;
+      if (/^0+$/.test(digits)) continue;
+      if (token.charAt(0) === '+' || digits.indexOf('00') === 0) {
+        var rest = digits.indexOf('00') === 0 ? digits.slice(2) : digits;
+        if (rest.length < 7 || rest.length > 15) continue;
+        return '+' + rest;
+      }
+      if (digits.length > 15) continue;
+      // Leading zero lost by a numeric spreadsheet cell (Saudi 5XXXXXXXX).
+      if (digits.length === 9 && digits.charAt(0) === '5') return '0' + digits;
+      return digits;
+    }
+    return '';
+  }
+
+  function strictMobileFromText(text) {
+    var normalized = normalizeDigits(text);
+    if (!normalized) return '';
+    var re = /(?:^|[^\d+])((?:\+|00)?966[\s\-]?5|05)[\s\-]?\d(?:[\s\-]?\d){7}(?!\d)/g;
+    var match;
+    while ((match = re.exec(normalized))) {
+      var phone = cleanPhoneNumber(match[0]);
+      if (phone) return phone;
+    }
+    return '';
+  }
+
+  function extractPhoneFromItem(item, bodyAr, bodyEn, details) {
+    if (root.viewerMode) return '';
+    var explicit = cleanPhoneNumber(item && item.phone);
+    if (explicit) return explicit;
+    var texts = [str(bodyAr), str(bodyEn)];
+    var t, lines, line, phone;
+    for (t = 0; t < texts.length; t++) {
+      lines = texts[t].split(/\r?\n/);
+      for (var li = 0; li < lines.length; li++) {
+        line = lines[li];
+        if (!line) continue;
+        if (line.indexOf('📱') !== -1 || hasPhoneLabel(line)) {
+          phone = strictMobileFromText(line) || cleanPhoneNumber(line);
+          if (phone) return phone;
+        }
+      }
+    }
+    var cells = asArray(details);
+    for (var d = 0; d < cells.length; d++) {
+      var cell = cells[d] || {};
+      if (hasPhoneLabel(cell.label) || hasPhoneLabel(cell.label_en)) {
+        phone = cleanPhoneNumber(cell.value) || cleanPhoneNumber(cell.value_en);
+        if (phone) return phone;
+      }
+    }
+    for (t = 0; t < texts.length; t++) {
+      phone = strictMobileFromText(texts[t]);
+      if (phone) return phone;
+    }
+    return '';
+  }
+
+  function normalizeWhatsAppPhone(phone) {
+    var digits = normalizeDigits(phone).replace(/\D/g, '');
+    if (digits.indexOf('00') === 0) digits = digits.slice(2);
+    if (digits.length === 10 && digits.indexOf('05') === 0) {
+      digits = '966' + digits.slice(1);
+    } else if (digits.length === 9 && digits.charAt(0) === '5') {
+      digits = '966' + digits;
+    }
+    return digits;
+  }
+
   function cleanId(item, index) {
     var id = str(item && item.id).trim();
     if (id) return id;
@@ -152,6 +255,7 @@
       bodyAr = redactViewerBody(bodyAr);
       bodyEn = redactViewerBody(bodyEn);
     }
+    var details = normalizeDetails(item.details);
     var normalized = {
       id: str(item.id).trim(),
       title: str(titleAr),
@@ -161,7 +265,8 @@
       time: str(item.time),
       type: str(item.type),
       read: !!item.read,
-      details: normalizeDetails(item.details)
+      details: details,
+      phone: root.viewerMode ? '' : extractPhoneFromItem(item, bodyAr, bodyEn, details)
     };
     if (!normalized.id) normalized.id = cleanId(normalized, index);
     return normalized;
@@ -205,7 +310,12 @@
       customerDetailsTitle: isEn ? '📋 Customer Request Details' : '📋 بيانات طلب العميل',
       noDetails: isEn
         ? 'No additional table details are available for this notification.'
-        : 'لا توجد تفاصيل إضافية من الجدول متاحة لهذا الإشعار.'
+        : 'لا توجد تفاصيل إضافية من الجدول متاحة لهذا الإشعار.',
+      copyPhone: isEn ? '📋 Copy Number' : '📋 نسخ الرقم',
+      callPhone: isEn ? '📞 Call' : '📞 اتصال',
+      whatsappPhone: isEn ? '💬 WhatsApp' : '💬 واتساب',
+      phoneCopied: isEn ? 'Phone number copied' : 'تم نسخ رقم الجوال',
+      phoneCopyFailed: isEn ? 'Could not copy phone number' : 'تعذّر نسخ رقم الجوال'
     };
   }
 
@@ -425,6 +535,51 @@
           if (texts.body) {
             card.appendChild(makeEl('div', 'pls-notif-item-body', texts.body));
           }
+          // Extracted mobile number (when present in the notification details/body).
+          // Hidden for viewer accounts and when no usable number was found.
+          if (it.phone && !root.viewerMode) {
+            var phoneBox = makeEl('div', 'pls-notif-phone');
+            phoneBox.dataset.phone = it.phone;
+            phoneBox.appendChild(makeEl('span', 'pls-notif-phone-icon', '📱'));
+            var phoneNum = makeEl('span', 'pls-notif-phone-number', it.phone);
+            phoneNum.setAttribute('dir', 'ltr');
+            phoneBox.appendChild(phoneNum);
+            var phoneActions = makeEl('div', 'pls-notif-phone-actions');
+            var copyPhoneBtn = makeEl('button', 'pls-notif-phone-btn pls-notif-phone-copy', T.copyPhone);
+            copyPhoneBtn.type = 'button';
+            copyPhoneBtn.title = T.copyPhone;
+            copyPhoneBtn.setAttribute('aria-label', T.copyPhone + ' ' + it.phone);
+            var callPhoneBtn = makeEl('button', 'pls-notif-phone-btn pls-notif-phone-call', T.callPhone);
+            callPhoneBtn.type = 'button';
+            callPhoneBtn.title = T.callPhone;
+            callPhoneBtn.setAttribute('aria-label', T.callPhone + ' ' + it.phone);
+            var waPhoneBtn = makeEl('button', 'pls-notif-phone-btn pls-notif-phone-wa', T.whatsappPhone);
+            waPhoneBtn.type = 'button';
+            waPhoneBtn.title = T.whatsappPhone;
+            waPhoneBtn.setAttribute('aria-label', T.whatsappPhone + ' ' + it.phone);
+            (function (phoneNumber) {
+              copyPhoneBtn.addEventListener('click', function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                copyPhoneNumber(phoneNumber);
+              });
+              callPhoneBtn.addEventListener('click', function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                dialPhoneNumber(phoneNumber);
+              });
+              waPhoneBtn.addEventListener('click', function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                openWhatsAppNumber(phoneNumber);
+              });
+            })(it.phone);
+            phoneActions.appendChild(copyPhoneBtn);
+            phoneActions.appendChild(callPhoneBtn);
+            phoneActions.appendChild(waPhoneBtn);
+            phoneBox.appendChild(phoneActions);
+            card.appendChild(phoneBox);
+          }
           // Action buttons: delete + view details
           var actions = makeEl('div', 'pls-notif-item-actions');
           // Delete button
@@ -515,6 +670,7 @@
             card.addEventListener('click', function(ev) {
               var target = ev && ev.target;
               if (isInsideClass(target, card, 'pls-notif-action')) return;
+              if (isInsideClass(target, card, 'pls-notif-phone')) return;
               if (isInsideClass(target, card, 'pls-notif-details')) return;
               toggleDetails(itemId);
             });
@@ -572,6 +728,16 @@
             if ((!nativeItem.details || !nativeItem.details.length) && fromPayload && fromPayload.length) {
               nativeItem.details = fromPayload;
             }
+            if (!root.viewerMode) {
+              nativeItem.phone = extractPhoneFromItem(
+                nativeItem,
+                nativeItem.body,
+                nativeItem.body_en,
+                nativeItem.details
+              );
+            } else {
+              nativeItem.phone = '';
+            }
             nativeIds[nativeItem.id] = true;
             nativeItems.push(nativeItem);
           }
@@ -626,7 +792,7 @@
       setPanelOpen(!root.panelOpen);
     }
 
-    function showToast(text) {
+    function showToast(text, icon) {
       if (!text) return;
       try {
         var old = document.getElementById('pls-action-toast');
@@ -635,13 +801,130 @@
         toast.id = 'pls-action-toast';
         toast.setAttribute('role', 'status');
         toast.setAttribute('dir', lang === 'en' ? 'ltr' : 'rtl');
-        toast.appendChild(makeEl('span', 'pls-action-toast-icon', '✅'));
+        toast.appendChild(makeEl('span', 'pls-action-toast-icon', icon || '✅'));
         toast.appendChild(makeEl('span', 'pls-action-toast-text', text));
         document.body.appendChild(toast);
         setTimeout(function () {
           if (toast.parentNode) toast.parentNode.removeChild(toast);
         }, 4200);
       } catch (e) {}
+    }
+
+    function legacyCopyText(text) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        if (typeof ta.setSelectionRange === 'function') {
+          try { ta.setSelectionRange(0, text.length); } catch (e) {}
+        }
+        var ok = false;
+        try {
+          ok = !!(document.execCommand && document.execCommand('copy'));
+        } catch (e2) {
+          ok = false;
+        }
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
+        return ok;
+      } catch (e3) {
+        return false;
+      }
+    }
+
+    function copyTextToClipboard(text, done) {
+      var value = str(text);
+      var finished = false;
+      function finish(ok) {
+        if (finished) return;
+        finished = true;
+        if (typeof done === 'function') {
+          try { done(!!ok); } catch (e) {}
+        }
+      }
+      var br = window.AndroidBridge;
+      if (br && typeof br.copyToClipboard === 'function') {
+        try {
+          br.copyToClipboard(value);
+          finish(true);
+          return;
+        } catch (e) {}
+      }
+      var nav = window.navigator;
+      if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        try {
+          var promise = nav.clipboard.writeText(value);
+          if (promise && typeof promise.then === 'function') {
+            promise.then(function () { finish(true); }, function () { finish(legacyCopyText(value)); });
+          } else {
+            finish(true);
+          }
+          return;
+        } catch (e2) {}
+      }
+      finish(legacyCopyText(value));
+    }
+
+    function copyPhoneNumber(phone) {
+      var value = cleanPhoneNumber(phone) || str(phone);
+      if (!value) return;
+      copyTextToClipboard(value, function (ok) {
+        if (ok) showToast(T.phoneCopied + ': ' + value);
+        else showToast(T.phoneCopyFailed, '⚠️');
+      });
+    }
+
+    function dialPhoneNumber(phone) {
+      var value = cleanPhoneNumber(phone) || str(phone);
+      var tel = value.replace(/[^\d+]/g, '');
+      if (!tel) return;
+      var br = window.AndroidBridge;
+      if (br && typeof br.openDialer === 'function') {
+        try {
+          br.openDialer(tel);
+          return;
+        } catch (e) {}
+      }
+      try {
+        var link = document.createElement('a');
+        link.href = 'tel:' + tel;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        if (typeof link.click === 'function') link.click();
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch (e2) {
+        try { window.location.href = 'tel:' + tel; } catch (e3) {}
+      }
+    }
+
+    function openWhatsAppNumber(phone) {
+      var digits = normalizeWhatsAppPhone(phone);
+      if (!digits) return;
+      var br = window.AndroidBridge;
+      if (br && typeof br.sendSingleWhatsApp === 'function') {
+        try {
+          br.sendSingleWhatsApp(digits, '', '');
+          return;
+        } catch (e) {}
+      }
+      var url = 'https://wa.me/' + digits;
+      try {
+        var link = document.createElement('a');
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        if (typeof link.click === 'function') link.click();
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch (e2) {
+        try { window.open(url, '_blank'); } catch (e3) {}
+      }
     }
 
     function clearAll() {

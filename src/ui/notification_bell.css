@@ -249,6 +249,78 @@
     overflow-wrap: anywhere;
 }
 
+.pls-notif-phone {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: 8px;
+    padding: 7px 9px;
+    border-radius: 10px;
+    border: 1px solid rgba(212, 175, 55, 0.32);
+    background: rgba(212, 175, 55, 0.08);
+    cursor: default;
+}
+
+.pls-notif-phone-icon {
+    font-size: 0.95rem;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.pls-notif-phone-number {
+    color: #FFFFFF;
+    font-family: 'Inter', 'Cairo', sans-serif;
+    font-size: 0.82rem;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    direction: ltr;
+    unicode-bidi: isolate;
+    user-select: all;
+    -webkit-user-select: all;
+    flex: 0 1 auto;
+}
+
+.pls-notif-phone-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-inline-start: auto;
+}
+
+.pls-notif-phone-btn {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    width: auto !important;
+    min-height: 28px !important;
+    padding: 4px 8px !important;
+    margin: 0 !important;
+    border-radius: 8px !important;
+    border: 1px solid rgba(212, 175, 55, 0.36) !important;
+    background: rgba(0, 0, 0, 0.28) !important;
+    color: #F2D57E !important;
+    font-family: 'Cairo', 'Inter', sans-serif !important;
+    font-size: 0.68rem !important;
+    font-weight: 700 !important;
+    line-height: 1.25 !important;
+    cursor: pointer !important;
+    box-shadow: none !important;
+    white-space: nowrap;
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.pls-notif-phone-btn:hover {
+    background: rgba(212, 175, 55, 0.2) !important;
+    border-color: rgba(212, 175, 55, 0.65) !important;
+}
+
+.pls-notif-phone-btn:active {
+    transform: scale(0.96);
+}
+
 .pls-notif-item {
     cursor: pointer;
 }

@@ -95,6 +95,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- Handles notification actions (copy extracted phone number to clipboard) -->
+        <receiver
+            android:name=".NotificationActionReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- FileProvider for safely opening downloaded PDF/Excel/CV files -->
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -19,6 +19,11 @@ import os
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+try:
+    from src.core.phone_extract import extract_phone_from_item
+except ImportError:
+    from core.phone_extract import extract_phone_from_item
+
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
 _CSS_PATH = os.path.join(_UI_DIR, "notification_bell.css")
 _JS_PATH = os.path.join(_UI_DIR, "notification_bell.js")
@@ -198,10 +203,21 @@ def normalize_session_notifications(
                 body_ar = to_ar_body(body_ar)
             except Exception:
                 pass
+        details = _sanitize_details(item.get("details"), viewer=viewer)
+        phone = ""
         if viewer:
             body_ar = _redact_viewer_body(body_ar)
             body_en = _redact_viewer_body(body_en)
-        out.append({
+        else:
+            phone = extract_phone_from_item({
+                "phone": item.get("phone"),
+                "title": title_ar,
+                "title_en": title_en,
+                "body": body_ar,
+                "body_en": body_en,
+                "details": details,
+            })
+        normalized = {
             "id": _clean_text(item.get("id")),
             "title": title_ar,
             "body": body_ar,
@@ -209,8 +225,11 @@ def normalize_session_notifications(
             "body_en": body_en,
             "time": _clean_text(item.get("time")),
             "type": _clean_text(item.get("type")),
-            "details": _sanitize_details(item.get("details"), viewer=viewer),
-        })
+            "details": details,
+        }
+        if phone:
+            normalized["phone"] = phone
+        out.append(normalized)
     return out
 
 
@@ -233,10 +252,21 @@ def normalize_snapshot_notifications(
                 body_ar = to_ar_body(body_ar)
             except Exception:
                 pass
+        details = _sanitize_details(item.get("details"), viewer=viewer)
+        phone = ""
         if viewer:
             body_ar = _redact_viewer_body(body_ar)
             body_en = _redact_viewer_body(body_en)
-        out.append({
+        else:
+            phone = extract_phone_from_item({
+                "phone": item.get("phone"),
+                "title": title_ar,
+                "title_en": title_en,
+                "body": body_ar,
+                "body_en": body_en,
+                "details": details,
+            })
+        normalized = {
             "id": _clean_text(item.get("id")),
             "title": title_ar,
             "body": body_ar,
@@ -244,8 +274,11 @@ def normalize_snapshot_notifications(
             "body_en": body_en,
             "time": _clean_text(item.get("time")),
             "type": _clean_text(item.get("type")),
-            "details": _sanitize_details(item.get("details"), viewer=viewer),
-        })
+            "details": details,
+        }
+        if phone:
+            normalized["phone"] = phone
+        out.append(normalized)
     return out
 
 
