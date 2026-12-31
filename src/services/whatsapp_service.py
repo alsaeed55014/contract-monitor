@@ -2915,7 +2915,7 @@ class WhatsAppService:
                                         print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: ENTER pressed on fresh caption (wave {_wave + 1})")
                                     else:
                                         try:
-                                            ActionChains(self.driver).key_down(Keys.CONTROL).send_keys(Keys.ENTER).perform()
+                                            ActionChains(self.driver).key_down(Keys.CONTROL).send_keys(Keys.ENTER).key_up(Keys.CONTROL).perform()
                                         except Exception:
                                             _fresh_cap.send_keys(Keys.ENTER)
                                         print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: Ctrl+ENTER pressed on fresh caption (wave {_wave + 1})")
