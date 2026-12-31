@@ -1332,7 +1332,7 @@ class WhatsAppService:
         # Fallback أخير: أي زر إرسال ظاهر في الصفحة (قد يكون داخل معاينة المرفق)
         try:
             candidates = self.driver.find_elements(By.XPATH,
-                '//*[@role="button" or self::button][.//span[contains(@data-icon,"send")] or .//*[@data-icon="send"]]'
+                '//*[@role="button" or self::button][.//span[contains(@data-icon,"send")] or .//*[@data-icon="send"] or .//span[contains(@data-icon,"wds-ic-send")] or @aria-label="Send" or @aria-label="إرسال" or @aria-label="ارسل"]'
             )
             visible = []
             for e in candidates:
@@ -1348,6 +1348,53 @@ class WhatsAppService:
                 return e
         except Exception:
             pass
+
+        # Fallback JS: اضغط مباشرة على أيقونة/زر الإرسال الظاهر داخل المعاينة
+        try:
+            clicked = self.driver.execute_script("""
+                const sels = [
+                    '[data-testid="media-send-button"]',
+                    '[aria-label="Send"]',
+                    '[aria-label="إرسال"]',
+                    '[aria-label="ارسل"]',
+                    'span[data-icon="send"]',
+                    'span[data-icon="wds-ic-send-filled"]',
+                    'span[data-icon="wds-ic-send"]',
+                    'span[data-testid="send"]',
+                    '[data-icon="send"]'
+                ];
+                const nodes = [];
+                for (const sel of sels) {
+                    for (const n of document.querySelectorAll(sel)) nodes.push(n);
+                }
+                // Prefer nodes inside dialog/drawer/media preview
+                const inPreview = nodes.filter(n => n.closest('[role="dialog"], [data-testid*="media"], [data-testid*="drawer"], [data-testid*="attachment"]'));
+                const pool = inPreview.length ? inPreview : nodes;
+                const visible = pool.filter(n => {
+                    const r = n.getBoundingClientRect();
+                    const st = window.getComputedStyle(n);
+                    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                });
+                if (!visible.length) return false;
+                const n = visible[visible.length - 1];
+                const btn = n.closest('[role="button"],button,[aria-label="Send"],[aria-label="إرسال"]') || n;
+                btn.scrollIntoView({block:'center'});
+                const r = btn.getBoundingClientRect();
+                const opts = {bubbles:true,cancelable:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,view:window};
+                for (const type of ['pointerdown','mousedown','pointerup','mouseup','click']) {
+                    try {
+                        if (type.startsWith('pointer')) btn.dispatchEvent(new PointerEvent(type, Object.assign({}, opts, {pointerType:'mouse'})));
+                        else btn.dispatchEvent(new MouseEvent(type, opts));
+                    } catch(e) {}
+                }
+                try { btn.click(); } catch(e) {}
+                return true;
+            """)
+            if clicked:
+                print(f"[{time.strftime('%H:%M:%S')}] ✅ _find_attachment_send_button: JS fallback click dispatched")
+                return "JS_CLICKED"
+        except Exception as e:
+            print(f"[{time.strftime('%H:%M:%S')}] ⚠️ _find_attachment_send_button: JS fallback failed: {e}")
 
         print(f"[{time.strftime('%H:%M:%S')}] ❌ _find_attachment_send_button: No attachment send button found")
         return None
@@ -2739,7 +2786,9 @@ class WhatsAppService:
                             # B. زر إرسال المعاينة
                             media_send_btn = self._find_attachment_send_button()
                             print(f"[{time.strftime('%H:%M:%S')}] 🔘 ATTACHMENT_SEND: button found: {media_send_btn is not None} (wave {_wave + 1})")
-                            if media_send_btn is not None:
+                            if media_send_btn == "JS_CLICKED":
+                                print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: JS fallback click was dispatched inside finder")
+                            elif media_send_btn is not None:
                                 if self._js_click(media_send_btn):
                                     print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: JS click dispatched")
                                 try:
