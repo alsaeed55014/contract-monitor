@@ -2652,15 +2652,14 @@ class WhatsAppService:
                         if caption_input is None:
                             print(f"[{time.strftime('%H:%M:%S')}] ⚠️ PDF_UPLOAD_COMPLETED: No visible caption input (document may have no caption box)")
 
-                        # 💬 حقن الرسالة كتعليق (Caption) مع المستند: إرسال واحد فقط
-                        # للمستند + النص معاً — يمنع تكرار الرسالة ويحافظ على
-                        # الأسطر كما هي. إن تعذر الحقن نرسل النص بعده منفصلاً.
-                        caption_injected = False
-                        if message and caption_input is not None:
+                        # 💬 حقن الرسالة كتعليق (Caption) مع المرفق الأول فقط:
+                        # إرسال واحد للمرفق + النص معاً — يمنع تكرار الرسالة.
+                        # إن تعذر الحقن نرسل النص بعده منفصلاً.
+                        if message and (not caption_injected) and caption_input is not None:
                             try:
                                 if self._inject_text_to_input(caption_input, message):
                                     caption_injected = True
-                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ CAPTION_INJECTED: Message injected as document caption (single send)")
+                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ CAPTION_INJECTED: Message injected as attachment caption (single send)")
                                 else:
                                     print(f"[{time.strftime('%H:%M:%S')}] ⚠️ CAPTION_INJECTED: Caption injection failed, will send text separately after")
                                 time.sleep(1.0)
