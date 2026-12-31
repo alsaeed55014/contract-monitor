@@ -1750,11 +1750,13 @@ def render_whatsapp_page():
                         })
                     disp_df = pd.DataFrame(display_rows)
 
-                    # multiselect باستخدام options مبسطة (الاسم + رقم الهاتف)
-                    options_list = [
-                        f"{r['name']} | 📱 {r['phone']} | {r['city']} | {r['source']}"
-                        for r in filtered
-                    ]
+                    def _fmt_sys_customer_option(idx: int) -> str:
+                        r = filtered[idx]
+                        name = str(r.get('name', '') or '').strip()
+                        phone = str(r.get('phone', '') or '').strip()
+                        if name.lower() in ('', '-', 'none', 'nan', 'غير محدد', 'عميل'):
+                            return f"📱 {phone}"
+                        return f"{name} | 📱 {phone}"
 
                     # إظهار الجدول للمعاينة مع العنوان
                     st.markdown("### 📊 جدول نتائج البحث الشامل")
@@ -1778,12 +1780,31 @@ def render_whatsapp_page():
                     )
 
                     st.markdown("**اختر السجلات للإضافة:**")
+                    st.markdown(
+                        """
+                        <style>
+                        [class*="st-key-wa_emp_sys_multiselect_new"] span[data-baseweb="tag"] {
+                            max-width: none !important;
+                            height: auto !important;
+                            white-space: nowrap !important;
+                            padding: 4px 10px !important;
+                        }
+                        [class*="st-key-wa_emp_sys_multiselect_new"] span[data-baseweb="tag"] span {
+                            max-width: none !important;
+                            overflow: visible !important;
+                            text-overflow: unset !important;
+                            white-space: nowrap !important;
+                        }
+                        </style>
+                        """,
+                        unsafe_allow_html=True,
+                    )
                     selected_sys = st.multiselect(
                         "✅ حدد العملاء المراد إرسالهم",
-                        options=options_list,
-                        default=options_list,
+                        options=list(range(len(filtered))),
+                        default=list(range(len(filtered))),
                         key="wa_emp_sys_multiselect_new",
-                        format_func=lambda x: x
+                        format_func=_fmt_sys_customer_option
                     )
 
                     btn_col1, btn_col2 = st.columns(2)
@@ -1796,18 +1817,15 @@ def render_whatsapp_page():
                         ):
                             extracted = []
                             seen_phones = set()
-                            for opt in selected_sys:
-                                # استخراج رقم الهاتف من الخيار
-                                try:
-                                    parts = opt.split('|')
-                                    raw_name = parts[0].strip()
-                                    raw_phone = parts[1].replace('📱', '').strip() if len(parts) > 1 else ''
+                            for idx in selected_sys:
+                                if 0 <= idx < len(filtered):
+                                    r = filtered[idx]
+                                    raw_name = str(r.get('name', '') or '').strip()
+                                    raw_phone = str(r.get('phone', '') or '')
                                     c_phone = "".join(filter(str.isdigit, raw_phone))
                                     if c_phone and len(c_phone) >= 8 and c_phone not in seen_phones:
                                         seen_phones.add(c_phone)
-                                        extracted.append({'name': raw_name, 'phone': c_phone, 'is_sent': False})
-                                except Exception:
-                                    pass
+                                        extracted.append({'name': raw_name or 'عميل', 'phone': c_phone, 'is_sent': False})
                             st.session_state.wa_emp_targets = extracted
                             try:
                                 track_current_action(
