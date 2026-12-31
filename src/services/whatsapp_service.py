@@ -1290,15 +1290,25 @@ class WhatsAppService:
         selectors = [
             '//*[@data-icon="send"]/ancestor::*[@role="button"][1]',
             '//*[@data-icon="send"]/ancestor::button[1]',
-            '//div[contains(@data-testid, "media")]//*[@role="button"][.//*[@data-icon="send"]]',
-            '//div[contains(@data-testid, "drawer")]//*[@role="button"][.//*[@data-icon="send"]]',
+            '//span[contains(@data-icon,"send")]/ancestor::*[@role="button"][1]',
+            '//span[contains(@data-icon,"send")]/ancestor::button[1]',
+            '//*[@aria-label="Send" or @aria-label="إرسال" or @aria-label="ارسل"]/ancestor::*[@role="button"][1]',
+            '//*[@aria-label="Send" or @aria-label="إرسال" or @aria-label="ارسل"]',
+            '//div[@role="dialog"]//*[@data-icon="send"]/ancestor::*[@role="button"][1]',
+            '//div[@role="dialog"]//span[contains(@data-icon,"send")]/ancestor::*[@role="button"][1]',
+            '//div[contains(@data-testid, "media")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")]]]',
+            '//div[contains(@data-testid, "drawer")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")]]]',
+            '//div[contains(@data-testid, "media-caption")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")]]]',
             '//div[contains(@data-testid, "media-send-button")]',
             '//div[contains(@data-testid, "drawer")]//button[contains(@data-testid, "send")]',
             '//div[contains(@data-testid, "media-preview")]//button[contains(@data-testid, "send")]',
             '//footer//button[@data-testid="compose-btn-send"]',
             '//footer//button[contains(@data-testid, "send")]',
+            '//footer//*[@role="button"][@aria-label="Send" or @aria-label="إرسال" or @aria-label="ارسل"]',
             '//span[@data-icon="send"]/parent::button',
             '//span[@data-icon="send"]/parent::*',
+            '//span[contains(@data-icon,"send")]/parent::*[@role="button"]',
+            '//span[contains(@data-icon,"send")]/parent::*',
         ]
 
         for i, sel in enumerate(selectors):
@@ -1313,6 +1323,26 @@ class WhatsAppService:
                         continue
             except Exception:
                 continue
+
+        # Fallback أخير: أي زر إرسال ظاهر في الصفحة (قد يكون داخل معاينة المرفق)
+        try:
+            candidates = self.driver.find_elements(By.XPATH,
+                '//*[@role="button" or self::button][.//span[contains(@data-icon,"send")] or .//*[@data-icon="send"]]'
+            )
+            visible = []
+            for e in candidates:
+                try:
+                    if e.is_displayed() and e.is_enabled():
+                        visible.append(e)
+                except Exception:
+                    continue
+            if visible:
+                # آخر زر ظاهر عادة هو زر إرسال معاينة المرفق
+                e = visible[-1]
+                print(f"[{time.strftime('%H:%M:%S')}] ✅ _find_attachment_send_button: Found via broad fallback (visible send buttons={len(visible)})")
+                return e
+        except Exception:
+            pass
 
         print(f"[{time.strftime('%H:%M:%S')}] ❌ _find_attachment_send_button: No attachment send button found")
         return None
@@ -1398,9 +1428,8 @@ class WhatsAppService:
             try:
                 els = self.driver.find_elements(By.XPATH,
                     '//div[contains(@data-testid,"toast") or @role="alert"'
-                    ' or contains(@data-testid,"notification") or contains(@data-testid,"modal")'
-                    ' or contains(@data-testid,"media-preview") or contains(@data-testid,"drawer")]'
-                    '//*[contains(text(),"غير مدعوم") or contains(text(),"not supported")]')
+                    ' or contains(@data-testid,"notification") or contains(@data-testid,"modal")]'
+                    '//*[contains(text(),"غير مدعوم") or contains(text(),"not supported") or contains(text(),"can\'t send") or contains(text(),"Couldn\'t send")]')
                 after = [e for e in els if e.is_displayed()]
                 if any(t not in (before_toasts or []) for t in after):
                     return "toast"
