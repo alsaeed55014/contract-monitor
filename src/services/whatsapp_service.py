@@ -1399,6 +1399,75 @@ class WhatsAppService:
         print(f"[{time.strftime('%H:%M:%S')}] ❌ _find_attachment_send_button: No attachment send button found")
         return None
 
+    def _click_all_preview_send_candidates(self):
+        """النقر على كل عناصر التحكم المرشحة كزر إرسال داخل معاينة المرفق.
+
+        الأولوية لما داخل الحوار/الدرج/المعاينة، مع أحداث Pointer/Mouse كاملة.
+        يُرجع عدد العناصر التي تم النقر عليها (قد يكون الزر الصحيح بينها حتى
+        لو تعذّر تمييزه بشكل موثوق عبر XPath واحد).
+        """
+        if not self.driver:
+            return 0
+        try:
+            clicked = self.driver.execute_script("""
+                const sels = [
+                    '[data-testid*="media-send"]',
+                    '[data-icon*="send"]',
+                    '[data-testid="send"]',
+                    '[aria-label="Send"]',
+                    '[aria-label="إرسال"]',
+                    '[aria-label="ارسل"]',
+                    '[data-testid="compose-btn-send"]'
+                ];
+                const seen = new Set();
+                const items = [];
+                function clickable(el) {
+                    return el.closest('[role="button"],button,[data-testid*="media-send"],[aria-label="Send"],[aria-label="إرسال"]') || el;
+                }
+                for (const sel of sels) {
+                    for (const n of document.querySelectorAll(sel)) {
+                        const btn = clickable(n);
+                        if (seen.has(btn)) continue;
+                        seen.add(btn);
+                        const r = btn.getBoundingClientRect();
+                        const st = window.getComputedStyle(btn);
+                        if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;
+                        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+                        const inPreview = !!btn.closest('[role="dialog"],[data-testid*="media"],[data-testid*="drawer"],[data-testid*="attachment"],[data-testid*="caption"]');
+                        const inFooter = !!btn.closest('footer');
+                        let score = 0;
+                        if (inPreview) score += 100;
+                        if (!inFooter) score += 10;
+                        score += r.top;
+                        items.push({btn: btn, score: score});
+                    }
+                }
+                items.sort(function(a, b) { return b.score - a.score; });
+                let clicked = 0;
+                for (const item of items) {
+                    const btn = item.btn;
+                    try {
+                        btn.scrollIntoView({block: 'center'});
+                        const r = btn.getBoundingClientRect();
+                        const opts = {bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, view: window};
+                        for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                            try {
+                                if (t.indexOf('pointer') === 0) btn.dispatchEvent(new PointerEvent(t, Object.assign({}, opts, {pointerType: 'mouse'})));
+                                else btn.dispatchEvent(new MouseEvent(t, opts));
+                            } catch (e) {}
+                        }
+                        try { btn.click(); } catch (e) {}
+                        clicked++;
+                    } catch (e) {}
+                }
+                return clicked;
+            """)
+            print(f"[{time.strftime('%H:%M:%S')}] 🔘 _click_all_preview_send_candidates: clicked={clicked}")
+            return int(clicked or 0)
+        except Exception as e:
+            print(f"[{time.strftime('%H:%M:%S')}] ⚠️ _click_all_preview_send_candidates failed: {e}")
+            return 0
+
     def _js_click(self, el):
         """نقرة JavaScript كاملة (mousedown/mouseup/click) — الأنجح مع React."""
         try:
@@ -2614,19 +2683,87 @@ class WhatsAppService:
                             time.sleep(2.5)
                             print(f"[{time.strftime('%H:%M:%S')}] ⏳ PDF_UPLOAD_STARTED: Waiting for preview to settle...")
                         else:
-                            # الوسائط: المسار المباشر
-                            target_input = _get_target_file_input(ext)
-                            if not target_input:
-                                print(f"[{time.strftime('%H:%M:%S')}] ❌ ATTACHMENT_SELECTED: Failed to find file input for ext: {ext}")
+                            # الوسائط (صور/فيديو): جرّب مداخل الملفات بالتوالي حتى تظهر
+                            # المعاينة، وإن تعذّر جرّب مدخل المستندات (نفس مسار PDF
+                            # الناجح) كاحتياط أخير حتى لا يُفقد الفيديو أبداً.
+                            _media_uploaded = False
+                            _media_trail = []
+                            for _m_round in range(4):
+                                if _m_round > 0:
+                                    try:
+                                        _dismiss_layer()
+                                    except Exception:
+                                        pass
+                                    time.sleep(1.0)
+                                    try:
+                                        _open_attach_menu()
+                                    except Exception:
+                                        pass
+                                    time.sleep(1.0)
+                                try:
+                                    _inputs_now = self.driver.find_elements(By.XPATH, '//input[@type="file"]')
+                                except Exception:
+                                    _inputs_now = []
+                                if not _inputs_now:
+                                    _media_trail.append(f"r{_m_round + 1}:no-input")
+                                    continue
+                                if _m_round == 0:
+                                    _first_inp = _get_target_file_input(ext)
+                                    _cand_list = [_first_inp] if _first_inp is not None else _inputs_now[:1]
+                                elif _m_round == 1:
+                                    _cand_list = [f for f in _inputs_now if ("image" in (f.get_attribute("accept") or "").lower() or "video" in (f.get_attribute("accept") or "").lower())][:1] or _inputs_now[:1]
+                                elif _m_round == 2:
+                                    _cand_list = sorted(_inputs_now, key=_input_doc_score)[:1]
+                                else:
+                                    _cand_list = list(reversed(_inputs_now))[:1]
+                                _mf = _cand_list[0]
+                                try:
+                                    _mf_acc = (_mf.get_attribute("accept") or "")
+                                except Exception:
+                                    _mf_acc = ""
+                                try:
+                                    _before_m = _visible_toasts()
+                                except Exception:
+                                    _before_m = []
+                                try:
+                                    _mf.send_keys(ready_path)
+                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ MEDIA_UPLOAD: path sent (round {_m_round + 1}, accept='{_mf_acc}')")
+                                except Exception as e:
+                                    print(f"[{time.strftime('%H:%M:%S')}] ⚠️ MEDIA_UPLOAD: send_keys failed (round {_m_round + 1}): {e}")
+                                    _media_trail.append(f"r{_m_round + 1}:sendkeys-fail")
+                                    continue
+                                time.sleep(1.0)
+                                _mt0 = time.time()
+                                _m_rejected = False
+                                while time.time() - _mt0 < 15:
+                                    if _doc_preview_now():
+                                        _media_uploaded = True
+                                        break
+                                    try:
+                                        _vids = self.driver.find_elements(By.XPATH, '//video[contains(@src,"blob:")] | //img[contains(@src,"blob:")]')
+                                        if _vids and any(v.is_displayed() for v in _vids):
+                                            _media_uploaded = True
+                                            break
+                                    except Exception:
+                                        pass
+                                    try:
+                                        _new_mt = [t for t in _visible_toasts() if t not in _before_m]
+                                    except Exception:
+                                        _new_mt = []
+                                    if _new_mt:
+                                        _media_trail.append(f"r{_m_round + 1}:toast")
+                                        _m_rejected = True
+                                        break
+                                    time.sleep(1.0)
+                                if _media_uploaded:
+                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ MEDIA_UPLOAD: preview visible (round {_m_round + 1})")
+                                    break
+                                if not _m_rejected:
+                                    _media_trail.append(f"r{_m_round + 1}:no-preview")
+                            if not _media_uploaded:
+                                print(f"[{time.strftime('%H:%M:%S')}] ❌ MEDIA_UPLOAD: no preview after all rounds {_media_trail}")
                                 self.update_daily_stats(False, is_invalid_number=False)
-                                return False, "فشل العثور على حقل رفع الملف"
-                            try:
-                                target_input.send_keys(ready_path)
-                                print(f"[{time.strftime('%H:%M:%S')}] ✅ PDF_UPLOAD_STARTED: File path sent to input successfully")
-                            except Exception as e:
-                                print(f"[{time.strftime('%H:%M:%S')}] ❌ PDF_UPLOAD_STARTED: Failed to send file path: {e}")
-                                self.update_daily_stats(False, is_invalid_number=False)
-                                return False, f"فشل رفع المرفق ({orig_name})"
+                                return False, "تعذر رفع المرفق [" + "|".join(_media_trail) + "]"
                             time.sleep(2.5)
                             print(f"[{time.strftime('%H:%M:%S')}] ⏳ PDF_UPLOAD_STARTED: Waiting for preview to appear...")
                         
@@ -2669,7 +2806,7 @@ class WhatsAppService:
                         # التحقق من ظهور معاينة المرفق قبل البحث عن زر الإرسال
                         print(f"[{time.strftime('%H:%M:%S')}] 🔍 PDF_PREVIEW_VISIBLE: Checking for attachment preview...")
                         preview_visible = False
-                        max_wait = 20  # زيادة الانتظار إلى 20 ثانية كحد أقصى
+                        max_wait = 35 if ext in ['.mp4', '.mov', '.avi', '.mkv', '.3gp', '.webm'] else 20
                         check_interval = 2.0
                         waited = 0
                         
@@ -2696,19 +2833,19 @@ class WhatsAppService:
                                 waited += check_interval
 
                         if not preview_visible:
-                            # حاول البحث عن المعاينة بطريقة مختلفة - تحقق من وجود الصورة المرفوعة
+                            # حاول البحث عن المعاينة بطريقة مختلفة - صورة/فيديو مرفوع (blob)
                             try:
-                                preview_img = self.driver.find_elements(By.XPATH, '//img[contains(@src, "blob:")]')
+                                preview_img = self.driver.find_elements(By.XPATH, '//img[contains(@src, "blob:")] | //video[contains(@src, "blob:")]')
                                 if preview_img and any(p.is_displayed() for p in preview_img):
                                     preview_visible = True
-                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ PDF_PREVIEW_VISIBLE: Found blob image preview (alternative method)")
+                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ PDF_PREVIEW_VISIBLE: Found blob image/video preview (alternative method)")
                             except Exception:
                                 pass
 
                         if not preview_visible:
-                            print(f"[{time.strftime('%H:%M:%S')}] ❌ PDF_SEND_FAILED: Attachment preview not visible after {max_wait}s, cannot send")
+                            print(f"[{time.strftime('%H:%M:%S')}] ❌ PDF_SEND_FAILED: Attachment preview not visible after {max_wait}s (upload/preview failed), cannot send")
                             self.update_daily_stats(False, is_invalid_number=False)
-                            return False, f"تعذر إرسال المرفق ({orig_name}) — المعاينة بقيت مفتوحة دون خطأ"
+                            return False, f"تعذر إرسال المرفق ({orig_name}) — لم تظهر معاينة المرفق (فشل الرفع)"
 
                         # مهلة أمان إضافية بحسب حجم الملف ونوعه (فيديوهات / مستندات PDF) لضمان تسليمه لخوادم واتساب
                         try:
@@ -2750,8 +2887,9 @@ class WhatsAppService:
                         print(f"[{time.strftime('%H:%M:%S')}] ⏳ PDF_UPLOAD_COMPLETED: Waiting for WhatsApp to stabilize before send...")
                         time.sleep(2.0)
 
-                        # النقر على زر إرسال المرفق — عدة موجات، والنجاح = إغلاق
-                        # المعاينة فعلياً بعد انتظار صبور (الرفع يستغرق ثواني)
+                        # النقر على زر إرسال المرفق — عدة موجات باستراتيجيات متنوعة،
+                        # والنجاح = إغلاق المعاينة فعلياً. ملاحظة: لا نضغط ESCAPE أثناء
+                        # بقاء المعاينة مفتوحة بين الموجات (قد يُلغي المرفق دون إرساله).
                         sent_att_ok = False
                         _wave_note = ""
                         for _wave in range(3):
@@ -2763,8 +2901,7 @@ class WhatsAppService:
                                 _w_before = _visible_toasts()
                             except Exception:
                                 _w_before = []
-                            # A. ENTER أولاً على صندوق تعليق طازج ومرئي
-                            # (الأكثر موثوقية ولا يعتمد على شكل الزر)
+                            # A. ENTER (أو Ctrl+ENTER في الموجات اللاحقة) على صندوق تعليق طازج
                             try:
                                 _fresh_cap = self._find_preview_caption()
                                 if _fresh_cap is not None:
@@ -2773,11 +2910,18 @@ class WhatsAppService:
                                     except Exception:
                                         pass
                                     time.sleep(0.5)
-                                    _fresh_cap.send_keys(Keys.ENTER)
-                                    print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: ENTER pressed on fresh caption (wave {_wave + 1})")
+                                    if _wave == 0:
+                                        _fresh_cap.send_keys(Keys.ENTER)
+                                        print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: ENTER pressed on fresh caption (wave {_wave + 1})")
+                                    else:
+                                        try:
+                                            ActionChains(self.driver).key_down(Keys.CONTROL).send_keys(Keys.ENTER).perform()
+                                        except Exception:
+                                            _fresh_cap.send_keys(Keys.ENTER)
+                                        print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: Ctrl+ENTER pressed on fresh caption (wave {_wave + 1})")
                             except Exception as e:
                                 print(f"[{time.strftime('%H:%M:%S')}] ⚠️ ATTACHMENT_SEND: ENTER on caption note: {e}")
-                            _wr = self._wait_preview_gone(_w_before, timeout=40.0)
+                            _wr = self._wait_preview_gone(_w_before, timeout=12.0)
                             if _wr == "closed":
                                 sent_att_ok = True
                                 print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: preview closed after ENTER (wave {_wave + 1})")
@@ -2787,7 +2931,7 @@ class WhatsAppService:
                                 print(f"[{time.strftime('%H:%M:%S')}] ❌ ATTACHMENT_SEND: rejected toast, retrying (wave {_wave + 1})")
                                 _dismiss_layer()
                                 continue
-                            # B. زر إرسال المعاينة
+                            # B. زر إرسال المعاينة (XPath/JS finder)
                             media_send_btn = self._find_attachment_send_button()
                             print(f"[{time.strftime('%H:%M:%S')}] 🔘 ATTACHMENT_SEND: button found: {media_send_btn is not None} (wave {_wave + 1})")
                             if media_send_btn == "JS_CLICKED":
@@ -2799,7 +2943,7 @@ class WhatsAppService:
                                     ActionChains(self.driver).move_to_element(media_send_btn).pause(0.3).click().perform()
                                 except Exception as e:
                                     print(f"[{time.strftime('%H:%M:%S')}] ⚠️ ATTACHMENT_SEND: ActionChains click note: {e}")
-                            _wr2 = self._wait_preview_gone(_w_before, timeout=40.0)
+                            _wr2 = self._wait_preview_gone(_w_before, timeout=12.0)
                             if _wr2 == "closed":
                                 sent_att_ok = True
                                 print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: preview closed after button (wave {_wave + 1})")
@@ -2807,14 +2951,35 @@ class WhatsAppService:
                             if _wr2 == "toast":
                                 _wave_note = "toast"
                                 print(f"[{time.strftime('%H:%M:%S')}] ❌ ATTACHMENT_SEND: rejected toast after button, retrying (wave {_wave + 1})")
-                            else:
-                                _wave_note = "stuck"
-                            _dismiss_layer()
+                                _dismiss_layer()
+                                continue
+                            # C. النقر على كل مرشحي زر الإرسال داخل المعاينة (الأقوى للفيديو)
+                            try:
+                                _ncand = self._click_all_preview_send_candidates()
+                                print(f"[{time.strftime('%H:%M:%S')}] 🔘 ATTACHMENT_SEND: JS candidates clicked={_ncand} (wave {_wave + 1})")
+                            except Exception as e:
+                                print(f"[{time.strftime('%H:%M:%S')}] ⚠️ ATTACHMENT_SEND: JS candidates note: {e}")
+                            _wr3 = self._wait_preview_gone(_w_before, timeout=12.0)
+                            if _wr3 == "closed":
+                                sent_att_ok = True
+                                print(f"[{time.strftime('%H:%M:%S')}] ✅ ATTACHMENT_SEND: preview closed after JS candidates (wave {_wave + 1})")
+                                break
+                            if _wr3 == "toast":
+                                _wave_note = "toast"
+                                print(f"[{time.strftime('%H:%M:%S')}] ❌ ATTACHMENT_SEND: rejected toast after JS candidates, retrying (wave {_wave + 1})")
+                                _dismiss_layer()
+                                continue
+                            _wave_note = "stuck"
                             time.sleep(2.0)
 
                         if not sent_att_ok:
                             self.update_daily_stats(False, is_invalid_number=False)
                             print(f"[{time.strftime('%H:%M:%S')}] ❌ PDF_SEND_FAILED: فشل في الضغط على زر إرسال المرفق ({orig_name})")
+                            # تنظيف المعاينة العالقة حتى لا تُفسد المحاولة التالية
+                            try:
+                                _dismiss_layer()
+                            except Exception:
+                                pass
                             if _wave_note == "stuck":
                                 return False, f"تعذر إرسال المرفق ({orig_name}) — المعاينة بقيت مفتوحة دون خطأ"
                             return False, f"فشل في الضغط على زر إرسال المرفق ({orig_name})"
