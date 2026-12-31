@@ -2170,40 +2170,43 @@ def render_whatsapp_page():
                             if _mob_emp_att_missing:
                                 st.error(
                                     "❌ " + (
-                                        "تعذر تجهيز ملفات المرفقات للإرسال — أعد رفع المرفقات ثم حاول مرة أخرى (لم تُرسل أي رسالة بدون مرفقات)."
+                                        "تعذر تجهيز بعض المرفقات المحفوظة (ملفات غير موجودة على الخادم) — سيتم الإرسال نصياً فقط لهذا التشغيل. أعِد رفع المرفقات إذا كنت تريد إرسالها مع الرسائل."
                                         if is_ar else
-                                        "Could not prepare the attachment files — please re-upload them and try again (nothing was sent without attachments)."
+                                        "Could not prepare some saved attachments (files missing on server) — proceeding with text-only send for this run. Re-upload attachments if you want them sent with messages."
                                     )
                                 )
+                                # مسح المرفقات المتعطلّة من الجلسة حتى لا تمنع الإرسال في المرات التالية
+                                st.session_state.wa_emp_saved_attachments = []
+                                _mob_emp_att_payload = []
                             else:
                                 if _mob_emp_att_payload:
                                     _remember_mobile_wa_attachment_paths(_mob_emp_att_paths)
-                                mob_emp_queue = []
-                                for cl in st.session_state.get('wa_emp_targets', []):
-                                    if cl.get('is_sent', False):
-                                        continue
-                                    cl_name = str(cl.get('name', 'عميل') or 'عميل').strip()
-                                    cl_phone = str(cl.get('phone', '') or '').strip()
-                                    if not cl_phone:
-                                        continue
-                                    cl_msg = str(emp_message or '')
-                                    cl_msg = cl_msg.replace("{Name}", cl_name).replace("{name}", cl_name).replace("{الاسم}", cl_name)
-                                    _q_item = {"name": cl_name, "phone": cl_phone, "message": cl_msg.strip()}
-                                    if _mob_emp_att_payload:
-                                        _q_item["attachments"] = _mob_emp_att_payload
-                                    mob_emp_queue.append(_q_item)
-                                try:
-                                    track_current_action(
-                                        "whatsapp_send",
-                                        summary_ar=f"بدء إرسال واتساب الجوال للعملاء: {len(mob_emp_queue)} عميل" + (f" — مع {len(_mob_emp_att_payload)} مرفق" if _mob_emp_att_payload else ""),
-                                        summary_en=f"Started mobile WhatsApp customer campaign: {len(mob_emp_queue)} clients" + (f" — with {len(_mob_emp_att_payload)} attachment(s)" if _mob_emp_att_payload else ""),
-                                        target=f"{len(mob_emp_queue)} عميل",
-                                        details={"mode": "customers_mobile", "pending": len(mob_emp_queue), "pkg": emp_mobile_wa_pkg, "attachments": len(_mob_emp_att_payload)},
-                                        page_override="whatsapp_marketing",
-                                    )
-                                except Exception:
-                                    pass
-                                _dispatch_mobile_wa_campaign(mob_emp_queue, emp_mobile_wa_pkg, is_ar, "emp")
+                            mob_emp_queue = []
+                            for cl in st.session_state.get('wa_emp_targets', []):
+                                if cl.get('is_sent', False):
+                                    continue
+                                cl_name = str(cl.get('name', 'عميل') or 'عميل').strip()
+                                cl_phone = str(cl.get('phone', '') or '').strip()
+                                if not cl_phone:
+                                    continue
+                                cl_msg = str(emp_message or '')
+                                cl_msg = cl_msg.replace("{Name}", cl_name).replace("{name}", cl_name).replace("{الاسم}", cl_name)
+                                _q_item = {"name": cl_name, "phone": cl_phone, "message": cl_msg.strip()}
+                                if _mob_emp_att_payload:
+                                    _q_item["attachments"] = _mob_emp_att_payload
+                                mob_emp_queue.append(_q_item)
+                            try:
+                                track_current_action(
+                                    "whatsapp_send",
+                                    summary_ar=f"بدء إرسال واتساب الجوال للعملاء: {len(mob_emp_queue)} عميل" + (f" — مع {len(_mob_emp_att_payload)} مرفق" if _mob_emp_att_payload else ""),
+                                    summary_en=f"Started mobile WhatsApp customer campaign: {len(mob_emp_queue)} clients" + (f" — with {len(_mob_emp_att_payload)} attachment(s)" if _mob_emp_att_payload else ""),
+                                    target=f"{len(mob_emp_queue)} عميل",
+                                    details={"mode": "customers_mobile", "pending": len(mob_emp_queue), "pkg": emp_mobile_wa_pkg, "attachments": len(_mob_emp_att_payload)},
+                                    page_override="whatsapp_marketing",
+                                )
+                            except Exception:
+                                pass
+                            _dispatch_mobile_wa_campaign(mob_emp_queue, emp_mobile_wa_pkg, is_ar, "emp")
                         else:
                             # فحص اتصال واتساب
                             wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
@@ -3987,54 +3990,55 @@ HR Manager"""
                             if _mob_mkt_att_bad:
                                 st.error(
                                     "❌ " + (
-                                        "تعذر تجهيز ملفات المرفقات للإرسال — أعد رفع المرفق ثم حاول مرة أخرى (لم تُرسل أي رسالة بدون مرفقات)."
+                                        "تعذر تجهيز المرفق المحدد — سيتم الإرسال نصياً فقط لهذا التشغيل.أعد رفع المرفق إذا كنت تريد إرساله مع الرسائل."
                                         if is_ar else
-                                        "Could not prepare the attachment files — please re-upload the attachment and try again (nothing was sent without attachments)."
+                                        "Could not prepare the selected attachment — proceeding with text-only send for this run. Re-upload the attachment if you want it sent with messages."
                                     )
                                 )
+                                _mob_mkt_att_payload = []
                             else:
                                 if _mob_mkt_att_payload:
                                     _remember_mobile_wa_attachment_paths(_mob_mkt_att_paths)
-                                mob_mkt_queue = []
-                                _live_smart = get_live_smart_templates() if st.session_state.get('wa_smart_mode', False) else None
-                                _custom_job = st.session_state.get('wa_custom_job_val', '')
-                                _wa_msgs = [m for m in st.session_state.get('wa_messages', [""]) if str(m).strip()] or [""]
-                                for m_idx, trg in enumerate(final_targets):
-                                    _p = str(trg.get('phone', '') or '').strip()
-                                    _n = str(trg.get('name', 'Client') or 'Client').strip()
-                                    _v = str(trg.get('cv', '') or '').strip()
-                                    if not _p:
-                                        continue
-                                    if st.session_state.get('wa_smart_mode', False):
-                                        _final_m = generate_smart_message(_n, _v, custom_job=_custom_job, templates=_live_smart)
-                                    else:
-                                        _tpl = _wa_msgs[(m_idx // max(1, int(msg_switch_threshold))) % len(_wa_msgs)]
-                                        _final_m = _tpl
-                                        for _k, _val_k in trg.items():
-                                            _final_m = _final_m.replace("{" + str(_k) + "}", str(_val_k))
-                                        _final_m = _final_m.replace("{Name}", _n).replace("{name}", _n).replace("{الاسم}", _n)
-                                        _final_m = _final_m.replace("{CV}", _v).replace("{cv}", _v).replace("{السيرة}", _v)
-                                        _final_m = re.sub(r'\n{3,}', '\n\n', _final_m).strip()
-                                    try:
-                                        _final_m = _fix_whatsapp_direction(_final_m)
-                                    except Exception:
-                                        pass
-                                    _q_item = {"name": _n, "phone": _p, "message": _final_m}
-                                    if _mob_mkt_att_payload:
-                                        _q_item["attachments"] = _mob_mkt_att_payload
-                                    mob_mkt_queue.append(_q_item)
+                            mob_mkt_queue = []
+                            _live_smart = get_live_smart_templates() if st.session_state.get('wa_smart_mode', False) else None
+                            _custom_job = st.session_state.get('wa_custom_job_val', '')
+                            _wa_msgs = [m for m in st.session_state.get('wa_messages', [""]) if str(m).strip()] or [""]
+                            for m_idx, trg in enumerate(final_targets):
+                                _p = str(trg.get('phone', '') or '').strip()
+                                _n = str(trg.get('name', 'Client') or 'Client').strip()
+                                _v = str(trg.get('cv', '') or '').strip()
+                                if not _p:
+                                    continue
+                                if st.session_state.get('wa_smart_mode', False):
+                                    _final_m = generate_smart_message(_n, _v, custom_job=_custom_job, templates=_live_smart)
+                                else:
+                                    _tpl = _wa_msgs[(m_idx // max(1, int(msg_switch_threshold))) % len(_wa_msgs)]
+                                    _final_m = _tpl
+                                    for _k, _val_k in trg.items():
+                                        _final_m = _final_m.replace("{" + str(_k) + "}", str(_val_k))
+                                    _final_m = _final_m.replace("{Name}", _n).replace("{name}", _n).replace("{الاسم}", _n)
+                                    _final_m = _final_m.replace("{CV}", _v).replace("{cv}", _v).replace("{السيرة}", _v)
+                                    _final_m = re.sub(r'\n{3,}', '\n\n', _final_m).strip()
                                 try:
-                                    track_current_action(
-                                        "whatsapp_send",
-                                        summary_ar=f"بدء إرسال حملة واتساب الجوال (ماركتنج): {len(mob_mkt_queue)} مستلم" + (f" — مع {len(_mob_mkt_att_payload)} مرفق" if _mob_mkt_att_payload else ""),
-                                        summary_en=f"Started mobile WhatsApp marketing campaign: {len(mob_mkt_queue)} targets" + (f" — with {len(_mob_mkt_att_payload)} attachment(s)" if _mob_mkt_att_payload else ""),
-                                        target=f"{len(mob_mkt_queue)} مستلم",
-                                        details={"mode": "marketing_mobile", "total": len(mob_mkt_queue), "pkg": mkt_mobile_wa_pkg, "attachments": len(_mob_mkt_att_payload)},
-                                        page_override="whatsapp_marketing",
-                                    )
+                                    _final_m = _fix_whatsapp_direction(_final_m)
                                 except Exception:
                                     pass
-                                _dispatch_mobile_wa_campaign(mob_mkt_queue, mkt_mobile_wa_pkg, is_ar, "mkt")
+                                _q_item = {"name": _n, "phone": _p, "message": _final_m}
+                                if _mob_mkt_att_payload:
+                                    _q_item["attachments"] = _mob_mkt_att_payload
+                                mob_mkt_queue.append(_q_item)
+                            try:
+                                track_current_action(
+                                    "whatsapp_send",
+                                    summary_ar=f"بدء إرسال حملة واتساب الجوال (ماركتنج): {len(mob_mkt_queue)} مستلم" + (f" — مع {len(_mob_mkt_att_payload)} مرفق" if _mob_mkt_att_payload else ""),
+                                    summary_en=f"Started mobile WhatsApp marketing campaign: {len(mob_mkt_queue)} targets" + (f" — with {len(_mob_mkt_att_payload)} attachment(s)" if _mob_mkt_att_payload else ""),
+                                    target=f"{len(mob_mkt_queue)} مستلم",
+                                    details={"mode": "marketing_mobile", "total": len(mob_mkt_queue), "pkg": mkt_mobile_wa_pkg, "attachments": len(_mob_mkt_att_payload)},
+                                    page_override="whatsapp_marketing",
+                                )
+                            except Exception:
+                                pass
+                            _dispatch_mobile_wa_campaign(mob_mkt_queue, mkt_mobile_wa_pkg, is_ar, "mkt")
                         else:
                             # Check WhatsApp connection
                             wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
