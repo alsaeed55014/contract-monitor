@@ -754,6 +754,99 @@ def _emit_mobile_wa_bridge(js_body: str) -> None:
     )
 
 
+def _guess_wa_attachment_mime(name: str) -> str:
+    """Return a reliable MIME type for a WhatsApp attachment filename."""
+    import mimetypes
+    ext = os.path.splitext(str(name or ""))[1].lower()
+    overrides = {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+        ".mp4": "video/mp4", ".mov": "video/quicktime", ".avi": "video/x-msvideo",
+        ".mkv": "video/x-matroska", ".webm": "video/webm", ".3gp": "video/3gpp",
+        ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg", ".aac": "audio/aac",
+        ".pdf": "application/pdf",
+        ".doc": "application/msword",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xls": "application/vnd.ms-excel",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".ppt": "application/vnd.ms-powerpoint",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".txt": "text/plain", ".csv": "text/csv", ".zip": "application/zip",
+        ".rar": "application/vnd.rar", ".7z": "application/x-7z-compressed",
+    }
+    if ext in overrides:
+        return overrides[ext]
+    return mimetypes.guess_type(str(name or ""))[0] or "application/octet-stream"
+
+
+def _register_mobile_wa_attachments(paths) -> list:
+    """Expose local attachment files via Streamlit's /media endpoint so the Android
+    app can download them and attach them to WhatsApp shares.
+
+    Returns a list of {"name", "mime", "url"} dicts. URLs are content-addressed
+    and deterministic for the same file/mime/name.
+    """
+    import hashlib
+    result = []
+    if not paths:
+        return result
+    try:
+        from streamlit.runtime import get_instance
+        mgr = get_instance().media_file_mgr
+    except Exception as exc:
+        print(f"[mobile_wa] media_file_mgr unavailable: {exc}")
+        return result
+    for idx, raw in enumerate(paths):
+        try:
+            p = str(raw or "")
+            if not p or not os.path.isfile(p):
+                continue
+            name = os.path.basename(p)
+            mime = _guess_wa_attachment_mime(name)
+            try:
+                _st = os.stat(p)
+                _fp = f"{p}|{_st.st_size}|{_st.st_mtime_ns}"
+            except Exception:
+                _fp = p
+            digest = hashlib.sha1(_fp.encode("utf-8", "ignore")).hexdigest()[:16]
+            coord = f"wa_mobile_att_{digest}_{idx}"
+            # DOWNLOADABLE files survive at least one cleanup cycle after a
+            # rerun, giving the phone enough time to fetch larger files.
+            url = mgr.add(
+                p,
+                mime,
+                coord,
+                file_name=name,
+                is_for_static_download=True,
+            )
+            result.append({"name": name, "mime": mime, "url": url})
+        except Exception as exc:
+            print(f"[mobile_wa] failed to register attachment {raw}: {exc}")
+    return result
+
+
+def _remember_mobile_wa_attachment_paths(paths) -> None:
+    """Keep attachment files registered across Streamlit reruns while the
+    mobile campaign / quick-send buttons may still need them."""
+    cur = []
+    for raw in paths or []:
+        p = str(raw or "")
+        if p and os.path.isfile(p) and p not in cur:
+            cur.append(p)
+    st.session_state["_mobile_wa_attachment_paths"] = cur
+
+
+def _refresh_mobile_wa_attachment_registry() -> None:
+    """Re-register previously shared mobile attachments on every rerun so
+    their /media URLs stay downloadable during the session."""
+    paths = [str(p) for p in (st.session_state.get("_mobile_wa_attachment_paths", []) or []) if p and os.path.isfile(str(p))]
+    if not paths:
+        return
+    st.session_state["_mobile_wa_attachment_paths"] = paths
+    _register_mobile_wa_attachments(paths)
+
+
 def _render_mobile_wa_connection_panel(is_ar: bool, key_prefix: str) -> str:
     """Auto-link mobile WhatsApp when running inside the Android app.
     - 1 WhatsApp installed -> auto-connects immediately without QR code.
@@ -870,13 +963,32 @@ def _dispatch_mobile_wa_campaign(queue_items, selected_pkg: str, is_ar: bool, se
         st.warning("⚠️ " + ("لا توجد أرقام جاهزة للإرسال." if is_ar else "No valid targets to send."))
         return
     payload_json = json.dumps(queue_items, ensure_ascii=False)
-    _emit_mobile_wa_bridge(
-        f"if (br.startWhatsAppCampaign) br.startWhatsAppCampaign({json.dumps(payload_json)}, {json.dumps(selected_pkg or '')});"
-    )
+    has_attachments = any(isinstance(it, dict) and it.get("attachments") for it in queue_items)
+    if has_attachments:
+        update_alert = (
+            "يرجى تحديث تطبيق الجوال إلى أحدث إصدار لإرسال المرفقات مع الرسائل"
+            if is_ar else
+            "Please update the mobile app to the latest version to send attachments with messages"
+        )
+        _emit_mobile_wa_bridge(
+            f"if (br.startWhatsAppCampaignWithAttachments) {{ br.startWhatsAppCampaignWithAttachments({json.dumps(payload_json)}, {json.dumps(selected_pkg or '')}); }} "
+            f"else {{ alert({json.dumps(update_alert, ensure_ascii=False)}); }}"
+        )
+    else:
+        st.session_state["_mobile_wa_attachment_paths"] = []
+        _emit_mobile_wa_bridge(
+            f"if (br.startWhatsAppCampaign) br.startWhatsAppCampaign({json.dumps(payload_json)}, {json.dumps(selected_pkg or '')});"
+        )
     st.session_state[f"_mobile_wa_last_queue_{section_key}"] = queue_items
+    att_note = ""
+    if has_attachments:
+        _first_att = next((it.get("attachments") for it in queue_items if isinstance(it, dict) and it.get("attachments")), []) or []
+        if _first_att:
+            att_note = f" (📎 {len(_first_att)})"
     st.success(
         f"🚀 {'تم تشغيل الإرسال عبر واتساب الجوال لعدد' if is_ar else 'Launched Mobile WhatsApp Sender for'} {len(queue_items)} "
-        f"{'مستلم — أرسل ثم اضغط رجوع للانتقال تلقائياً للتالي!' if is_ar else 'recipients — tap Send then Back to advance automatically!'}"
+        f"{'مستلم' if is_ar else 'recipients'}{att_note} "
+        f"{'— أرسل ثم اضغط رجوع للانتقال تلقائياً للتالي!' if is_ar else '— tap Send then Back to advance automatically!'}"
     )
 
 
@@ -940,12 +1052,28 @@ def _render_mobile_quick_send_list(queue_items, selected_pkg: str, is_ar: bool, 
                         key=f"mob_qsend_{section_key}_{idx}",
                         width="stretch",
                     ):
-                        _emit_mobile_wa_bridge(
-                            f"if (br.sendSingleWhatsApp) br.sendSingleWhatsApp("
-                            f"{json.dumps(_raw_p)}, "
-                            f"{json.dumps(item.get('message', ''))}, "
-                            f"{json.dumps(selected_pkg or '')});"
-                        )
+                        _att_list = item.get("attachments") or []
+                        if _att_list:
+                            _att_json = json.dumps(_att_list, ensure_ascii=False)
+                            _upd_msg = (
+                                "يرجى تحديث تطبيق الجوال إلى أحدث إصدار لإرسال المرفقات مع الرسائل"
+                                if is_ar else
+                                "Please update the mobile app to the latest version to send attachments with messages"
+                            )
+                            _emit_mobile_wa_bridge(
+                                f"if (br.sendSingleWhatsAppWithAttachments) {{ br.sendSingleWhatsAppWithAttachments("
+                                f"{json.dumps(_raw_p)}, "
+                                f"{json.dumps(item.get('message', ''))}, "
+                                f"{json.dumps(selected_pkg or '')}, "
+                                f"{json.dumps(_att_json)}); }} else {{ alert({json.dumps(_upd_msg, ensure_ascii=False)}); }}"
+                            )
+                        else:
+                            _emit_mobile_wa_bridge(
+                                f"if (br.sendSingleWhatsApp) br.sendSingleWhatsApp("
+                                f"{json.dumps(_raw_p)}, "
+                                f"{json.dumps(item.get('message', ''))}, "
+                                f"{json.dumps(selected_pkg or '')});"
+                            )
                 else:
                     st.link_button("💬 " + ("واتساب" if is_ar else "WhatsApp"), _wa_href, use_container_width=True)
 
@@ -958,6 +1086,11 @@ def render_whatsapp_page():
     is_ar = lang == 'ar'
     is_cloud = "/mount/" in __file__
     is_mobile_app = _detect_mobile_wa_mode()
+    if is_mobile_app:
+        try:
+            _refresh_mobile_wa_attachment_registry()
+        except Exception as _att_refresh_err:
+            print(f"[mobile_wa] attachment registry refresh failed: {_att_refresh_err}")
 
     # ── تهيئة TranslationManager ──
     if 'tm' not in st.session_state:
@@ -2024,29 +2157,53 @@ def render_whatsapp_page():
                     btn_send_label = f"📨 {'إرسال إلى' if is_ar else 'Send to'} {pending_count} {'عميل' if is_ar else 'clients'}{att_label}"
                     if st.button(btn_send_label, disabled=not ready_to_send, type="primary", width='stretch', key="btn_start_emp_send"):
                         if is_mobile_app:
-                            mob_emp_queue = []
-                            for cl in st.session_state.get('wa_emp_targets', []):
-                                if cl.get('is_sent', False):
-                                    continue
-                                cl_name = str(cl.get('name', 'عميل') or 'عميل').strip()
-                                cl_phone = str(cl.get('phone', '') or '').strip()
-                                if not cl_phone:
-                                    continue
-                                cl_msg = str(emp_message or '')
-                                cl_msg = cl_msg.replace("{Name}", cl_name).replace("{name}", cl_name).replace("{الاسم}", cl_name)
-                                mob_emp_queue.append({"name": cl_name, "phone": cl_phone, "message": cl_msg.strip()})
-                            try:
-                                track_current_action(
-                                    "whatsapp_send",
-                                    summary_ar=f"بدء إرسال واتساب الجوال للعملاء: {len(mob_emp_queue)} عميل",
-                                    summary_en=f"Started mobile WhatsApp customer campaign: {len(mob_emp_queue)} clients",
-                                    target=f"{len(mob_emp_queue)} عميل",
-                                    details={"mode": "customers_mobile", "pending": len(mob_emp_queue), "pkg": emp_mobile_wa_pkg},
-                                    page_override="whatsapp_marketing",
+                            _mob_emp_att_saved = [
+                                str(p) for p in (st.session_state.get('wa_emp_saved_attachments', []) or []) if p
+                            ]
+                            _mob_emp_att_paths = [p for p in _mob_emp_att_saved if os.path.isfile(p)]
+                            _mob_emp_att_payload = _register_mobile_wa_attachments(_mob_emp_att_paths) if _mob_emp_att_paths else []
+                            _mob_emp_att_missing = bool(has_attachments) and (
+                                not _mob_emp_att_payload
+                                or len(_mob_emp_att_paths) != len(_mob_emp_att_saved)
+                                or len(_mob_emp_att_payload) != len(_mob_emp_att_paths)
+                            )
+                            if _mob_emp_att_missing:
+                                st.error(
+                                    "❌ " + (
+                                        "تعذر تجهيز ملفات المرفقات للإرسال — أعد رفع المرفقات ثم حاول مرة أخرى (لم تُرسل أي رسالة بدون مرفقات)."
+                                        if is_ar else
+                                        "Could not prepare the attachment files — please re-upload them and try again (nothing was sent without attachments)."
+                                    )
                                 )
-                            except Exception:
-                                pass
-                            _dispatch_mobile_wa_campaign(mob_emp_queue, emp_mobile_wa_pkg, is_ar, "emp")
+                            else:
+                                if _mob_emp_att_payload:
+                                    _remember_mobile_wa_attachment_paths(_mob_emp_att_paths)
+                                mob_emp_queue = []
+                                for cl in st.session_state.get('wa_emp_targets', []):
+                                    if cl.get('is_sent', False):
+                                        continue
+                                    cl_name = str(cl.get('name', 'عميل') or 'عميل').strip()
+                                    cl_phone = str(cl.get('phone', '') or '').strip()
+                                    if not cl_phone:
+                                        continue
+                                    cl_msg = str(emp_message or '')
+                                    cl_msg = cl_msg.replace("{Name}", cl_name).replace("{name}", cl_name).replace("{الاسم}", cl_name)
+                                    _q_item = {"name": cl_name, "phone": cl_phone, "message": cl_msg.strip()}
+                                    if _mob_emp_att_payload:
+                                        _q_item["attachments"] = _mob_emp_att_payload
+                                    mob_emp_queue.append(_q_item)
+                                try:
+                                    track_current_action(
+                                        "whatsapp_send",
+                                        summary_ar=f"بدء إرسال واتساب الجوال للعملاء: {len(mob_emp_queue)} عميل" + (f" — مع {len(_mob_emp_att_payload)} مرفق" if _mob_emp_att_payload else ""),
+                                        summary_en=f"Started mobile WhatsApp customer campaign: {len(mob_emp_queue)} clients" + (f" — with {len(_mob_emp_att_payload)} attachment(s)" if _mob_emp_att_payload else ""),
+                                        target=f"{len(mob_emp_queue)} عميل",
+                                        details={"mode": "customers_mobile", "pending": len(mob_emp_queue), "pkg": emp_mobile_wa_pkg, "attachments": len(_mob_emp_att_payload)},
+                                        page_override="whatsapp_marketing",
+                                    )
+                                except Exception:
+                                    pass
+                                _dispatch_mobile_wa_campaign(mob_emp_queue, emp_mobile_wa_pkg, is_ar, "emp")
                         else:
                             # فحص اتصال واتساب
                             wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"
@@ -3795,43 +3952,89 @@ HR Manager"""
                 else:
                     if st.button(lbl['send'].format(len(final_targets)), disabled=not ready, width='stretch', type="primary", key="wa_send_btn"):
                         if is_mobile_app:
-                            mob_mkt_queue = []
-                            _live_smart = get_live_smart_templates() if st.session_state.get('wa_smart_mode', False) else None
-                            _custom_job = st.session_state.get('wa_custom_job_val', '')
-                            _wa_msgs = [m for m in st.session_state.get('wa_messages', [""]) if str(m).strip()] or [""]
-                            for m_idx, trg in enumerate(final_targets):
-                                _p = str(trg.get('phone', '') or '').strip()
-                                _n = str(trg.get('name', 'Client') or 'Client').strip()
-                                _v = str(trg.get('cv', '') or '').strip()
-                                if not _p:
-                                    continue
-                                if st.session_state.get('wa_smart_mode', False):
-                                    _final_m = generate_smart_message(_n, _v, custom_job=_custom_job, templates=_live_smart)
-                                else:
-                                    _tpl = _wa_msgs[(m_idx // max(1, int(msg_switch_threshold))) % len(_wa_msgs)]
-                                    _final_m = _tpl
-                                    for _k, _val_k in trg.items():
-                                        _final_m = _final_m.replace("{" + str(_k) + "}", str(_val_k))
-                                    _final_m = _final_m.replace("{Name}", _n).replace("{name}", _n).replace("{الاسم}", _n)
-                                    _final_m = _final_m.replace("{CV}", _v).replace("{cv}", _v).replace("{السيرة}", _v)
-                                    _final_m = re.sub(r'\n{3,}', '\n\n', _final_m).strip()
+                            _mob_mkt_att_source = []
+                            _mob_mkt_needs_att = False
+                            _mob_mkt_att_save_failed = False
+                            _wdb_att_m = st.session_state.get('wa_worker_db_attachments', []) or []
+                            _is_from_wdb_m = st.session_state.get('wa_from_worker_db', False) or any(t.get('source') == 'worker_db' for t in final_targets)
+                            if _is_from_wdb_m and _wdb_att_m:
+                                _mob_mkt_needs_att = True
+                                _mob_mkt_att_source = [str(p) for p in _wdb_att_m if p]
+                            elif attachment is not None:
+                                _mob_mkt_needs_att = True
                                 try:
-                                    _final_m = _fix_whatsapp_direction(_final_m)
+                                    import tempfile
+                                    suffix = os.path.splitext(attachment.name)[1]
+                                    _base_no_dot = os.path.join(os.getcwd(), "whatsapp_session")
+                                    _base_with_dot = os.path.join(os.getcwd(), ".whatsapp_session")
+                                    _temp_root = _base_no_dot if os.path.exists(_base_no_dot) else (_base_with_dot if os.path.exists(_base_with_dot) else _base_no_dot)
+                                    _temp_dir = os.path.join(_temp_root, "wa_mobile_tmp")
+                                    os.makedirs(_temp_dir, exist_ok=True)
+                                    _t_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix="mkt_", dir=_temp_dir)
+                                    _t_file.write(attachment.getvalue())
+                                    _t_file.close()
+                                    _mob_mkt_att_source = [_t_file.name]
+                                except Exception:
+                                    _mob_mkt_att_save_failed = True
+                            _mob_mkt_att_paths = [p for p in _mob_mkt_att_source if os.path.isfile(p)]
+                            _mob_mkt_att_payload = _register_mobile_wa_attachments(_mob_mkt_att_paths) if _mob_mkt_att_paths else []
+                            _mob_mkt_att_bad = _mob_mkt_needs_att and (
+                                _mob_mkt_att_save_failed
+                                or not _mob_mkt_att_payload
+                                or len(_mob_mkt_att_paths) != len(_mob_mkt_att_source)
+                                or len(_mob_mkt_att_payload) != len(_mob_mkt_att_paths)
+                            )
+                            if _mob_mkt_att_bad:
+                                st.error(
+                                    "❌ " + (
+                                        "تعذر تجهيز ملفات المرفقات للإرسال — أعد رفع المرفق ثم حاول مرة أخرى (لم تُرسل أي رسالة بدون مرفقات)."
+                                        if is_ar else
+                                        "Could not prepare the attachment files — please re-upload the attachment and try again (nothing was sent without attachments)."
+                                    )
+                                )
+                            else:
+                                if _mob_mkt_att_payload:
+                                    _remember_mobile_wa_attachment_paths(_mob_mkt_att_paths)
+                                mob_mkt_queue = []
+                                _live_smart = get_live_smart_templates() if st.session_state.get('wa_smart_mode', False) else None
+                                _custom_job = st.session_state.get('wa_custom_job_val', '')
+                                _wa_msgs = [m for m in st.session_state.get('wa_messages', [""]) if str(m).strip()] or [""]
+                                for m_idx, trg in enumerate(final_targets):
+                                    _p = str(trg.get('phone', '') or '').strip()
+                                    _n = str(trg.get('name', 'Client') or 'Client').strip()
+                                    _v = str(trg.get('cv', '') or '').strip()
+                                    if not _p:
+                                        continue
+                                    if st.session_state.get('wa_smart_mode', False):
+                                        _final_m = generate_smart_message(_n, _v, custom_job=_custom_job, templates=_live_smart)
+                                    else:
+                                        _tpl = _wa_msgs[(m_idx // max(1, int(msg_switch_threshold))) % len(_wa_msgs)]
+                                        _final_m = _tpl
+                                        for _k, _val_k in trg.items():
+                                            _final_m = _final_m.replace("{" + str(_k) + "}", str(_val_k))
+                                        _final_m = _final_m.replace("{Name}", _n).replace("{name}", _n).replace("{الاسم}", _n)
+                                        _final_m = _final_m.replace("{CV}", _v).replace("{cv}", _v).replace("{السيرة}", _v)
+                                        _final_m = re.sub(r'\n{3,}', '\n\n', _final_m).strip()
+                                    try:
+                                        _final_m = _fix_whatsapp_direction(_final_m)
+                                    except Exception:
+                                        pass
+                                    _q_item = {"name": _n, "phone": _p, "message": _final_m}
+                                    if _mob_mkt_att_payload:
+                                        _q_item["attachments"] = _mob_mkt_att_payload
+                                    mob_mkt_queue.append(_q_item)
+                                try:
+                                    track_current_action(
+                                        "whatsapp_send",
+                                        summary_ar=f"بدء إرسال حملة واتساب الجوال (ماركتنج): {len(mob_mkt_queue)} مستلم" + (f" — مع {len(_mob_mkt_att_payload)} مرفق" if _mob_mkt_att_payload else ""),
+                                        summary_en=f"Started mobile WhatsApp marketing campaign: {len(mob_mkt_queue)} targets" + (f" — with {len(_mob_mkt_att_payload)} attachment(s)" if _mob_mkt_att_payload else ""),
+                                        target=f"{len(mob_mkt_queue)} مستلم",
+                                        details={"mode": "marketing_mobile", "total": len(mob_mkt_queue), "pkg": mkt_mobile_wa_pkg, "attachments": len(_mob_mkt_att_payload)},
+                                        page_override="whatsapp_marketing",
+                                    )
                                 except Exception:
                                     pass
-                                mob_mkt_queue.append({"name": _n, "phone": _p, "message": _final_m})
-                            try:
-                                track_current_action(
-                                    "whatsapp_send",
-                                    summary_ar=f"بدء إرسال حملة واتساب الجوال (ماركتنج): {len(mob_mkt_queue)} مستلم",
-                                    summary_en=f"Started mobile WhatsApp marketing campaign: {len(mob_mkt_queue)} targets",
-                                    target=f"{len(mob_mkt_queue)} مستلم",
-                                    details={"mode": "marketing_mobile", "total": len(mob_mkt_queue), "pkg": mkt_mobile_wa_pkg},
-                                    page_override="whatsapp_marketing",
-                                )
-                            except Exception:
-                                pass
-                            _dispatch_mobile_wa_campaign(mob_mkt_queue, mkt_mobile_wa_pkg, is_ar, "mkt")
+                                _dispatch_mobile_wa_campaign(mob_mkt_queue, mkt_mobile_wa_pkg, is_ar, "mkt")
                         else:
                             # Check WhatsApp connection
                             wa_stat = st.session_state.wa_service.get_status() if st.session_state.wa_service else "Stopped"

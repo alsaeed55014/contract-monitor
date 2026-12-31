@@ -79,6 +79,8 @@
     <string name="wa_campaign_switch">تبديل</string>
     <string name="wa_campaign_done">🎉 اكتمل إرسال جميع الرسائل (%1$d) عبر واتساب!</string>
     <string name="wa_linked_toast">✅ تم الربط بـ %1$s</string>
+    <string name="wa_preparing_attachments">📎 جاري تجهيز المرفقات للإرسال...</string>
+    <string name="wa_attachment_prepare_failed">❌ تعذّر تجهيز المرفق: %1$s</string>
 
     <!-- ============ English variants (selected when web UI lang == en) ============ -->
     <string name="press_back_again_en">Press back again to exit</string>
@@ -131,6 +133,8 @@
     <string name="wa_campaign_send_next_en">💬 Send to Next (%1$d/%2$d)</string>
     <string name="wa_campaign_done_en">🎉 All messages (%1$d) sent via WhatsApp!</string>
     <string name="wa_linked_toast_en">✅ Linked to %1$s</string>
+    <string name="wa_preparing_attachments_en">📎 Preparing attachments for sending...</string>
+    <string name="wa_attachment_prepare_failed_en">❌ Could not prepare attachment: %1$s</string>
     <string name="wa_no_valid_numbers">لا توجد أرقام صالحة للإرسال</string>
     <string name="wa_no_valid_numbers_en">No valid numbers to send</string>
     <string name="wa_recipient_skipped">تم تخطي المستلم — جاهز للتالي</string>

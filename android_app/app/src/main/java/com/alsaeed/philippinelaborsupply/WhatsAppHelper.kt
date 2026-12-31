@@ -2,6 +2,7 @@ package com.alsaeed.philippinelaborsupply
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,8 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.FileProvider
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -253,6 +256,117 @@ object WhatsAppHelper {
                 false
             }
         }
+    }
+
+    data class WaShareFile(
+        val file: File,
+        val mimeType: String,
+        val displayName: String
+    )
+
+    private fun commonMimeType(files: List<WaShareFile>): String {
+        if (files.isEmpty()) return "*/*"
+        val types = files.map { it.mimeType.trim().lowercase() }.filter { it.isNotEmpty() && it != "*/*" }
+        if (types.isEmpty()) return "*/*"
+        if (types.size == files.size && types.distinct().size == 1) return types[0]
+        val prefixes = types.map { it.substringBefore('/') }.distinct()
+        if (prefixes.size == 1 && types.size == files.size) return "${prefixes[0]}/*"
+        return "*/*"
+    }
+
+    /**
+     * Share one or more local files (images / videos / PDFs / documents / audio)
+     * to the selected WhatsApp app together with the message as caption.
+     * The target chat is hinted through the well-known "jid" extra; if the
+     * installed WhatsApp version ignores it, WhatsApp's own contact picker is
+     * shown instead of silently dropping the attachment.
+     */
+    fun shareFilesWithPackage(
+        context: Context,
+        rawPhone: String,
+        message: String,
+        files: List<WaShareFile>,
+        pkg: String
+    ): Boolean {
+        if (files.isEmpty()) {
+            return openChatWithPackage(context, rawPhone, message, pkg)
+        }
+        val uris = ArrayList<Uri>()
+        for (sf in files) {
+            try {
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    sf.file
+                )
+                uris.add(uri)
+                try {
+                    context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (uris.isEmpty()) return false
+
+        val mime = commonMimeType(files)
+        val isMultiple = uris.size > 1
+        val cleanPhone = normalizePhone(rawPhone)
+        val intent = Intent(
+            if (isMultiple) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND
+        ).apply {
+            type = mime
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (isMultiple) {
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            } else {
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+            }
+            if (message.isNotBlank()) {
+                putExtra(Intent.EXTRA_TEXT, message)
+            }
+            if (cleanPhone.length >= 8) {
+                val jid = "$cleanPhone@s.whatsapp.net"
+                putExtra("jid", jid)
+                putExtra("chat_id", jid)
+            }
+            val clip = ClipData.newUri(
+                context.contentResolver,
+                files.firstOrNull()?.displayName ?: "attachment",
+                uris[0]
+            )
+            for (i in 1 until uris.size) {
+                clip.addItem(ClipData.Item(uris[i]))
+            }
+            clipData = clip
+        }
+
+        val candidatePackages = mutableListOf(pkg)
+        for (app in getInstalledApps(context)) {
+            if (app.packageName != pkg) candidatePackages.add(app.packageName)
+        }
+        for (targetPkg in candidatePackages) {
+            try {
+                for (uri in uris) {
+                    try {
+                        context.grantUriPermission(
+                            targetPkg,
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+                val direct = Intent(intent).apply {
+                    setPackage(targetPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(direct)
+                return true
+            } catch (_: Exception) {
+            }
+        }
+        return false
     }
 
     fun openRawWhatsAppUrl(

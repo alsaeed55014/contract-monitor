@@ -2137,13 +2137,24 @@ class WhatsAppService:
 
             # 📎 4. التعامل مع المرفقات (سواء ملف واحد أو قائمة ملفات PDF، فيديو، صور)
             raw_attachments = []
+            _requested_attachments = []
             if attachment_path:
                 print(f"[{time.strftime('%H:%M:%S')}] 📎 ATTACHMENT_STARTED: Processing attachments...")
                 if isinstance(attachment_path, (list, tuple, set)):
-                    raw_attachments = [str(p) for p in attachment_path if p and os.path.exists(str(p))]
-                elif isinstance(attachment_path, str) and os.path.exists(attachment_path):
-                    raw_attachments = [attachment_path]
-                print(f"[{time.strftime('%H:%M:%S')}] 📎 ATTACHMENT_STARTED: Found {len(raw_attachments)} attachments")
+                    _requested_attachments = [str(p) for p in attachment_path if p]
+                elif isinstance(attachment_path, str):
+                    _requested_attachments = [attachment_path]
+                raw_attachments = [p for p in _requested_attachments if os.path.exists(p)]
+                _missing_attachments = [p for p in _requested_attachments if not os.path.exists(p)]
+                print(f"[{time.strftime('%H:%M:%S')}] 📎 ATTACHMENT_STARTED: Found {len(raw_attachments)} attachments (requested {len(_requested_attachments)})")
+                # 🛡️ لا تُرسل الرسالة نصية فقط إذا طُلبت مرفقات ولم تعد ملفاتها موجودة
+                # (مثلاً بعد إعادة تشغيل الخادم أو حذف الملفات المؤقتة) — أفشل بوضوح بدلاً من الإرسال الناقص
+                if _missing_attachments:
+                    _missing_names = ", ".join(os.path.basename(p) or p for p in _missing_attachments[:3])
+                    self.update_daily_stats(False, is_invalid_number=False)
+                    msg_missing = f"ملفات المرفقات غير متوفرة: {_missing_names}"
+                    print(f"[{time.strftime('%H:%M:%S')}] ❌ ATTACHMENT_MISSING: {msg_missing}")
+                    return False, msg_missing
 
             if raw_attachments:
                 temp_dir = os.path.join(self.session_path, "temp_uploads")

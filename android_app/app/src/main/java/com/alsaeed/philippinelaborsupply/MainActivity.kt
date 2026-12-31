@@ -59,10 +59,15 @@ import androidx.core.view.WindowCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLDecoder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
 import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -95,11 +100,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnWaSendNext: AppCompatButton
     private lateinit var btnWaSkipNext: AppCompatButton
 
-    private data class WaQueueItem(val name: String, val phone: String, val message: String)
+    private data class WaAttachment(val name: String, val mime: String, val url: String)
+    private data class WaQueueItem(
+        val name: String,
+        val phone: String,
+        val message: String,
+        val attachments: List<WaAttachment> = emptyList()
+    )
     private val waQueue = mutableListOf<WaQueueItem>()
     private var waQueueIndex: Int = 0
     private var waQueueActivePkg: String = WhatsAppHelper.PKG_WHATSAPP
     private var waAwaitingReturnFromApp: Boolean = false
+    private var waAttachmentPreparing: Boolean = false
+    private var waAttachmentPrepareToken: Int = 0
 
     private var pendingApkDownloadUrl: String? = null
     private var isDownloadingApkUpdate: Boolean = false
@@ -1152,6 +1165,125 @@ class MainActivity : AppCompatActivity() {
         WhatsAppHelper.openRawWhatsAppUrl(this, rawUrl)
     }
 
+    private fun parseWaAttachments(container: JSONObject): List<WaAttachment> {
+        val arr = container.optJSONArray("attachments") ?: return emptyList()
+        val list = mutableListOf<WaAttachment>()
+        for (i in 0 until arr.length()) {
+            val a = arr.optJSONObject(i) ?: continue
+            val url = a.optString("url", "").trim()
+            val name = a.optString("name", "").trim().ifEmpty { "attachment" }
+            val mime = a.optString("mime", "").trim()
+            list.add(WaAttachment(name = name, mime = mime, url = url))
+        }
+        return list
+    }
+
+    private fun parseWaAttachmentsJson(rawJson: String?): List<WaAttachment> {
+        val text = rawJson?.trim().orEmpty()
+        if (text.isEmpty()) return emptyList()
+        return try {
+            parseWaAttachments(JSONObject().put("attachments", JSONArray(text)))
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun resolveWaAttachmentUrl(rawUrl: String): String {
+        val u = rawUrl.trim()
+        if (u.isEmpty()) return ""
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            return u
+        }
+        val fallback = Uri.parse(BuildConfig.APP_URL)
+        val scheme = fallback.scheme ?: "https"
+        val authority = fallback.authority.orEmpty()
+        val path = if (u.startsWith("/")) u else "/$u"
+        return "$scheme://$authority$path"
+    }
+
+    private fun sha1Hex(input: String): String {
+        return try {
+            val md = MessageDigest.getInstance("SHA-1")
+            md.digest(input.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            input.hashCode().toString().replace("-", "n")
+        }
+    }
+
+    private fun prepareWaAttachment(att: WaAttachment): File {
+        val resolvedUrl = resolveWaAttachmentUrl(att.url)
+        if (resolvedUrl.isBlank()) throw IOException("missing attachment url")
+        val safeName = sanitizeFileName(att.name.ifBlank { "attachment" })
+        val folder = File(File(cacheDir, "wa_attachments"), sha1Hex(resolvedUrl))
+        if (!folder.exists()) folder.mkdirs()
+        val target = File(folder, safeName)
+        if (target.exists() && target.length() > 0L) return target
+        val tmp = File(folder, "$safeName.part")
+        if (tmp.exists()) tmp.delete()
+        val connection = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20000
+            readTimeout = 120000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) PLSApp")
+            setRequestProperty("Accept", "*/*")
+        }
+        try {
+            try {
+                val cookie = CookieManager.getInstance().getCookie(resolvedUrl)
+                if (!cookie.isNullOrBlank()) {
+                    connection.setRequestProperty("Cookie", cookie)
+                }
+            } catch (_: Exception) {
+            }
+            val code = connection.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            connection.inputStream.use { input ->
+                tmp.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (tmp.length() <= 0L) throw IOException("empty file")
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            return target
+        } catch (e: Exception) {
+            try {
+                if (tmp.exists()) tmp.delete()
+            } catch (_: Exception) {
+            }
+            throw e
+        } finally {
+            try {
+                connection.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun cancelWaAttachmentPreparation() {
+        waAttachmentPrepareToken++
+        waAttachmentPreparing = false
+        try {
+            btnWaSendNext.isEnabled = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showWhatsAppNotFoundToast() {
+        Toast.makeText(
+            this,
+            NativeStrings.s(
+                this,
+                R.string.whatsapp_not_found,
+                R.string.whatsapp_not_found_en
+            ),
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun startMobileWhatsAppQueue(targetsJson: String, pkgOverride: String?) {
         val parsed = mutableListOf<WaQueueItem>()
         try {
@@ -1162,8 +1294,16 @@ class MainActivity : AppCompatActivity() {
                 val fallbackName = if (NativeStrings.isEnglish(this)) "Customer" else "عميل"
                 val name = obj.optString("name", fallbackName).trim().ifEmpty { fallbackName }
                 val msg = obj.optString("message", "").trim()
+                val attachments = parseWaAttachments(obj)
                 if (phone.isNotBlank()) {
-                    parsed.add(WaQueueItem(name = name, phone = phone, message = msg))
+                    parsed.add(
+                        WaQueueItem(
+                            name = name,
+                            phone = phone,
+                            message = msg,
+                            attachments = attachments
+                        )
+                    )
                 }
             }
         } catch (_: Exception) {
@@ -1202,6 +1342,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun beginWaQueueWithPackage(items: List<WaQueueItem>, pkg: String) {
+        cancelWaAttachmentPreparation()
         waQueue.clear()
         waQueue.addAll(items)
         waQueueIndex = 0
@@ -1234,7 +1375,14 @@ class MainActivity : AppCompatActivity() {
         waCampaignActiveApp.text = WhatsAppHelper.displayNameForPackage(this, waQueueActivePkg)
         btnWaSwitchApp.visibility = if (WhatsAppHelper.getInstalledApps(this).size >= 2) View.VISIBLE else View.GONE
         waCampaignRecipient.text = "👤 ${item.name}  •  📱 ${item.phone}"
-        waCampaignPreview.text = item.message.replace("\n", " ").take(120)
+        val attCount = item.attachments.size
+        val previewBase = item.message.replace("\n", " ").take(120)
+        waCampaignPreview.text = if (attCount > 0) {
+            "$previewBase  •  📎 $attCount"
+        } else {
+            previewBase
+        }
+        btnWaSendNext.isEnabled = !waAttachmentPreparing
         btnWaSendNext.text = if (waQueueIndex == 0) {
             NativeStrings.s(
                 this,
@@ -1261,23 +1409,90 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val item = waQueue[waQueueIndex]
-        val opened = WhatsAppHelper.openChatWithPackage(this, item.phone, item.message, waQueueActivePkg)
-        if (opened) {
-            waAwaitingReturnFromApp = true
-        } else {
-            Toast.makeText(
-                this,
-                NativeStrings.s(
+        if (item.attachments.isEmpty()) {
+            val opened = WhatsAppHelper.openChatWithPackage(this, item.phone, item.message, waQueueActivePkg)
+            if (opened) {
+                waAwaitingReturnFromApp = true
+            } else {
+                showWhatsAppNotFoundToast()
+            }
+            return
+        }
+        if (waAttachmentPreparing) return
+        waAttachmentPreparing = true
+        val token = ++waAttachmentPrepareToken
+        btnWaSendNext.isEnabled = false
+        waCampaignPreview.text = NativeStrings.s(
+            this,
+            R.string.wa_preparing_attachments,
+            R.string.wa_preparing_attachments_en
+        )
+        val attsToPrepare = item.attachments
+        val targetPhone = item.phone
+        val targetMessage = item.message
+        val targetIndex = waQueueIndex
+        val targetPkg = waQueueActivePkg
+        ioExecutor.execute {
+            val prepared = mutableListOf<WhatsAppHelper.WaShareFile>()
+            var failure: String? = null
+            for (att in attsToPrepare) {
+                try {
+                    val file = prepareWaAttachment(att)
+                    val mime = resolveDownloadMimeType(file.name, att.mime)
+                    prepared.add(
+                        WhatsAppHelper.WaShareFile(
+                            file = file,
+                            mimeType = mime,
+                            displayName = att.name
+                        )
+                    )
+                } catch (e: Exception) {
+                    failure = e.message ?: "download failed"
+                    break
+                }
+            }
+            mainHandler.post {
+                if (token != waAttachmentPrepareToken || targetIndex >= waQueue.size ||
+                    waQueueIndex != targetIndex
+                ) {
+                    return@post
+                }
+                waAttachmentPreparing = false
+                btnWaSendNext.isEnabled = true
+                val failMsg = failure
+                if (failMsg != null) {
+                    updateWaCampaignUi()
+                    Toast.makeText(
+                        this,
+                        NativeStrings.f(
+                            this,
+                            R.string.wa_attachment_prepare_failed,
+                            R.string.wa_attachment_prepare_failed_en,
+                            failMsg
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@post
+                }
+                val opened = WhatsAppHelper.shareFilesWithPackage(
                     this,
-                    R.string.whatsapp_not_found,
-                    R.string.whatsapp_not_found_en
-                ),
-                Toast.LENGTH_LONG
-            ).show()
+                    targetPhone,
+                    targetMessage,
+                    prepared,
+                    targetPkg
+                )
+                if (opened) {
+                    waAwaitingReturnFromApp = true
+                } else {
+                    updateWaCampaignUi()
+                    showWhatsAppNotFoundToast()
+                }
+            }
         }
     }
 
     private fun advanceWaQueue(skipped: Boolean) {
+        cancelWaAttachmentPreparation()
         waAwaitingReturnFromApp = false
         if (waQueue.isEmpty()) return
         waQueueIndex++
@@ -1300,6 +1515,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishWaCampaign() {
+        cancelWaAttachmentPreparation()
         val count = waQueue.size
         waQueue.clear()
         waQueueIndex = 0
@@ -1323,6 +1539,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopWaCampaign() {
+        cancelWaAttachmentPreparation()
         waQueue.clear()
         waQueueIndex = 0
         waAwaitingReturnFromApp = false
@@ -1681,6 +1898,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveDownloadMimeType(fileName: String, rawMime: String?): String {
         val lower = fileName.lowercase(Locale.ROOT)
+        val guessed = try {
+            val ext = lower.substringAfterLast('.', "")
+            if (ext.isNotEmpty()) MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) else null
+        } catch (_: Exception) {
+            null
+        }
         return when {
             lower.endsWith(".pdf") -> "application/pdf"
             lower.endsWith(".xlsx") -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -1691,6 +1914,7 @@ class MainActivity : AppCompatActivity() {
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             !rawMime.isNullOrBlank() && rawMime != "application/octet-stream" -> rawMime
+            !guessed.isNullOrBlank() -> guessed
             else -> "application/octet-stream"
         }
     }
@@ -1857,6 +2081,64 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.shutdown()
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun sendSingleWaWithAttachmentsTask(
+        phone: String,
+        message: String,
+        attachments: List<WaAttachment>,
+        pkg: String
+    ) {
+        if (attachments.isEmpty()) {
+            if (!WhatsAppHelper.openChatWithPackage(this, phone, message, pkg)) {
+                showWhatsAppNotFoundToast()
+            }
+            return
+        }
+        Toast.makeText(
+            this,
+            NativeStrings.s(this, R.string.wa_preparing_attachments, R.string.wa_preparing_attachments_en),
+            Toast.LENGTH_SHORT
+        ).show()
+        ioExecutor.execute {
+            val prepared = mutableListOf<WhatsAppHelper.WaShareFile>()
+            var failure: String? = null
+            for (att in attachments) {
+                try {
+                    val file = prepareWaAttachment(att)
+                    val mime = resolveDownloadMimeType(file.name, att.mime)
+                    prepared.add(
+                        WhatsAppHelper.WaShareFile(
+                            file = file,
+                            mimeType = mime,
+                            displayName = att.name
+                        )
+                    )
+                } catch (e: Exception) {
+                    failure = e.message ?: "download failed"
+                    break
+                }
+            }
+            mainHandler.post {
+                val failMsg = failure
+                if (failMsg != null) {
+                    Toast.makeText(
+                        this,
+                        NativeStrings.f(
+                            this,
+                            R.string.wa_attachment_prepare_failed,
+                            R.string.wa_attachment_prepare_failed_en,
+                            failMsg
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@post
+                }
+                if (!WhatsAppHelper.shareFilesWithPackage(this, phone, message, prepared, pkg)) {
+                    showWhatsAppNotFoundToast()
+                }
+            }
+        }
     }
 
     private inner class AndroidWebBridge {
@@ -2150,7 +2432,62 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun sendSingleWhatsAppWithAttachments(
+            phone: String?,
+            message: String?,
+            pkgOverride: String?,
+            attachmentsJson: String?
+        ) {
+            val cleanPhone = phone?.trim().orEmpty()
+            val cleanMsg = message?.trim().orEmpty()
+            if (cleanPhone.isEmpty()) return
+            val attList = parseWaAttachmentsJson(attachmentsJson)
+            mainHandler.post {
+                val pkg = WhatsAppHelper.resolveEffectivePackage(this@MainActivity, pkgOverride)
+                if (pkg != null) {
+                    if (attList.isEmpty()) {
+                        if (!WhatsAppHelper.openChatWithPackage(this@MainActivity, cleanPhone, cleanMsg, pkg)) {
+                            showWhatsAppNotFoundToast()
+                        }
+                    } else {
+                        sendSingleWaWithAttachmentsTask(cleanPhone, cleanMsg, attList, pkg)
+                    }
+                } else {
+                    val installed = WhatsAppHelper.getInstalledApps(this@MainActivity)
+                    if (installed.isEmpty()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            NativeStrings.s(
+                                this@MainActivity,
+                                R.string.whatsapp_not_found,
+                                R.string.whatsapp_not_found_en
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        WhatsAppHelper.showWhatsAppChooser(this@MainActivity) { chosenPkg ->
+                            if (attList.isEmpty()) {
+                                WhatsAppHelper.openChatWithPackage(this@MainActivity, cleanPhone, cleanMsg, chosenPkg)
+                            } else {
+                                sendSingleWaWithAttachmentsTask(cleanPhone, cleanMsg, attList, chosenPkg)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun startWhatsAppCampaign(targetsJson: String?, pkgOverride: String?) {
+            val payload = targetsJson?.trim().orEmpty()
+            if (payload.isEmpty()) return
+            mainHandler.post {
+                startMobileWhatsAppQueue(payload, pkgOverride)
+            }
+        }
+
+        @JavascriptInterface
+        fun startWhatsAppCampaignWithAttachments(targetsJson: String?, pkgOverride: String?) {
             val payload = targetsJson?.trim().orEmpty()
             if (payload.isEmpty()) return
             mainHandler.post {
