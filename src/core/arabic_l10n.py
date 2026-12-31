@@ -13,8 +13,13 @@ to use from web renders, notification snapshots and Android payload builders.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import threading
 import unicodedata
+import urllib.parse
+import urllib.request
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -573,6 +578,37 @@ _EXTRA_EN_TO_AR: Dict[str, str] = {
     "kitchen": "مطبخ",
     "typing": "طباعة",
     "filing": "أرشفة",
+    # Notification-specific English values
+    "i speak a little arabic": "أتكلم العربية قليلاً",
+    "it help desk": "دعم فني لتقنية المعلومات",
+    "help desk": "دعم فني",
+    "it tech support": "دعم تقني لتقنية المعلومات",
+    "tech support": "دعم تقني",
+    "technical support": "دعم فني",
+    "it operations technician": "فني عمليات تقنية المعلومات",
+    "printer technician": "فني طابعات",
+    "network technician": "فني شبكات",
+    "it": "تقنية المعلومات",
+    "technician": "فني",
+    "operations": "عمليات",
+    "support": "دعم",
+    "network": "شبكات",
+    "printer": "طابعات",
+    "al malaz": "الملز",
+    "malaz": "الملز",
+    "facebook group": "مجموعة فيسبوك",
+    "facebook": "فيسبوك",
+    "instagram": "إنستغرام",
+    "tiktok": "تيك توك",
+    "snapchat": "سناب شات",
+    "whatsapp": "واتساب",
+    "google": "جوجل",
+    "friend": "صديق",
+    "friends": "أصدقاء",
+    "website": "الموقع الإلكتروني",
+    "group": "مجموعة",
+    "no baladiya card": "لا يوجد كرت بلدية",
+    "baladiya card": "كرت بلدية",
 }
 
 _NAME_LABEL_EN_RE = re.compile(
@@ -736,10 +772,18 @@ def _normalize_en(value: Any) -> str:
     return s
 
 
+_NON_NAME_QUESTION_RE = re.compile(
+    r"(?:^هل\s|[?؟]|التزامات|نقل|يقبل|\bobligations?\b|\btransfer\b)",
+    re.IGNORECASE,
+)
+
+
 def is_name_field(label: Any) -> bool:
     """True for labels that describe a proper name (worker/contact/company/...)."""
     raw = str(label or "").strip()
     if not raw:
+        return False
+    if _NON_NAME_QUESTION_RE.search(raw):
         return False
     return bool(_NAME_LABEL_EN_RE.search(raw) or _NAME_LABEL_AR_RE.search(raw))
 
@@ -1116,10 +1160,113 @@ def _strip_trailing_country_code(text: str) -> str:
     return re.sub(r"\s+[A-Za-z]{2}$", "", str(text or "").strip()).strip()
 
 
+_ONLINE_CACHE_LOCK = threading.RLock()
+_ONLINE_AR_CACHE: Optional[Dict[str, str]] = None
+_ONLINE_CACHE_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "notification_ar_cache.json")
+)
+
+
+def _load_online_ar_cache() -> Dict[str, str]:
+    global _ONLINE_AR_CACHE
+    if _ONLINE_AR_CACHE is not None:
+        return _ONLINE_AR_CACHE
+    loaded: Dict[str, str] = {}
+    try:
+        if os.path.exists(_ONLINE_CACHE_PATH):
+            with open(_ONLINE_CACHE_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                loaded = {
+                    str(k): str(v)
+                    for k, v in data.items()
+                    if isinstance(k, str) and isinstance(v, str) and v.strip()
+                }
+    except Exception:
+        loaded = {}
+    _ONLINE_AR_CACHE = loaded
+    return _ONLINE_AR_CACHE
+
+
+def _save_online_ar_cache(cache: Dict[str, str]) -> None:
+    try:
+        tmp = f"{_ONLINE_CACHE_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, _ONLINE_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _translate_online_en_to_ar(text: str) -> Optional[str]:
+    """Best-effort cached English->Arabic translation for notification text."""
+    raw = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not raw or not contains_latin(raw):
+        return None
+    cache_key = _normalize_en(raw) or raw.lower()
+    with _ONLINE_CACHE_LOCK:
+        cache = _load_online_ar_cache()
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+
+    q = urllib.parse.quote(raw)
+    translated: Optional[str] = None
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # Primary: translate.googleapis.com gtx
+    try:
+        url = (
+            "https://translate.googleapis.com/translate_a/single"
+            f"?client=gtx&sl=en&tl=ar&dt=t&q={q}"
+        )
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            cand = "".join(
+                str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]
+            ).strip()
+            if cand and _has_arabic_letter(cand):
+                translated = cand
+    except Exception:
+        translated = None
+
+    # Fallback: clients5.google.com
+    if not translated:
+        try:
+            url = (
+                "https://clients5.google.com/translate_a/t"
+                f"?client=dict-chrome-ex&sl=en&tl=ar&q={q}"
+            )
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            cand = ""
+            if isinstance(data, list) and data:
+                if isinstance(data[0], list) and data[0]:
+                    cand = str(data[0][0]).strip()
+                elif isinstance(data[0], str):
+                    cand = str(data[0]).strip()
+            elif isinstance(data, str):
+                cand = data.strip()
+            if cand and _has_arabic_letter(cand):
+                translated = cand
+        except Exception:
+            translated = None
+
+    if translated:
+        with _ONLINE_CACHE_LOCK:
+            cache = _load_online_ar_cache()
+            cache[cache_key] = translated
+            _save_online_ar_cache(cache)
+    return translated
+
+
 def _translate_english_segments(text: str) -> Optional[str]:
     """Translate separated English value parts (e.g. 'Male | Female')."""
     s = str(text or "").strip()
-    for sep in _BILINGUAL_PIPES + _BILINGUAL_SLASHES + _BILINGUAL_DASHES:
+    for sep in _BILINGUAL_PIPES + _BILINGUAL_SLASHES + _BILINGUAL_DASHES + (",", "،"):
         if sep in s:
             parts = [p.strip() for p in s.split(sep) if p.strip()]
             if len(parts) < 2:
@@ -1138,7 +1285,12 @@ def _translate_english_segments(text: str) -> Optional[str]:
                 for part in translated_parts:
                     if part not in unique:
                         unique.append(part)
-                joiner = " / " if sep.strip() == "/" else " | "
+                if sep in (",", "،"):
+                    joiner = "، "
+                elif sep.strip() == "/":
+                    joiner = " / "
+                else:
+                    joiner = " | "
                 return joiner.join(unique)
     return None
 
@@ -1147,6 +1299,7 @@ def to_arabic_value(
     value: Any,
     label: Optional[str] = None,
     preserve_names: bool = True,
+    use_online_fallback: bool = False,
 ) -> str:
     """Return a clean Arabic display value for the Arabic interface.
 
@@ -1192,7 +1345,15 @@ def to_arabic_value(
             candidate = _strip_trailing_country_code(candidate)
         cleaned = _clean_mixed_arabic(candidate, label)
         if _has_arabic_letter(cleaned):
+            if use_online_fallback and contains_latin(cleaned):
+                online = _translate_online_en_to_ar(cleaned)
+                if online and _has_arabic_letter(online):
+                    return online
             return cleaned
+        if use_online_fallback and contains_latin(raw):
+            online = _translate_online_en_to_ar(raw)
+            if online and _has_arabic_letter(online):
+                return online
         return raw
 
     # Pure Latin / English value.
@@ -1216,6 +1377,10 @@ def to_arabic_value(
         translated = _translate_english_phrase(cand)
         if translated:
             return translated
+    if use_online_fallback and contains_latin(working):
+        online = _translate_online_en_to_ar(working)
+        if online and _has_arabic_letter(online):
+            return online
     return raw
 
 
@@ -1261,7 +1426,12 @@ def to_arabic_label(label: Any) -> str:
     return raw
 
 
-def localize_arabic_body(body: Any) -> str:
+_TRAILING_EMOJI_RE = re.compile(
+    r"(\s*(?:[\U0001F1E6-\U0001F1FF]{2}|[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F])+)\s*$"
+)
+
+
+def localize_arabic_body(body: Any, use_online_fallback: bool = False) -> str:
     """Localize values inside an Arabic notification body line by line.
 
     Lines are expected in the app's ``"<label> : <value>"`` layout (optional
@@ -1293,9 +1463,19 @@ def localize_arabic_body(body: Any) -> str:
         def _loc_value(v: str, lab: Optional[str]) -> str:
             if not v or not re.search(r"[A-Za-z]", v):
                 return v
+            trailing_emoji = ""
+            core_val = v
+            m_em = _TRAILING_EMOJI_RE.search(v)
+            if m_em:
+                trailing_emoji = m_em.group(1)
+                core_val = v[: m_em.start()].rstrip()
             try:
-                loc = to_arabic_value(v, label=lab)
-                return loc or v
+                loc = to_arabic_value(
+                    core_val,
+                    label=lab,
+                    use_online_fallback=use_online_fallback,
+                )
+                return (loc or core_val) + trailing_emoji
             except Exception:
                 return v
 

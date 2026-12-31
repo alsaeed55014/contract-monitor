@@ -1163,7 +1163,7 @@ def build_row_details(
         out.append({
             "label": label_ar,
             "label_en": label_en,
-            "value": _to_arabic_value(raw, label=col),
+            "value": _to_arabic_value(raw, label=col, use_online_fallback=True),
             "value_en": value_en,
         })
     return out
@@ -1215,12 +1215,12 @@ def build_worker_notification_texts(
     raw_religion = _ar_raw(religion)
 
     ar_name = raw_name
-    ar_nat = _to_arabic_value(raw_nat, label="الجنسية")
-    ar_job = _to_arabic_value(raw_job, label="الوظيفة")
-    ar_loc = _to_arabic_value(raw_loc, label="المدينة")
+    ar_nat = _to_arabic_value(raw_nat, label="الجنسية", use_online_fallback=True)
+    ar_job = _to_arabic_value(raw_job, label="الوظيفة", use_online_fallback=True)
+    ar_loc = _to_arabic_value(raw_loc, label="المدينة", use_online_fallback=True)
     ar_phone = raw_phone
-    ar_age = _to_arabic_value(raw_age, label="العمر")
-    ar_religion = _to_arabic_value(raw_religion, label="الديانة")
+    ar_age = _to_arabic_value(raw_age, label="العمر", use_online_fallback=True)
+    ar_religion = _to_arabic_value(raw_religion, label="الديانة", use_online_fallback=True)
 
     en_name = _en_raw(raw_name)
     en_nat = _en_raw(raw_nat)
@@ -1308,12 +1308,12 @@ def build_customer_notification_texts(
     ar_company = raw_company
     ar_pic = raw_pic
     ar_phone = raw_phone
-    ar_category = _to_arabic_value(raw_category, label="الفئة")
-    ar_nat = _to_arabic_value(raw_nat, label="الجنسية")
-    ar_loc = _to_arabic_value(raw_loc, label="الموقع")
-    ar_salary = _to_arabic_value(raw_salary, label="الراتب")
-    ar_exp = _to_arabic_value(raw_exp, label="الخبرة")
-    ar_contract = _to_arabic_value(raw_contract, label="نوع العقد")
+    ar_category = _to_arabic_value(raw_category, label="الفئة", use_online_fallback=True)
+    ar_nat = _to_arabic_value(raw_nat, label="الجنسية", use_online_fallback=True)
+    ar_loc = _to_arabic_value(raw_loc, label="الموقع", use_online_fallback=True)
+    ar_salary = _to_arabic_value(raw_salary, label="الراتب", use_online_fallback=True)
+    ar_exp = _to_arabic_value(raw_exp, label="الخبرة", use_online_fallback=True)
+    ar_contract = _to_arabic_value(raw_contract, label="نوع العقد", use_online_fallback=True)
 
     en_company = _en_raw(raw_company)
     en_pic = _en_raw(raw_pic, default="")

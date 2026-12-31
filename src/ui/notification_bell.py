@@ -182,7 +182,7 @@ def _sanitize_details(
                 pass
         if callable(to_ar_value):
             try:
-                value = to_ar_value(value, label=label_en or label) or value
+                value = to_ar_value(value, label=label_en or label, use_online_fallback=True) or value
             except Exception:
                 pass
         out.append({
@@ -220,7 +220,7 @@ def normalize_session_notifications(
         to_ar_body = _arabic_l10n_helper("localize_arabic_body")
         if callable(to_ar_body):
             try:
-                body_ar = to_ar_body(body_ar)
+                body_ar = to_ar_body(body_ar, use_online_fallback=True)
             except Exception:
                 pass
         item_type = _clean_text(item.get("type")).lower()
@@ -283,7 +283,7 @@ def normalize_snapshot_notifications(
         to_ar_body = _arabic_l10n_helper("localize_arabic_body")
         if callable(to_ar_body):
             try:
-                body_ar = to_ar_body(body_ar)
+                body_ar = to_ar_body(body_ar, use_online_fallback=True)
             except Exception:
                 pass
         item_type = _clean_text(item.get("type")).lower()
