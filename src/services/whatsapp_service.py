@@ -1292,13 +1292,16 @@ class WhatsAppService:
             '//*[@data-icon="send"]/ancestor::button[1]',
             '//span[contains(@data-icon,"send")]/ancestor::*[@role="button"][1]',
             '//span[contains(@data-icon,"send")]/ancestor::button[1]',
+            '//span[contains(@data-icon,"wds-ic-send")]/ancestor::*[@role="button"][1]',
+            '//span[contains(@data-icon,"wds-ic-send")]/ancestor::button[1]',
             '//*[@aria-label="Send" or @aria-label="إرسال" or @aria-label="ارسل"]/ancestor::*[@role="button"][1]',
             '//*[@aria-label="Send" or @aria-label="إرسال" or @aria-label="ارسل"]',
             '//div[@role="dialog"]//*[@data-icon="send"]/ancestor::*[@role="button"][1]',
             '//div[@role="dialog"]//span[contains(@data-icon,"send")]/ancestor::*[@role="button"][1]',
-            '//div[contains(@data-testid, "media")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")]]]',
-            '//div[contains(@data-testid, "drawer")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")]]]',
-            '//div[contains(@data-testid, "media-caption")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")]]]',
+            '//div[@role="dialog"]//span[contains(@data-icon,"wds-ic-send")]/ancestor::*[@role="button"][1]',
+            '//div[contains(@data-testid, "media")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")] or .//span[contains(@data-icon,"wds-ic-send")]]]',
+            '//div[contains(@data-testid, "drawer")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")] or .//span[contains(@data-icon,"wds-ic-send")]]]',
+            '//div[contains(@data-testid, "media-caption")]//*[@role="button"][.//*[@data-icon="send" or .//span[contains(@data-icon,"send")] or .//span[contains(@data-icon,"wds-ic-send")]]]',
             '//div[contains(@data-testid, "media-send-button")]',
             '//div[contains(@data-testid, "drawer")]//button[contains(@data-testid, "send")]',
             '//div[contains(@data-testid, "media-preview")]//button[contains(@data-testid, "send")]',
@@ -1309,6 +1312,8 @@ class WhatsAppService:
             '//span[@data-icon="send"]/parent::*',
             '//span[contains(@data-icon,"send")]/parent::*[@role="button"]',
             '//span[contains(@data-icon,"send")]/parent::*',
+            '//span[contains(@data-icon,"wds-ic-send")]/parent::*[@role="button"]',
+            '//span[contains(@data-icon,"wds-ic-send")]/parent::*',
         ]
 
         for i, sel in enumerate(selectors):
