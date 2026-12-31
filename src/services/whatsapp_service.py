@@ -2419,6 +2419,11 @@ class WhatsAppService:
                     for att_idx, single_att in enumerate(raw_attachments):
                         print(f"[{time.strftime('%H:%M:%S')}] 📎 ATTACHMENT_SELECTED: Processing attachment {att_idx + 1}/{len(raw_attachments)}: {os.path.basename(single_att)}")
                         ext = os.path.splitext(single_att)[1].lower()
+                        # baseline خاص بهذا المرفق (حتى لا يُعتبر مرفق لاحق "مرسل" بسبب مرفق سابق)
+                        try:
+                            _att_media_baseline = len(self.driver.find_elements(By.XPATH, _media_xpath))
+                        except Exception:
+                            _att_media_baseline = _media_baseline
 
                         # وقفة طبيعية لمحاكاة السلوك البشري إذا كان هناك أكثر من مرفق
                         if att_idx > 0:
@@ -2844,10 +2849,11 @@ class WhatsAppService:
                                 try:
                                     # البحث عن رسالة المرفق في المحادثة
                                     _now_media = self.driver.find_elements(By.XPATH, _media_xpath)
-                                    if _media_baseline >= 0:
-                                        if len(_now_media) > _media_baseline:
+                                    _mb = _att_media_baseline if '_att_media_baseline' in locals() else _media_baseline
+                                    if _mb >= 0:
+                                        if len(_now_media) > _mb:
                                             media_ok = True
-                                            _proof = f"media {_media_baseline}->{len(_now_media)}"
+                                            _proof = f"media {_mb}->{len(_now_media)}"
                                             print(f"[{time.strftime('%H:%M:%S')}] ✅ PDF_SEND_CONFIRMED: {_proof} (new attachment in chat)")
                                             break
                                     elif _now_media:
