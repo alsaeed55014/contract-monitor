@@ -353,7 +353,15 @@ def ensure_wa_service():
     On user switch: closes the previous user's driver and resets per-user
     runtime state so sessions never leak across users.
     """
-    from src.services.whatsapp_service import WhatsAppService, wa_session_id_for
+    import importlib
+    import src.services.whatsapp_service as _wa_mod
+    if getattr(_wa_mod.WhatsAppService, "_wa_engine_ver", 0) < 202607:
+        try:
+            _wa_mod = importlib.reload(_wa_mod)
+        except Exception:
+            pass
+    WhatsAppService = _wa_mod.WhatsAppService
+    wa_session_id_for = _wa_mod.wa_session_id_for
     uname = get_wa_username()
     svc = st.session_state.get("wa_service")
     if svc is not None and st.session_state.get("wa_service_owner") != uname:
@@ -368,6 +376,15 @@ def ensure_wa_service():
                    "wa_done", "wa_emp_targets", "wa_emp_running", "wa_emp_idx",
                    "wa_data", "wa_from_worker_db", "wa_emp_saved_attachments"):
             st.session_state.pop(_k, None)
+    if svc is not None and getattr(svc, "_wa_engine_ver", 0) < getattr(WhatsAppService, "_wa_engine_ver", 0):
+        # ترقية كائن الخدمة الموجود في الجلسة مع الحفاظ على المتصفح المفتوح دون فقدان جلسة QR
+        _existing_drv = getattr(svc, "driver", None)
+        _upgraded = WhatsAppService(session_id=wa_session_id_for(uname))
+        if _existing_drv is not None:
+            _upgraded.driver = _existing_drv
+        svc = _upgraded
+        st.session_state["wa_service"] = svc
+        st.session_state["wa_service_owner"] = uname
     if svc is None:
         svc = WhatsAppService(session_id=wa_session_id_for(uname))
         st.session_state["wa_service"] = svc
@@ -762,9 +779,9 @@ def _guess_wa_attachment_mime(name: str) -> str:
         ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
         ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
         ".mp4": "video/mp4", ".mov": "video/quicktime", ".avi": "video/x-msvideo",
-        ".mkv": "video/x-matroska", ".webm": "video/webm", ".3gp": "video/3gpp",
+        ".mkv": "video/x-matroska", ".webm": "video/webm", ".3gp": "video/3gpp", ".m4v": "video/x-m4v",
         ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
-        ".ogg": "audio/ogg", ".aac": "audio/aac",
+        ".ogg": "audio/ogg", ".aac": "audio/aac", ".opus": "audio/opus", ".amr": "audio/amr", ".flac": "audio/flac",
         ".pdf": "application/pdf",
         ".doc": "application/msword",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -772,6 +789,8 @@ def _guess_wa_attachment_mime(name: str) -> str:
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".ppt": "application/vnd.ms-powerpoint",
         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".rtf": "application/rtf", ".odt": "application/vnd.oasis.opendocument.text",
+        ".ods": "application/vnd.oasis.opendocument.spreadsheet", ".odp": "application/vnd.oasis.opendocument.presentation",
         ".txt": "text/plain", ".csv": "text/csv", ".zip": "application/zip",
         ".rar": "application/vnd.rar", ".7z": "application/x-7z-compressed",
     }
@@ -1936,15 +1955,20 @@ def render_whatsapp_page():
             except Exception:
                 pass
 
-            # 📎 مرفقات الرسالة للعملاء (PDF / فيديوهات / صور)
+            # 📎 مرفقات الرسالة للعملاء (مستندات / فيديوهات / صور / صوت)
             st.markdown("---")
-            st.markdown(f"#### 📎 {'مرفقات الرسالة للعملاء (PDF / فيديوهات / صور)' if is_ar else 'Customer Attachments (PDF / Videos / Photos)'}")
-            st.caption("💡 يمكنك رفع ملفات PDF، مقاطع فيديو (MP4/MOV)، وصور (JPG/PNG) لإرسالها كمرفقات مع الرسالة المخصصة لكل عميل.")
+            st.markdown(f"#### 📎 {'مرفقات الرسالة للعملاء (مستندات / فيديوهات / صور / صوت)' if is_ar else 'Customer Attachments (Documents / Videos / Photos / Audio)'}")
+            st.caption("💡 يمكنك رفع ملفات PDF والمستندات، مقاطع فيديو (MP4/MOV)، صور (JPG/PNG)، وملفات صوتية (MP3/WAV/M4A/OGG/AAC) — يمكنك إضافة عدة مرفقات مختلفة الأنواع لإرسالها كلها مع الرسالة لكل عميل.")
 
-            # قائمة منسدلة لاختيار نوع المرفق - زر واحد فقط
+            _emp_doc_types = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "odt", "ods", "odp", "zip", "rar", "7z"]
+            _emp_media_types = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "avi", "mkv", "webm", "3gp", "m4v"]
+            _emp_audio_types = ["mp3", "wav", "m4a", "ogg", "aac", "opus", "amr", "flac"]
+            _emp_all_types = _emp_doc_types + _emp_media_types + _emp_audio_types
+
             att_type = st.selectbox(
-                "📎 " + ("BROWSE files" if is_ar else "BROWSE files"),
+                "📎 " + ("نوع المرفق" if is_ar else "Attachment Type"),
                 options=[
+                    "📎 " + ("جميع الملفات (مستندات / صور / فيديو / صوت)" if is_ar else "All Files (Docs / Images / Videos / Audio)"),
                     "📄 " + ("مستند" if is_ar else "Document"),
                     "🖼️ " + ("الصور ومقاطع الفيديو" if is_ar else "Images & Videos"),
                     "🎵 " + ("الصوت" if is_ar else "Audio")
@@ -1953,63 +1977,50 @@ def render_whatsapp_page():
             )
 
             emp_uploaded_files = []
-            
-            # تحديد أنواع الملفات حسب الاختيار
-            if "مستند" in att_type or "Document" in att_type:
+            _up_ver = int(st.session_state.get("wa_emp_uploader_ver", 0))
+
+            if "جميع الملفات" in att_type or "All Files" in att_type:
                 emp_uploaded_files = st.file_uploader(
-                    "📄 " + ("اختر المستندات (PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT)" if is_ar else "Select documents (PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT)"),
-                    type=["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt"],
+                    "📎 " + ("اختر أي مرفقات (PDF، مستندات، صور، فيديو، صوت)" if is_ar else "Select any attachments (PDF, Docs, Images, Videos, Audio)"),
+                    type=_emp_all_types,
                     accept_multiple_files=True,
-                    key="wa_emp_files_uploader_doc"
+                    key=f"wa_emp_files_uploader_all_{_up_ver}"
+                )
+            elif "مستند" in att_type or "Document" in att_type:
+                emp_uploaded_files = st.file_uploader(
+                    "📄 " + ("اختر المستندات (PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, CSV, ZIP)" if is_ar else "Select documents (PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, CSV, ZIP)"),
+                    type=_emp_doc_types,
+                    accept_multiple_files=True,
+                    key=f"wa_emp_files_uploader_doc_{_up_ver}"
                 )
             elif "الصور" in att_type or "Images" in att_type:
                 emp_uploaded_files = st.file_uploader(
-                    "🖼️ " + ("اختر الصور ومقاطع الفيديو (JPG, PNG, MP4, MOV, AVI, MKV)" if is_ar else "Select images & videos (JPG, PNG, MP4, MOV, AVI, MKV)"),
-                    type=["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "avi", "mkv", "webm"],
+                    "🖼️ " + ("اختر الصور ومقاطع الفيديو (JPG, PNG, WEBP, MP4, MOV, AVI, MKV, WEBM)" if is_ar else "Select images & videos (JPG, PNG, WEBP, MP4, MOV, AVI, MKV, WEBM)"),
+                    type=_emp_media_types,
                     accept_multiple_files=True,
-                    key="wa_emp_files_uploader_media"
+                    key=f"wa_emp_files_uploader_media_{_up_ver}"
                 )
             elif "الصوت" in att_type or "Audio" in att_type:
                 emp_uploaded_files = st.file_uploader(
-                    "🎵 " + ("اختر الملفات الصوتية (MP3, WAV, M4A, OGG, AAC)" if is_ar else "Select audio files (MP3, WAV, M4A, OGG, AAC)"),
-                    type=["mp3", "wav", "m4a", "ogg", "aac"],
+                    "🎵 " + ("اختر الملفات الصوتية (MP3, WAV, M4A, OGG, AAC, OPUS)" if is_ar else "Select audio files (MP3, WAV, M4A, OGG, AAC, OPUS)"),
+                    type=_emp_audio_types,
                     accept_multiple_files=True,
-                    key="wa_emp_files_uploader_audio"
+                    key=f"wa_emp_files_uploader_audio_{_up_ver}"
                 )
 
-            # معالجة وحفظ المرفقات في مجلد مؤقت للجلسة
-            emp_saved_attachments = st.session_state.get('wa_emp_saved_attachments', [])
-            
-            # عرض المرفقات المحفوظة مع إمكانية الحذف
-            if emp_saved_attachments:
-                st.markdown(f"**📎 {'المرفقات المحفوظة:' if is_ar else 'Saved Attachments:'}** ({len(emp_saved_attachments)})")
-                for idx, att_path in enumerate(emp_saved_attachments):
-                    col_att1, col_att2 = st.columns([4, 1])
-                    with col_att1:
-                        file_name = os.path.basename(att_path)
-                        file_ext = os.path.splitext(file_name)[1].lower()
-                        if file_ext == '.pdf':
-                            icon = "📄"
-                        elif file_ext in ['.mp4', '.mov', '.avi', '.mkv', '.3gp']:
-                            icon = "🎥"
-                        elif file_ext in ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']:
-                            icon = "🖼️"
-                        elif file_ext in ['.mp3', '.wav', '.ogg']:
-                            icon = "🎵"
-                        else:
-                            icon = "📎"
-                        st.markdown(f"{icon} **{file_name}**")
-                    with col_att2:
-                        if st.button("❌", key=f"del_emp_att_{idx}", help="حذف المرفق"):
-                            emp_saved_attachments.pop(idx)
-                            st.session_state.wa_emp_saved_attachments = emp_saved_attachments
-                            flash_toast(
-                                "تم حذف المرفق بنجاح" if is_ar else "Attachment deleted successfully",
-                                "success",
-                            )
-                            st.rerun()
-            
-            # معالجة الملفات المرفوعة حديثاً (مجلد خاص بكل مستخدم)
+            # 1) تصفية المسارات المحفوظة مسبقاً للإبقاء على الملفات الموجودة فعلياً فقط
+            emp_saved_attachments = [
+                p for p in (st.session_state.get('wa_emp_saved_attachments', []) or [])
+                if p and os.path.isfile(p)
+            ]
+            _dismissed_fids = st.session_state.get("wa_emp_dismissed_fids", set())
+            if not isinstance(_dismissed_fids, set):
+                _dismissed_fids = set(_dismissed_fids or [])
+            _att_fids_map = st.session_state.get("wa_emp_att_fids_map", {})
+            if not isinstance(_att_fids_map, dict):
+                _att_fids_map = {}
+
+            # 2) معالجة وحفظ الملفات المرفوعة حديثاً قبل العرض حتى تظهر فوراً ولا تُعاد بعد الحذف
             if emp_uploaded_files:
                 base_dir = os.path.join(os.getcwd(), "whatsapp_session")
                 if not os.path.exists(base_dir):
@@ -2019,40 +2030,91 @@ def render_whatsapp_page():
                 emp_uploads_dir = os.path.join(base_dir, f"user_{get_wa_username()}", "emp_temp_uploads")
                 os.makedirs(emp_uploads_dir, exist_ok=True)
 
-                total_size_bytes = 0
-                st.markdown("<div style='margin: 8px 0;'>", unsafe_allow_html=True)
                 for f in emp_uploaded_files:
-                    total_size_bytes += f.size
-                    file_ext = os.path.splitext(f.name)[1].lower()
-                    if file_ext == '.pdf':
-                        icon = "📄 [PDF]"
-                    elif file_ext in ['.mp4', '.mov', '.avi', '.mkv', '.3gp']:
-                        icon = "🎥 [فيديو]"
-                    elif file_ext in ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']:
-                        icon = "🖼️ [صورة]"
-                    elif file_ext in ['.mp3', '.wav', '.ogg']:
-                        icon = "🎵 [صوت]"
-                    else:
-                        icon = "📎 [مستند]"
-
-                    sz_str = f"{f.size / (1024*1024):.2f} MB" if f.size >= 1024*1024 else f"{f.size / 1024:.1f} KB"
-                    st.markdown(
-                        f"<div style='background: rgba(0, 229, 255, 0.08); border: 1px solid rgba(0, 229, 255, 0.3); border-radius: 8px; padding: 6px 12px; margin-bottom: 5px; display: inline-block; margin-inline-end: 8px;'>"
-                        f"<b>{icon}</b> {f.name} <span style='color: #00E5FF;'>({sz_str})</span>"
-                        f"</div>",
-                        unsafe_allow_html=True
-                    )
-                    # حفظ الملف محلياً
-                    save_path = os.path.join(emp_uploads_dir, f.name)
+                    fid = getattr(f, "file_id", None) or f"{f.name}:{f.size}"
+                    if fid in _dismissed_fids:
+                        continue
+                    safe_fname = re.sub(r'[<>:"/\\|?*]+', "_", str(f.name or "attachment")).strip() or "attachment"
+                    save_path = os.path.join(emp_uploads_dir, safe_fname)
                     try:
+                        raw_bytes = f.getvalue()
+                        if not raw_bytes:
+                            st.warning(f"⚠️ الملف {safe_fname} فارغ (0 بايت) وتم تخطيه.")
+                            continue
                         with open(save_path, "wb") as out_f:
-                            out_f.write(f.getbuffer())
+                            out_f.write(raw_bytes)
+                            out_f.flush()
+                            try:
+                                os.fsync(out_f.fileno())
+                            except Exception:
+                                pass
                         if save_path not in emp_saved_attachments:
                             emp_saved_attachments.append(save_path)
+                        _att_fids_map.setdefault(save_path, set()).add(fid)
                     except Exception as err:
                         st.error(f"❌ خطأ في حفظ المرفق {f.name}: {err}")
-                st.markdown("</div>", unsafe_allow_html=True)
-                st.session_state.wa_emp_saved_attachments = emp_saved_attachments
+
+            st.session_state.wa_emp_saved_attachments = emp_saved_attachments
+            st.session_state.wa_emp_dismissed_fids = _dismissed_fids
+            st.session_state.wa_emp_att_fids_map = _att_fids_map
+
+            # 3) عرض جميع المرفقات المحفوظة والجاهزة للإرسال مع النوع والحجم وزر الحذف الفعال
+            if emp_saved_attachments:
+                att_hdr1, att_hdr2 = st.columns([3.2, 1.2])
+                with att_hdr1:
+                    st.markdown(f"**📎 {'المرفقات الجاهزة للإرسال مع الرسالة:' if is_ar else 'Attachments Ready to Send:'}** ({len(emp_saved_attachments)})")
+                with att_hdr2:
+                    if st.button("🗑️ " + ("مسح جميع المرفقات" if is_ar else "Clear All"), key="clear_all_emp_atts", width="stretch"):
+                        for _p in emp_saved_attachments:
+                            _dismissed_fids.update(_att_fids_map.get(_p, set()))
+                        st.session_state.wa_emp_saved_attachments = []
+                        st.session_state.wa_emp_dismissed_fids = _dismissed_fids
+                        st.session_state.wa_emp_att_fids_map = {}
+                        st.session_state.wa_emp_uploader_ver = _up_ver + 1
+                        flash_toast(
+                            "تم مسح جميع المرفقات بنجاح" if is_ar else "All attachments cleared successfully",
+                            "success",
+                        )
+                        st.rerun()
+
+                for idx, att_path in enumerate(emp_saved_attachments):
+                    col_att1, col_att2 = st.columns([4.5, 0.8])
+                    with col_att1:
+                        file_name = os.path.basename(att_path)
+                        file_ext = os.path.splitext(file_name)[1].lower()
+                        try:
+                            _fbytes = os.path.getsize(att_path)
+                            _fsz = f"{_fbytes / (1024*1024):.2f} MB" if _fbytes >= 1024*1024 else f"{_fbytes / 1024:.1f} KB"
+                        except Exception:
+                            _fsz = ""
+                        if file_ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.3gp', '.m4v']:
+                            icon = "🎥 [فيديو]" if is_ar else "🎥 [Video]"
+                        elif file_ext in ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']:
+                            icon = "🖼️ [صورة]" if is_ar else "🖼️ [Image]"
+                        elif file_ext in ['.mp3', '.wav', '.m4a', '.ogg', '.aac', '.opus', '.amr', '.flac']:
+                            icon = "🎵 [صوت]" if is_ar else "🎵 [Audio]"
+                        elif file_ext == '.pdf':
+                            icon = "📄 [PDF]"
+                        else:
+                            icon = "📄 [مستند]" if is_ar else "📄 [Document]"
+                        st.markdown(
+                            f"<div style='background: rgba(0, 229, 255, 0.08); border: 1px solid rgba(0, 229, 255, 0.3); border-radius: 8px; padding: 6px 12px; margin-bottom: 4px;'>"
+                            f"<b>{icon}</b> {html.escape(file_name)} <span style='color: #00E5FF;'>({_fsz})</span>"
+                            f"</div>",
+                            unsafe_allow_html=True
+                        )
+                    with col_att2:
+                        if st.button("❌", key=f"del_emp_att_{idx}_{hash(att_path) & 0xFFFF}", help="حذف المرفق"):
+                            _removed = emp_saved_attachments.pop(idx)
+                            _dismissed_fids.update(_att_fids_map.pop(_removed, set()))
+                            st.session_state.wa_emp_saved_attachments = emp_saved_attachments
+                            st.session_state.wa_emp_dismissed_fids = _dismissed_fids
+                            st.session_state.wa_emp_att_fids_map = _att_fids_map
+                            flash_toast(
+                                "تم حذف المرفق بنجاح" if is_ar else "Attachment deleted successfully",
+                                "success",
+                            )
+                            st.rerun()
 
             has_attachments = bool(st.session_state.get('wa_emp_saved_attachments', []))
 
@@ -2161,26 +2223,27 @@ def render_whatsapp_page():
                                 str(p) for p in (st.session_state.get('wa_emp_saved_attachments', []) or []) if p
                             ]
                             _mob_emp_att_paths = [p for p in _mob_emp_att_saved if os.path.isfile(p)]
+                            st.session_state.wa_emp_saved_attachments = _mob_emp_att_paths
                             _mob_emp_att_payload = _register_mobile_wa_attachments(_mob_emp_att_paths) if _mob_emp_att_paths else []
-                            _mob_emp_att_missing = bool(has_attachments) and (
-                                not _mob_emp_att_payload
-                                or len(_mob_emp_att_paths) != len(_mob_emp_att_saved)
-                                or len(_mob_emp_att_payload) != len(_mob_emp_att_paths)
-                            )
-                            if _mob_emp_att_missing:
-                                st.error(
-                                    "❌ " + (
-                                        "تعذر تجهيز بعض المرفقات المحفوظة (ملفات غير موجودة على الخادم) — سيتم الإرسال نصياً فقط لهذا التشغيل. أعِد رفع المرفقات إذا كنت تريد إرسالها مع الرسائل."
+                            if _mob_emp_att_paths and len(_mob_emp_att_payload) < len(_mob_emp_att_paths):
+                                st.warning(
+                                    "⚠️ " + (
+                                        f"تم تجهيز {len(_mob_emp_att_payload)} من أصل {len(_mob_emp_att_paths)} مرفق للجوال."
                                         if is_ar else
-                                        "Could not prepare some saved attachments (files missing on server) — proceeding with text-only send for this run. Re-upload attachments if you want them sent with messages."
+                                        f"Prepared {len(_mob_emp_att_payload)} of {len(_mob_emp_att_paths)} attachments for mobile."
                                     )
                                 )
-                                # مسح المرفقات المتعطلّة من الجلسة حتى لا تمنع الإرسال في المرات التالية
-                                st.session_state.wa_emp_saved_attachments = []
-                                _mob_emp_att_payload = []
-                            else:
-                                if _mob_emp_att_payload:
-                                    _remember_mobile_wa_attachment_paths(_mob_emp_att_paths)
+                            if _mob_emp_att_payload:
+                                _remember_mobile_wa_attachment_paths(_mob_emp_att_paths)
+                            elif bool(has_attachments):
+                                st.error(
+                                    "❌ " + (
+                                        "تعذر تجهيز المرفقات للجوال — يرجى إعادة رفع المرفقات ثم المحاولة مرة أخرى."
+                                        if is_ar else
+                                        "Could not prepare attachments for mobile — please re-upload and try again."
+                                    )
+                                )
+                                st.stop()
                             mob_emp_queue = []
                             for cl in st.session_state.get('wa_emp_targets', []):
                                 if cl.get('is_sent', False):
@@ -2345,7 +2408,8 @@ def render_whatsapp_page():
                         st.rerun()
 
                     # تسجيل النتيجة في سجل الإرسال العام مع تفاصيل المرفقات
-                    att_summary = f" (مع {len(saved_attachments)} مرفق)" if (saved_attachments and ok_send) else ""
+                    _already_has_att_text = ("مرفق" in str(log_detail or ""))
+                    att_summary = f" (مع {len(saved_attachments)} مرفق)" if (saved_attachments and ok_send and not _already_has_att_text) else ""
                     att_status = "تم الإرسال" if ok_send else "فشل الإرسال"
                     log_entry = {
                         "idx": curr_idx + 1,
@@ -3887,7 +3951,8 @@ HR Manager"""
         attachment = st.file_uploader(lbl['attach'], 
                                       type=["png","jpg","jpeg","gif","bmp","webp",
                                             "pdf","doc","docx","xls","xlsx","ppt","pptx",
-                                            "mp4","avi","mov","mkv","mp3","wav","ogg",
+                                            "mp4","avi","mov","mkv","webm","3gp",
+                                            "mp3","wav","m4a","ogg","aac","opus",
                                             "zip","rar","7z","txt","csv"],
                                       key="wa_attachment")
         if attachment:
