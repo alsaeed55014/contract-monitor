@@ -13,6 +13,30 @@ from src.core.i18n import t
 from src.config import WA_HISTORY_FILE, WA_TEMPLATES_FILE
 import random
 
+
+def _format_whatsapp_phone(raw_phone: str) -> str:
+    """Normalize a phone number to international +<digits> format ready for WhatsApp."""
+    s = str(raw_phone or '').strip()
+    if not s:
+        return s
+    trans = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+    digits = ''.join(ch for ch in s.translate(trans) if ch.isdigit())
+    if digits.startswith('00'):
+        digits = digits[2:]
+    if len(digits) == 10 and digits.startswith('05'):
+        digits = '966' + digits[1:]
+    elif len(digits) == 9 and digits.startswith('5'):
+        digits = '966' + digits
+    elif len(digits) == 13 and digits.startswith('96605'):
+        digits = '966' + digits[4:]
+    elif len(digits) == 11 and digits.startswith('01'):
+        digits = '20' + digits[1:]
+    elif len(digits) == 13 and digits.startswith('2001'):
+        digits = '20' + digits[3:]
+    if len(digits) >= 8:
+        return f"+{digits}"
+    return s
+
 try:
     from src.core.activity_tracker import track_current_action
 except Exception:
@@ -1750,13 +1774,16 @@ def render_whatsapp_page():
                         })
                     disp_df = pd.DataFrame(display_rows)
 
-                    def _fmt_sys_customer_option(idx: int) -> str:
-                        r = filtered[idx]
+                    options_list = []
+                    for r in filtered:
                         name = str(r.get('name', '') or '').strip()
                         phone = str(r.get('phone', '') or '').strip()
                         if name.lower() in ('', '-', 'none', 'nan', 'غير محدد', 'عميل'):
-                            return f"📱 {phone}"
-                        return f"{name} | 📱 {phone}"
+                            label = f"📱 {phone}"
+                        else:
+                            label = f"{name} | 📱 {phone}"
+                        if label not in options_list:
+                            options_list.append(label)
 
                     # إظهار الجدول للمعاينة مع العنوان
                     st.markdown("### 📊 جدول نتائج البحث الشامل")
@@ -1801,10 +1828,10 @@ def render_whatsapp_page():
                     )
                     selected_sys = st.multiselect(
                         "✅ حدد العملاء المراد إرسالهم",
-                        options=list(range(len(filtered))),
-                        default=list(range(len(filtered))),
+                        options=options_list,
+                        default=options_list,
                         key="wa_emp_sys_multiselect_new",
-                        format_func=_fmt_sys_customer_option
+                        format_func=lambda x: x
                     )
 
                     btn_col1, btn_col2 = st.columns(2)
@@ -1817,15 +1844,22 @@ def render_whatsapp_page():
                         ):
                             extracted = []
                             seen_phones = set()
-                            for idx in selected_sys:
-                                if 0 <= idx < len(filtered):
-                                    r = filtered[idx]
-                                    raw_name = str(r.get('name', '') or '').strip()
-                                    raw_phone = str(r.get('phone', '') or '')
-                                    c_phone = "".join(filter(str.isdigit, raw_phone))
-                                    if c_phone and len(c_phone) >= 8 and c_phone not in seen_phones:
+                            for opt in selected_sys:
+                                try:
+                                    if '|' in opt:
+                                        parts = opt.split('|', 1)
+                                        raw_name = parts[0].strip()
+                                        raw_phone = parts[1].replace('📱', '').strip()
+                                    else:
+                                        raw_name = 'عميل'
+                                        raw_phone = opt.replace('📱', '').strip()
+                                    c_phone = _format_whatsapp_phone(raw_phone)
+                                    c_digits = "".join(filter(str.isdigit, c_phone))
+                                    if c_digits and len(c_digits) >= 8 and c_phone not in seen_phones:
                                         seen_phones.add(c_phone)
                                         extracted.append({'name': raw_name or 'عميل', 'phone': c_phone, 'is_sent': False})
+                                except Exception:
+                                    pass
                             st.session_state.wa_emp_targets = extracted
                             try:
                                 track_current_action(
@@ -1849,9 +1883,11 @@ def render_whatsapp_page():
                             extracted = []
                             seen_phones = set()
                             for r in filtered:
-                                if r['phone'] not in seen_phones:
-                                    seen_phones.add(r['phone'])
-                                    extracted.append({'name': r['name'], 'phone': r['phone'], 'is_sent': False})
+                                c_phone = _format_whatsapp_phone(r.get('phone', ''))
+                                c_digits = "".join(filter(str.isdigit, c_phone))
+                                if c_digits and len(c_digits) >= 8 and c_phone not in seen_phones:
+                                    seen_phones.add(c_phone)
+                                    extracted.append({'name': str(r.get('name', '') or '').strip() or 'عميل', 'phone': c_phone, 'is_sent': False})
                             st.session_state.wa_emp_targets = extracted
                             try:
                                 track_current_action(
@@ -1923,6 +1959,7 @@ def render_whatsapp_page():
 
             with st.expander("👁️ " + ("عرض وتعديل قائمة العملاء المستخرجين" if is_ar else "View & Edit Target List"), expanded=False):
                 for idx_t, trg in enumerate(targets):
+                    trg['phone'] = _format_whatsapp_phone(trg.get('phone', ''))
                     col_t1, col_t2, col_t3 = st.columns([3, 2, 1])
                     with col_t1:
                         status_mark = "✅ تم الإرسال" if trg.get('is_sent') else "⏳ بانتظار الإرسال"
