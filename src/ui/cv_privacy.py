@@ -1714,6 +1714,30 @@ MANUAL_TRANSLATION_MAP = {
     'hobby': 'الهواية',
     'declaration': 'الإقرار',
     'objective': 'الهدف الوظيفي',
+    'objectives': 'الهدف الوظيفي',
+    'career objective': 'الهدف الوظيفي',
+    'employment history': 'التاريخ الوظيفي والخبرات المهنية',
+    'professional experience': 'الخبرات المهنية',
+    'work experience': 'الخبرات المهنية وسجل العمل',
+    'experience': 'الخبرات المهنية',
+    'experiences': 'الخبرات المهنية',
+    'personal info': 'البيانات الشخصية',
+    'personal details': 'البيانات الشخصية',
+    'personal data': 'البيانات الشخصية',
+    'profile': 'الملف الشخصي',
+    'about me': 'نبذة عني',
+    'summary': 'الملخص',
+    'professional summary': 'الملخص المهني',
+    'skills': 'المهارات',
+    'key skills': 'المهارات الأساسية',
+    'technical skills': 'المهارات الفنية',
+    'interest': 'الاهتمامات',
+    'interests': 'الاهتمامات',
+    'certifications': 'الشهادات والدورات',
+    'certificates': 'الشهادات',
+    'achievements': 'الإنجازات',
+    'contact': 'معلومات التواصل',
+    'contact me': 'معلومات التواصل',
     'responsibilities': 'المسؤوليات',
     'experience certificate': 'شهادة خبرة',
     'marksheet': 'كشف الدرجات',
@@ -5994,7 +6018,9 @@ def _inplace_local_dark_mask(arr_rgb: np.ndarray) -> np.ndarray:
     ds = max(4, min(10, w // 180))
     sw, sh = max(24, w // ds), max(24, h // ds)
     sm = Image.fromarray(lum).resize((sw, sh), Image.BILINEAR)
-    med = sm.filter(ImageFilter.MedianFilter(9))
+    # Median 15 (not 9) keeps large bold white-on-dark titles inside the dark
+    # region instead of punching holes where the letters cover the median window.
+    med = sm.filter(ImageFilter.MedianFilter(15))
     bg_est = np.array(med.resize((w, h), Image.BILINEAR))
     return bg_est < 118
 
@@ -6510,7 +6536,14 @@ def _inplace_extract_ocr_page_lines(pil_img: Image.Image, dark_mask: np.ndarray)
         d_gray = 0.299 * inv[:, :, 0] + 0.587 * inv[:, :, 1] + 0.114 * inv[:, :, 2]
         cyan_text = dark_mask & (arr[:, :, 1] > 115) & (arr[:, :, 2] > 165) & (arr[:, :, 0] < 165)
         d_gray[cyan_text] = np.minimum(d_gray[cyan_text], 32.0)
-        d_gray[~dark_mask] = 255.0
+        # Dark navy/charcoal backgrounds invert to mid-gray (~140-220), while the
+        # white/light text on them inverts to near-black. Tesseract's global Otsu
+        # threshold otherwise treats the gray boxes + black text as one foreground
+        # blob and returns zero words, leaving white headings untranslated and
+        # mirrored. Push the inverted dark backdrop to pure white and stretch the
+        # text ink to high contrast while keeping anti-aliased glyph edges.
+        dark_txt = np.clip((d_gray - 18.0) * (255.0 / 120.0), 0.0, 255.0)
+        d_gray = np.where(dark_mask, dark_txt, 255.0)
         dys, dxs = np.where(dark_mask)
         if len(dxs) > 0:
             dx0, dx1 = max(0, int(dxs.min()) - 4), min(w, int(dxs.max()) + 4)
@@ -6518,8 +6551,9 @@ def _inplace_extract_ocr_page_lines(pil_img: Image.Image, dark_mask: np.ndarray)
             dcrop = Image.fromarray(np.clip(d_gray[dy0:dy1, dx0:dx1], 0, 255).astype(np.uint8)).convert("RGB")
             d6 = _wds_to_segments(_inplace_run_tess_lines(dcrop, lang="eng", psm=6, scale=2.0, offset_x=dx0, offset_y=dy0), "dark", True)
             d3 = _wds_to_segments(_inplace_run_tess_lines(dcrop, lang="eng", psm=3, scale=2.0, offset_x=dx0, offset_y=dy0), "dark", True)
+            d11 = _wds_to_segments(_inplace_run_tess_lines(dcrop, lang="eng", psm=11, scale=2.0, offset_x=dx0, offset_y=dy0), "dark", True)
             dark_segs = list(d6)
-            for seg in d3:
+            for seg in d3 + d11:
                 if not any(_inplace_box_iou(seg, ex) > 0.30 for ex in dark_segs):
                     dark_segs.append(seg)
 
