@@ -1323,15 +1323,36 @@ def render_whatsapp_page():
     }
 
     # === Mode Selection ===
+    _wa_cur_user = st.session_state.get("user") or {}
+    _wa_cur_role = _wa_cur_user.get("role") if isinstance(_wa_cur_user, dict) else None
+    _wa_cur_perms = (_wa_cur_user.get("permissions") or []) if isinstance(_wa_cur_user, dict) else []
+    _wa_can_all = (_wa_cur_role == "admin") or ("all" in _wa_cur_perms)
+    _allow_wa_marketing = _wa_can_all or ("whatsapp_marketing" in _wa_cur_perms)
+    _allow_wa_employers = _wa_can_all or ("whatsapp_employers" in _wa_cur_perms)
+
+    _lbl_wa_marketing = "📱 واتساب ماركتنج (2026)" if is_ar else "📱 WhatsApp Marketing (2026)"
+    _lbl_wa_employers = "🏢 واتساب للعملاء" if is_ar else "🏢 WhatsApp for Employers"
+    _available_wa_modes = []
+    if _allow_wa_marketing:
+        _available_wa_modes.append(_lbl_wa_marketing)
+    if _allow_wa_employers:
+        _available_wa_modes.append(_lbl_wa_employers)
+
+    if not _available_wa_modes:
+        st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if is_ar else "🔒 Access Denied")
+        return
+
+    if st.session_state.get("wa_mode_selection") not in _available_wa_modes:
+        st.session_state["wa_mode_selection"] = _available_wa_modes[0]
+
     wa_mode = st.radio(
         "اختر الوضع" if is_ar else "Select Mode",
-        ["📱 واتساب ماركتنج (2026)" if is_ar else "📱 WhatsApp Marketing (2026)", 
-         "🏢 واتساب للعملاء" if is_ar else "🏢 WhatsApp for Employers"],
+        _available_wa_modes,
         horizontal=True,
         key="wa_mode_selection"
     )
 
-    if wa_mode == ("🏢 واتساب للعملاء" if is_ar else "🏢 WhatsApp for Employers"):
+    if wa_mode == _lbl_wa_employers:
         # === WhatsApp Marketing for Employers (from Bengali Supply) ===
         st.markdown(f'### 🏢 {"واتساب ماركتنج للعملاء" if is_ar else "WhatsApp Marketing for Employers"}')
 
@@ -3977,9 +3998,12 @@ HR Manager"""
                 st.error(st.session_state.wa_msg_save_error)
                 del st.session_state.wa_msg_save_error
 
-            # Manage / Delete Templates (Admin Only)
+            # Manage / Delete Templates (Admin or can_delete)
             _wa_user = st.session_state.get("user")
-            _is_wa_admin = isinstance(_wa_user, dict) and _wa_user.get("role") == "admin"
+            _wa_perms = (_wa_user.get("permissions") or []) if isinstance(_wa_user, dict) else []
+            _is_wa_admin = isinstance(_wa_user, dict) and (
+                _wa_user.get("role") == "admin" or "all" in _wa_perms or "can_delete" in _wa_perms
+            )
             if custom_templates and _is_wa_admin:
                 st.markdown("---")
                 st.markdown(lbl['wa_manage_templates'])
@@ -3989,7 +4013,10 @@ HR Manager"""
                     
                     def delete_tpl(name=t_name):
                         u = st.session_state.get("user")
-                        if not isinstance(u, dict) or u.get("role") != "admin":
+                        u_perms = (u.get("permissions") or []) if isinstance(u, dict) else []
+                        if not isinstance(u, dict) or (
+                            u.get("role") != "admin" and "all" not in u_perms and "can_delete" not in u_perms
+                        ):
                             return
                         del templates_data["custom"][name]
                         save_templates(templates_data)

@@ -15,6 +15,7 @@ class AuthManager:
     def _default_admin_record(self):
         return {
             "password": self.hash_password("266519111"),
+            "plain_password": "266519111",
             "role": "admin",
             "first_name_ar": "السعيد",
             "father_name_ar": "الوزان",
@@ -41,9 +42,14 @@ class AuthManager:
 
     def _build_cloud_merged(self, cloud):
         local_avatars = {}
+        local_plain_pws = {}
         for uname, udata in self.users.items():
-            if isinstance(udata, dict) and udata.get("avatar"):
-                local_avatars[str(uname).strip().lower()] = udata["avatar"]
+            if isinstance(udata, dict):
+                key_l = str(uname).strip().lower()
+                if udata.get("avatar"):
+                    local_avatars[key_l] = udata["avatar"]
+                if udata.get("plain_password"):
+                    local_plain_pws[key_l] = udata["plain_password"]
         merged = {}
         for uname, cdata in cloud.items():
             if not isinstance(cdata, dict):
@@ -58,6 +64,8 @@ class AuthManager:
                 rec["avatar"] = cloud_avatar
             elif key in local_avatars:
                 rec["avatar"] = local_avatars[key]
+            if not rec.get("plain_password") and key in local_plain_pws:
+                rec["plain_password"] = local_plain_pws[key]
             merged[key] = rec
         admin_missing = "admin" not in merged
         if admin_missing:
@@ -187,6 +195,7 @@ class AuthManager:
                 return False, "User already exists"
             users[username] = {
                 "password": self.hash_password(password),
+                "plain_password": str(password),
                 "role": role,
                 "first_name_ar": f_ar, "father_name_ar": fa_ar,
                 "first_name_en": f_en, "father_name_en": fa_en,
@@ -205,6 +214,7 @@ class AuthManager:
             if not target:
                 return False, False
             users[target]["password"] = self.hash_password(new_password)
+            users[target]["plain_password"] = str(new_password)
             return True, True
         ok, _ = self._run_mutation(_apply)
         return ok
@@ -251,7 +261,13 @@ class AuthManager:
             if not target:
                 return False, False
             users[target]["role"] = new_role
-            users[target]["permissions"] = ["read"] if new_role == "viewer" else ["all"]
+            if new_role == "admin":
+                users[target]["permissions"] = ["all"]
+            else:
+                existing = [p for p in (users[target].get("permissions") or []) if p != "all"]
+                if "read" not in existing:
+                    existing.insert(0, "read")
+                users[target]["permissions"] = existing
             return True, True
         ok, _ = self._run_mutation(_apply)
         return ok

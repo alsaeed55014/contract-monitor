@@ -157,6 +157,7 @@ class AuthManager:
     def _default_admin_record(self):
         return {
             "password": self.hash_password("266519111"), # User's preferred password
+            "plain_password": "266519111",
             "role": "admin",
             "first_name_ar": "السعيد",
             "father_name_ar": "الوزان",
@@ -201,9 +202,14 @@ class AuthManager:
         """Build users dict from the cloud sheet (source of truth) while
         preserving local-only avatars. Returns (merged_users, admin_missing)."""
         local_avatars = {}
+        local_plain_pws = {}
         for uname, udata in self.users.items():
-            if isinstance(udata, dict) and udata.get("avatar"):
-                local_avatars[str(uname).strip().lower()] = udata["avatar"]
+            if isinstance(udata, dict):
+                key_l = str(uname).strip().lower()
+                if udata.get("avatar"):
+                    local_avatars[key_l] = udata["avatar"]
+                if udata.get("plain_password"):
+                    local_plain_pws[key_l] = udata["plain_password"]
         merged = {}
         for uname, cdata in cloud.items():
             if not isinstance(cdata, dict):
@@ -218,6 +224,8 @@ class AuthManager:
                 rec["avatar"] = cloud_avatar
             elif key in local_avatars:
                 rec["avatar"] = local_avatars[key]
+            if not rec.get("plain_password") and key in local_plain_pws:
+                rec["plain_password"] = local_plain_pws[key]
             merged[key] = rec
         admin_missing = "admin" not in merged
         if admin_missing:
@@ -425,6 +433,7 @@ class AuthManager:
                 return False, "User already exists"
             users[username] = {
                 "password": self.hash_password(password),
+                "plain_password": str(password),
                 "role": role,
                 "first_name_ar": f_ar, "father_name_ar": fa_ar,
                 "first_name_en": f_en, "father_name_en": fa_en,
@@ -443,6 +452,7 @@ class AuthManager:
             if not target:
                 return False, False
             users[target]["password"] = self.hash_password(new_password)
+            users[target]["plain_password"] = str(new_password)
             return True, True
         ok, _ = self._run_mutation(_apply)
         if ok:
@@ -497,7 +507,13 @@ class AuthManager:
             if not target:
                 return False, False
             users[target]["role"] = new_role
-            users[target]["permissions"] = ["read"] if new_role == "viewer" else ["all"]
+            if new_role == "admin":
+                users[target]["permissions"] = ["all"]
+            else:
+                existing = [p for p in (users[target].get("permissions") or []) if p != "all"]
+                if "read" not in existing:
+                    existing.insert(0, "read")
+                users[target]["permissions"] = existing
             return True, True
         ok, _ = self._run_mutation(_apply)
         return ok
@@ -580,6 +596,59 @@ def is_current_user_admin() -> bool:
     """Return True only when the logged-in user has the 'admin' role."""
     user = st.session_state.get("user")
     return isinstance(user, dict) and user.get("role") == "admin"
+
+
+VIEWER_PERMISSION_DEFS = [
+    # WhatsApp & Pages
+    {"key": "whatsapp_marketing", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "📱 واتساب ماركتنج (2026)", "label_en": "📱 WhatsApp Marketing (2026)"},
+    {"key": "whatsapp_employers", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "🏢 واتساب للعملاء", "label_en": "🏢 WhatsApp for Employers"},
+    {"key": "bengali_supply", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "🇧🇩 توريد بنغلاديش", "label_en": "🇧🇩 Bengali Supply"},
+    {"key": "cv_privacy", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "🔒 منظف السيرة الذاتية", "label_en": "🔒 CV Privacy Cleaner"},
+    {"key": "duplicate_remover", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "🗑️ حذف المكرر", "label_en": "🗑️ Duplicate Remover"},
+    {"key": "permissions", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "⚙️ إدارة الصلاحيات", "label_en": "⚙️ Permissions Page"},
+    {"key": "login_history", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "🕓 سجل الدخول", "label_en": "🕓 Login History"},
+    {"key": "employee_reports", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "📊 تقارير الموظفين", "label_en": "📊 Employee Reports"},
+    {"key": "refresh_data", "group_ar": "الصفحات والواتساب", "group_en": "Pages & WhatsApp",
+     "label_ar": "🔄 زر تحديث البيانات من Google Sheets", "label_en": "🔄 Refresh Data Button"},
+    # Header & Notifications
+    {"key": "online_users", "group_ar": "الإشعارات والواجهة", "group_en": "Header & Notifications",
+     "label_ar": "🟢 عرض المتصلين الآن", "label_en": "🟢 Show Online Users"},
+    {"key": "viewer_notif_details", "group_ar": "الإشعارات والواجهة", "group_en": "Header & Notifications",
+     "label_ar": "🔔 عرض تفاصيل العملاء في الإشعارات", "label_en": "🔔 Show Customer Details in Notifications"},
+    {"key": "viewer_notif_company_phone", "group_ar": "الإشعارات والواجهة", "group_en": "Header & Notifications",
+     "label_ar": "🏢 إظهار اسم الشركة/المؤسسة وأرقام العملاء في الإشعارات", "label_en": "🏢 Show Company/Institution & Customer Phones in Notifications"},
+    # Actions & Admin Controls
+    {"key": "can_delete", "group_ar": "الإجراءات والحذف", "group_en": "Actions & Admin Controls",
+     "label_ar": "🗑️ الحذف العام (العمال، الطلبات، الملاحظات، القوالب، الأسئلة)", "label_en": "🗑️ Global Delete (Workers, Requests, Notes, Templates, Q&A)"},
+    {"key": "order_export", "group_ar": "الإجراءات والحذف", "group_en": "Actions & Admin Controls",
+     "label_ar": "📤 تصدير الطلبات (معالجة الطلبات)", "label_en": "📤 Export Requests (Order Processing)"},
+    {"key": "order_search", "group_ar": "الإجراءات والحذف", "group_en": "Actions & Admin Controls",
+     "label_ar": "🔍 البحث في الطلبات (معالجة الطلبات)", "label_en": "🔍 Search Requests (Order Processing)"},
+    {"key": "order_hide_request", "group_ar": "الإجراءات والحذف", "group_en": "Actions & Admin Controls",
+     "label_ar": "🚫 إخفاء الطلبات (معالجة الطلبات)", "label_en": "🚫 Hide Requests in Order Processing"},
+    {"key": "bengali_edit_delete", "group_ar": "الإجراءات والحذف", "group_en": "Actions & Admin Controls",
+     "label_ar": "✏️ تعديل وحذف سجلات توريد بنغلاديش", "label_en": "✏️ Edit & Delete Bengali Supply Records"},
+]
+
+
+def user_has_permission(perm_key: str, user=None) -> bool:
+    """Return True if user is admin, has 'all', or has the specific permission key."""
+    if user is None:
+        user = st.session_state.get("user")
+    if not isinstance(user, dict):
+        return False
+    if user.get("role") == "admin":
+        return True
+    perms = user.get("permissions") or []
+    return ("all" in perms) or (perm_key in perms)
 
 
 DEVICE_REMEMBER_COOKIE = "_recruitment_remember_token"
@@ -946,6 +1015,7 @@ def get_css(lang='ar'):
             border-radius: 20px !important;
             padding: 1.5rem !important;
             box-shadow: 0 20px 40px rgba(0, 0, 0, 0.8) !important;
+            overflow: visible !important;
         }}
 
         /* Profile Image Alignment Wrapper */
@@ -968,7 +1038,7 @@ def get_css(lang='ar'):
         }}
 
         /* Generic Inputs Styling */
-        .stTextInput input, .stTextArea textarea, div[data-baseweb="select"] {{
+        .stTextInput input, .stTextArea textarea {{
             background-color: rgba(40, 40, 40, 0.6) !important;
             border: 1px solid rgba(255, 255, 255, 0.1) !important;
             border-radius: 12px !important;
@@ -978,10 +1048,83 @@ def get_css(lang='ar'):
             box-shadow: inset 0 2px 4px 0 rgba(0, 0, 0, 0.06) !important;
         }}
 
+        div[data-baseweb="select"] {{
+            background-color: rgba(40, 40, 40, 0.6) !important;
+            border: 1px solid rgba(255, 255, 255, 0.1) !important;
+            border-radius: 12px !important;
+            color: #FFFFFF !important;
+            padding: 0 !important;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1) !important;
+            box-shadow: inset 0 2px 4px 0 rgba(0, 0, 0, 0.06) !important;
+        }}
+
+        /* Ensure BaseWeb Selectbox Dropdowns never clip options */
+        div[data-baseweb="popover"],
+        div[data-baseweb="popover"] > div {{
+            max-height: 70vh !important;
+            overflow: visible !important;
+            z-index: 999999 !important;
+        }}
+        ul[data-testid="stSelectboxVirtualDropdown"],
+        div[data-baseweb="popover"] ul[role="listbox"] {{
+            height: auto !important;
+            max-height: 360px !important;
+            overflow-y: auto !important;
+            overflow-x: hidden !important;
+        }}
+        div[data-baseweb="popover"] li[role="option"] {{
+            min-height: 38px !important;
+            color: #FFFFFF !important;
+            display: flex !important;
+            align-items: center !important;
+        }}
+
         .stTextInput input:focus, div[data-baseweb="select"]:focus-within {{
             border-color: var(--luxury-gold) !important;
             box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.2) !important;
             background-color: rgba(50, 50, 50, 0.8) !important;
+        }}
+
+        /* Glowing Neon Green Toggle Switch (st.toggle) + Exclusive 2026 Permission Cards */
+        div[data-testid="stCheckbox"] label[data-baseweb="checkbox"]:not(:has(> span)) > div:first-of-type,
+        div[data-testid="stToggle"] label[data-baseweb="checkbox"] > div:first-of-type {{
+            flex-shrink: 0 !important;
+            min-width: 44px !important;
+            width: 44px !important;
+            height: 24px !important;
+            border-radius: 999px !important;
+            padding: 2px !important;
+            background-color: rgba(255, 255, 255, 0.14) !important;
+            border: 1px solid rgba(255, 255, 255, 0.28) !important;
+            transition: all 0.25s ease !important;
+        }}
+        div[data-testid="stCheckbox"] label[data-baseweb="checkbox"]:not(:has(> span)):has(input:checked) > div:first-of-type,
+        div[data-testid="stToggle"] label[data-baseweb="checkbox"]:has(input:checked) > div:first-of-type {{
+            background-color: #22c55e !important;
+            border: 1px solid #4ade80 !important;
+            box-shadow: 0 0 12px #22c55e, 0 0 24px rgba(34, 197, 94, 0.85) !important;
+        }}
+        div[data-testid="stCheckbox"] label[data-baseweb="checkbox"]:not(:has(> span)):has(input:checked) > div:first-of-type > div,
+        div[data-testid="stToggle"] label[data-baseweb="checkbox"]:has(input:checked) > div:first-of-type > div {{
+            background-color: #bbf7d0 !important;
+            box-shadow: 0 0 8px #4ade80 !important;
+        }}
+        [class*="st-key-perm_toggle_"] {{
+            background: rgba(255, 255, 255, 0.04) !important;
+            border: 1px solid rgba(255, 255, 255, 0.10) !important;
+            border-radius: 14px !important;
+            padding: 10px 14px !important;
+            margin-bottom: 8px !important;
+            transition: all 0.25s ease !important;
+        }}
+        [class*="st-key-perm_toggle_"]:has(input:checked) {{
+            background: linear-gradient(135deg, rgba(34, 197, 94, 0.18), rgba(16, 185, 129, 0.08)) !important;
+            border: 1px solid #22c55e !important;
+            box-shadow: 0 0 14px rgba(34, 197, 94, 0.35), inset 0 0 12px rgba(34, 197, 94, 0.12) !important;
+        }}
+        [class*="st-key-perm_toggle_"] label p {{
+            font-weight: 600 !important;
+            font-size: 0.92rem !important;
         }}
 
         /* Slider Styling */
@@ -4376,7 +4519,7 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                             f"</div>"
                         )
                         st.html(card_html)
-                        if is_current_user_admin():
+                        if user_has_permission("can_delete"):
                             _fuid = _fld_uid(item["col_key"])
                             if st.button(
                                 "🗑️ " + ("حذف هذا السؤال" if is_ar else "Delete this Q&A"),
@@ -5227,7 +5370,7 @@ def render_cv_detail_panel(worker_row, selected_idx, lang, key_prefix="search", 
                 st.rerun()
         else:
             st.info("⚠️ الحذف غير متاح في هذا النموذج.")
-    elif is_current_user_admin():
+    elif user_has_permission("can_delete"):
         sheet_row = worker_row.get('__sheet_row')
         if not sheet_row: sheet_row = worker_row.get('__sheet_row_backup') # Try backup key
         
@@ -5561,6 +5704,7 @@ if ('Notification' in window && Notification.permission === 'default') {
         try {
             var forms = Array.from(document.querySelectorAll('div[data-testid="stForm"], form'));
             forms.forEach(function(form) {
+                if (!form.querySelector('[class*="st-key-persist_main_"]')) return;
                 var f = getFormFields(form);
                 attachGuards(f.ui, f.pi, f.ci);
                 syncCheckbox(f.ci);
@@ -5884,7 +6028,7 @@ document.addEventListener('click', function() {
         st.session_state.pop('_last_mob_snapshot', None)
         st.session_state.pop('_notif_feed_ids', None)
         st.session_state['_notif_user_key'] = _mon_user_key
-    _mon_is_viewer = _is_viewer_role(_mon_user)
+    _mon_is_viewer = _is_viewer_role(_mon_user) and not user_has_permission("viewer_notif_company_phone", _mon_user)
     _prev_notif_viewer_mode = st.session_state.get('_notif_viewer_mode')
     if _prev_notif_viewer_mode is not None and _prev_notif_viewer_mode != _mon_is_viewer:
         # Role changed mid-session: drop old notifications that may contain restricted fields.
@@ -7373,7 +7517,7 @@ def render_top_banner():
             st.markdown(f'<div style="display:flex; align-items:center; gap:15px; margin-top:5px;">{avatar_html}<div><p style="margin:0; font-weight:700; color:white;">{welcome_prefix} {full_name}</p><p style="margin:0; font-size:0.75rem; color:#D4AF37;">{program_name}</p>{_ll_html}</div></div>', unsafe_allow_html=True)
         
         with c3:
-            if isinstance(user, dict) and user.get("role") == "admin":
+            if user_has_permission("online_users", user):
                 online_html = get_online_users_html(st.session_state.auth, user, lang)
                 if online_html:
                     st.markdown(online_html, unsafe_allow_html=True)
@@ -7394,13 +7538,27 @@ def render_top_banner():
 
     # 4. Reliable in-app notification bell widget (Android WebView + web fallback)
     _bell_is_mobile_app = bool(st.session_state.get('_is_mobile_app'))
-    _bell_is_viewer = _is_viewer_role(user)
+    _bell_is_viewer = _is_viewer_role(user) and not user_has_permission("viewer_notif_company_phone", user)
+    _bell_hide_cust_details = _is_viewer_role(user) and not user_has_permission("viewer_notif_details", user)
     _bell_session_notifs = st.session_state.get('notifications', []) or []
     _bell_snapshot_notifs = (
         _notifications_from_snapshot(st.session_state.get('_last_mob_snapshot'), viewer=_bell_is_viewer)
         if _bell_is_mobile_app
         else []
     )
+    if _bell_hide_cust_details:
+        def _strip_cust_details(items):
+            cleaned = []
+            for it in (items or []):
+                if isinstance(it, dict) and str(it.get("type", "")).lower() == "customer":
+                    it_copy = dict(it)
+                    it_copy["details"] = []
+                    cleaned.append(it_copy)
+                else:
+                    cleaned.append(it)
+            return cleaned
+        _bell_session_notifs = _strip_cust_details(_bell_session_notifs)
+        _bell_snapshot_notifs = _strip_cust_details(_bell_snapshot_notifs)
     _bell_user_scope = str((user.get('username', '') if isinstance(user, dict) else '') or '').strip().lower()
     _render_notification_bell(
         lang,
@@ -7684,11 +7842,13 @@ def dashboard():
             st.rerun()
         
         # Special navigation with icons
-        special_nav = [
-            ("📱 " + t("whatsapp_marketing", lang), "whatsapp_marketing"),
-            ("🗑️ " + t("duplicate_remover", lang), "duplicate_remover"),
-            ("🔒 " + t("cv_privacy_title", lang), "cv_privacy"),
-        ]
+        special_nav = []
+        if user_has_permission("whatsapp_marketing") or user_has_permission("whatsapp_employers"):
+            special_nav.append(("📱 " + t("whatsapp_marketing", lang), "whatsapp_marketing"))
+        if user_has_permission("duplicate_remover"):
+            special_nav.append(("🗑️ " + t("duplicate_remover", lang), "duplicate_remover"))
+        if user_has_permission("cv_privacy"):
+            special_nav.append(("🔒 " + t("cv_privacy_title", lang), "cv_privacy"))
         
         for label, page_name in special_nav:
             if st.button(label, width='stretch', disabled=_wa_lock_nav, key=f"nav_{page_name}"):
@@ -7696,8 +7856,7 @@ def dashboard():
                 st.rerun()
         
         # Determine Bengali Supply Visibility
-        user_perms = user.get("permissions", [])
-        if "all" in user_perms or "bengali_supply" in user_perms:
+        if user_has_permission("bengali_supply"):
             # PURE CSS BANGLADESH FLAG (Logic moved to global CSS)
             st.markdown('<div id="bengali-btn-wrapper">', unsafe_allow_html=True)
             
@@ -7707,18 +7866,20 @@ def dashboard():
             
             st.sidebar.markdown("</div>", unsafe_allow_html=True)
 
-        if user.get("role") == "admin":
+        if user_has_permission("permissions"):
             if st.button(t("permissions", lang), width='stretch', disabled=_wa_lock_nav, key="nav_permissions"):
                 st.session_state.page = "permissions"
                 st.rerun()
+        if user_has_permission("login_history"):
             if st.button("🕓 " + t("login_history", lang), width='stretch', disabled=_wa_lock_nav, key="nav_login_history"):
                 st.session_state.page = "login_history"
                 st.rerun()
+        if user_has_permission("employee_reports"):
             if st.button("📊 " + t("employee_reports", lang), width='stretch', disabled=_wa_lock_nav, key="nav_employee_reports"):
                 st.session_state.page = "employee_reports"
                 st.rerun()
-            
-            # Refresh Data button below Permissions for Admins
+        if user_has_permission("refresh_data"):
+            # Refresh Data button
             refresh_notif = st.empty()
             if st.button(t("refresh_data_btn", lang), key="force_refresh_db", width='stretch'):
                 with st.spinner("Refreshing data..."):
@@ -7881,7 +8042,13 @@ def dashboard():
     }
     
     # Permission check for restricted pages
-    if page in ["permissions", "login_history", "employee_reports"] and not is_current_user_admin():
+    _page_allowed = True
+    if page in ("permissions", "login_history", "employee_reports", "bengali_supply", "cv_privacy", "duplicate_remover"):
+        _page_allowed = user_has_permission(page)
+    elif page == "whatsapp_marketing":
+        _page_allowed = user_has_permission("whatsapp_marketing") or user_has_permission("whatsapp_employers")
+
+    if not _page_allowed:
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if lang == 'ar' else "🔒 Access Denied")
         st.session_state.page = "dashboard"
         st.rerun()
@@ -9305,7 +9472,7 @@ def render_login_history_content():
     lang = st.session_state.lang
     is_ar = lang == 'ar'
     user = st.session_state.get("user", {})
-    if not isinstance(user, dict) or user.get("role") != "admin":
+    if not user_has_permission("login_history", user):
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if is_ar else "🔒 Access Denied")
         return
     st.title("🕓 " + t("login_history_title", lang))
@@ -9607,7 +9774,7 @@ def render_employee_reports_content():
     lang = st.session_state.lang
     is_ar = lang == 'ar'
     user = st.session_state.get("user", {})
-    if not isinstance(user, dict) or user.get("role") != "admin":
+    if not user_has_permission("employee_reports", user):
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if is_ar else "🔒 Access Denied")
         return
     st.title("📊 " + t("employee_reports_title", lang))
@@ -10336,10 +10503,173 @@ def render_employee_reports_content():
 
 def render_permissions_content():
     lang = st.session_state.lang
-    if not is_current_user_admin():
+    if not user_has_permission("permissions"):
         st.error("🔒 لا تملك صلاحية الوصول لهذه الصفحة" if lang == 'ar' else "🔒 Access Denied")
         return
-    st.title(f" {t('permissions_title', lang)}")
+    _all_users_map = st.session_state.auth.users or {}
+    _total_u = len(_all_users_map)
+    _admin_u = sum(1 for _v in _all_users_map.values() if isinstance(_v, dict) and _v.get("role") == "admin")
+    _viewer_u = max(0, _total_u - _admin_u)
+    _hero_sub = (
+        "إدارة الحسابات والأدوار والتحكم الدقيق في الصلاحيات"
+        if lang == "ar" else
+        "Enterprise Access Control, Roles & Granular Feature Permissions"
+    )
+    _lbl_tot = "إجمالي المستخدمين" if lang == "ar" else "Total Users"
+    _lbl_adm = "مديرون (Admin)" if lang == "ar" else "Admins"
+    _lbl_viw = "مشاهدون (Viewer)" if lang == "ar" else "Viewers"
+    st.markdown(f"""
+    <style>
+        .perm-hero-2026 {{
+            background: linear-gradient(135deg, rgba(13, 21, 38, 0.94) 0%, rgba(17, 24, 39, 0.88) 55%, rgba(30, 27, 15, 0.72) 100%);
+            border: 1px solid rgba(212, 175, 55, 0.35);
+            border-radius: 20px;
+            padding: 22px 26px;
+            margin-bottom: 18px;
+            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+        }}
+        .perm-hero-title-2026 {{
+            font-size: 1.45rem;
+            font-weight: 800;
+            color: #F8FAFC;
+            margin: 0 0 4px 0;
+            letter-spacing: 0.2px;
+        }}
+        .perm-hero-sub-2026 {{
+            font-size: 0.88rem;
+            color: rgba(226, 232, 240, 0.72);
+            margin: 0;
+        }}
+        .perm-stats-2026 {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+        }}
+        .perm-stat-pill-2026 {{
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 14px;
+            padding: 8px 14px;
+            min-width: 96px;
+            text-align: center;
+            backdrop-filter: blur(8px);
+        }}
+        .perm-stat-val-2026 {{
+            font-size: 1.15rem;
+            font-weight: 800;
+            color: #D4AF37;
+            line-height: 1.2;
+        }}
+        .perm-stat-lbl-2026 {{
+            font-size: 0.72rem;
+            color: rgba(226, 232, 240, 0.72);
+        }}
+        .perm-user-card-2026 {{
+            background: linear-gradient(135deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.02));
+            border: 1px solid rgba(212, 175, 55, 0.28);
+            border-radius: 16px;
+            padding: 14px 18px;
+            margin-bottom: 16px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }}
+        .perm-user-left-2026 {{
+            display: flex;
+            align-items: center;
+            gap: 14px;
+        }}
+        .perm-avatar-2026 {{
+            width: 48px;
+            height: 48px;
+            border-radius: 14px;
+            background: linear-gradient(135deg, #D4AF37, #8B6F1F);
+            color: #0B1120;
+            font-weight: 800;
+            font-size: 1.1rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 6px 18px rgba(212, 175, 55, 0.28);
+            overflow: hidden;
+        }}
+        .perm-avatar-2026 img {{
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }}
+        .perm-role-badge-2026 {{
+            padding: 5px 12px;
+            border-radius: 999px;
+            font-size: 0.76rem;
+            font-weight: 800;
+            letter-spacing: 0.6px;
+            text-transform: uppercase;
+        }}
+        .perm-role-admin-2026 {{
+            background: rgba(212, 175, 55, 0.18);
+            color: #FACC15;
+            border: 1px solid rgba(212, 175, 55, 0.55);
+            box-shadow: 0 0 12px rgba(212, 175, 55, 0.25);
+        }}
+        .perm-role-viewer-2026 {{
+            background: rgba(34, 197, 94, 0.16);
+            color: #4ADE80;
+            border: 1px solid rgba(34, 197, 94, 0.55);
+            box-shadow: 0 0 12px rgba(34, 197, 94, 0.25);
+        }}
+        .perm-group-hdr-2026 {{
+            background: linear-gradient(90deg, rgba(212, 175, 55, 0.14), rgba(255, 255, 255, 0.02));
+            border-inline-start: 3px solid #D4AF37;
+            border-radius: 10px;
+            padding: 7px 12px;
+            margin: 14px 0 10px 0;
+            font-size: 0.92rem;
+            font-weight: 700;
+            color: #F8FAFC;
+        }}
+        div[data-testid="stFormSubmitButton"] button {{
+            background: linear-gradient(135deg, #16A34A 0%, #22C55E 100%) !important;
+            color: #FFFFFF !important;
+            border: 1px solid #4ADE80 !important;
+            border-radius: 14px !important;
+            font-weight: 700 !important;
+            box-shadow: 0 8px 22px rgba(34, 197, 94, 0.35) !important;
+            transition: all 0.25s ease !important;
+        }}
+        div[data-testid="stFormSubmitButton"] button:hover {{
+            box-shadow: 0 10px 28px rgba(34, 197, 94, 0.55) !important;
+            transform: translateY(-1px) !important;
+        }}
+    </style>
+    <div class="perm-hero-2026">
+        <div>
+            <div class="perm-hero-title-2026">🛡️ {t('permissions_title', lang)}</div>
+            <p class="perm-hero-sub-2026">{_hero_sub}</p>
+        </div>
+        <div class="perm-stats-2026">
+            <div class="perm-stat-pill-2026">
+                <div class="perm-stat-val-2026">{_total_u}</div>
+                <div class="perm-stat-lbl-2026">{_lbl_tot}</div>
+            </div>
+            <div class="perm-stat-pill-2026">
+                <div class="perm-stat-val-2026">{_admin_u}</div>
+                <div class="perm-stat-lbl-2026">{_lbl_adm}</div>
+            </div>
+            <div class="perm-stat-pill-2026">
+                <div class="perm-stat-val-2026">{_viewer_u}</div>
+                <div class="perm-stat-lbl-2026">{_lbl_viw}</div>
+            </div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
     
     def _perm_msg(msg):
         """Return permission-operation feedback in the active UI language."""
@@ -10410,56 +10740,136 @@ def render_permissions_content():
     user_list = list(users.keys())
     perm_loader.empty()
     
-    selected_user = st.selectbox(t("select_user", lang), user_list)
+    selected_user = st.selectbox(t("select_user", lang), user_list, key="permissions_select_user")
     if selected_user:
         current_data = users[selected_user]
-        with st.form("edit_user_form"):
-            st.write(f"Editing: **{selected_user}**")
-            current_role_idx = 0 if current_data.get("role") == "viewer" else 1
-            new_role = st.selectbox(t("role", lang), ["viewer", "admin"], index=current_role_idx)
+        with st.form(f"edit_user_form_{selected_user}"):
+            _cur_role_val = current_data.get("role", "viewer")
+            _cur_perms_list = current_data.get("permissions", []) or []
+            _perm_lbl_map = {
+                d["key"]: (d["label_ar"] if lang == "ar" else d["label_en"])
+                for d in VIEWER_PERMISSION_DEFS
+            }
+            if _cur_role_val == "admin" or "all" in _cur_perms_list:
+                _active_perms_str = "الكل (admin)" if lang == "ar" else "All (admin)"
+            else:
+                _active_lbls = [_perm_lbl_map[k] for k in _cur_perms_list if k in _perm_lbl_map]
+                _active_perms_str = "، ".join(_active_lbls) if _active_lbls else (
+                    "لا توجد صلاحيات إضافية مفعّلة" if lang == "ar" else "No extra permissions enabled"
+                )
+            _disp_full_ar = f"{current_data.get('first_name_ar', '')} {current_data.get('father_name_ar', '')}".strip()
+            _disp_full_en = f"{current_data.get('first_name_en', '')} {current_data.get('father_name_en', '')}".strip()
+            _disp_full = (_disp_full_ar or _disp_full_en) if lang == "ar" else (_disp_full_en or _disp_full_ar)
+            _av_b64 = st.session_state.auth.get_avatar(selected_user)
+            if _av_b64:
+                _av_src = _av_b64 if str(_av_b64).startswith("data:") else f"data:image/png;base64,{_av_b64}"
+                _av_html = f'<img src="{_av_src}" />'
+            else:
+                _av_html = str(selected_user)[:2].upper()
+            _badge_cls = "perm-role-admin-2026" if _cur_role_val == "admin" else "perm-role-viewer-2026"
+            _active_cnt_txt = (
+                f"{len([k for k in _cur_perms_list if k in _perm_lbl_map])} / {len(VIEWER_PERMISSION_DEFS)} مفعّلة"
+                if _cur_role_val != "admin" and "all" not in _cur_perms_list else
+                ("كامل الصلاحيات" if lang == "ar" else "Full Access")
+            )
+            st.markdown(f"""
+            <div class="perm-user-card-2026">
+                <div class="perm-user-left-2026">
+                    <div class="perm-avatar-2026">{_av_html}</div>
+                    <div>
+                        <div style="font-size:1.05rem;font-weight:800;color:#F8FAFC;">@{selected_user} {f"· {_disp_full}" if _disp_full else ""}</div>
+                        <div style="font-size:0.78rem;color:rgba(226,232,240,0.72);margin-top:2px;">{_active_cnt_txt}</div>
+                    </div>
+                </div>
+                <span class="perm-role-badge-2026 {_badge_cls}">{_cur_role_val}</span>
+            </div>
+            """, unsafe_allow_html=True)
+            current_role_idx = 0 if _cur_role_val == "viewer" else 1
+            new_role = st.radio(
+                t("role", lang),
+                ["viewer", "admin"],
+                index=current_role_idx,
+                horizontal=True,
+                key=f"edit_role_{selected_user}",
+            )
             
             # Bilingual Edits
             c1, c2 = st.columns(2)
             with c1:
-                new_f_ar = st.text_input(t("first_name_ar", lang), value=current_data.get("first_name_ar", ""))
-                new_fa_ar = st.text_input(t("father_name_ar", lang), value=current_data.get("father_name_ar", ""))
+                new_f_ar = st.text_input(t("first_name_ar", lang), value=current_data.get("first_name_ar", ""), autocomplete="off", key=f"edit_f_ar_{selected_user}")
+                new_fa_ar = st.text_input(t("father_name_ar", lang), value=current_data.get("father_name_ar", ""), autocomplete="off", key=f"edit_fa_ar_{selected_user}")
             with c2:
-                new_f_en = st.text_input(t("first_name_en", lang), value=current_data.get("first_name_en", ""))
-                new_fa_en = st.text_input(t("father_name_en", lang), value=current_data.get("father_name_en", ""))
+                new_f_en = st.text_input(t("first_name_en", lang), value=current_data.get("first_name_en", ""), autocomplete="off", key=f"edit_f_en_{selected_user}")
+                new_fa_en = st.text_input(t("father_name_en", lang), value=current_data.get("father_name_en", ""), autocomplete="off", key=f"edit_fa_en_{selected_user}")
                 
-            new_pass = st.text_input(t("new_password", lang), type="password")
-            
-            # Additional Permissions Toggle
-            st.markdown(f"**⚙️ {t('permissions', lang)}**")
-            current_perms = current_data.get("permissions", [])
-            bengali_perm = st.toggle(t("perm_bengali_supply", lang), value="bengali_supply" in current_perms)
-            st.toggle(
-                t("perm_delete_global", lang) + (" (للمدير admin فقط)" if lang == 'ar' else " (Admin only)"),
-                value=(current_data.get("role") == "admin"),
-                disabled=True,
+            existing_plain_pw = str(current_data.get("plain_password", "") or "")
+            new_pass = st.text_input(
+                t("new_password", lang),
+                value=existing_plain_pw,
+                autocomplete="off",
+                placeholder=(
+                    "كلمة المرور مشفرة — اكتب كلمة مرور جديدة لحفظها وعرضها"
+                    if lang == "ar" else
+                    "Password is hashed — enter a new password to save & display it"
+                ),
+                key=f"edit_pass_{selected_user}",
             )
+            
+            # Additional Permissions Toggle (all admin/hidden features controllable for viewer)
+            st.markdown(f"**⚙️ {t('permissions', lang)}**")
+            current_perms = current_data.get("permissions", []) or []
+            is_editing_admin = (current_data.get("role") == "admin")
+            if is_editing_admin:
+                st.caption(
+                    "صلاحية admin تمنح جميع الصلاحيات تلقائياً. عند التحويل إلى viewer سيتم تطبيق الصلاحيات المحددة أدناه."
+                    if lang == 'ar' else
+                    "Admin role automatically grants all permissions. When switching to viewer, the toggles below will apply."
+                )
+
+            perm_toggles = {}
+            groups = []
+            for pdef in VIEWER_PERMISSION_DEFS:
+                gname = pdef["group_ar"] if lang == 'ar' else pdef["group_en"]
+                if gname not in groups:
+                    groups.append(gname)
+
+            for gname in groups:
+                st.markdown(f'<div class="perm-group-hdr-2026">{gname}</div>', unsafe_allow_html=True)
+                g_items = [d for d in VIEWER_PERMISSION_DEFS if (d["group_ar"] if lang == 'ar' else d["group_en"]) == gname]
+                p_col1, p_col2 = st.columns(2)
+                for idx_p, pdef in enumerate(g_items):
+                    pk = pdef["key"]
+                    plbl = pdef["label_ar"] if lang == 'ar' else pdef["label_en"]
+                    pval = True if is_editing_admin else (pk in current_perms or "all" in current_perms)
+                    with (p_col1 if idx_p % 2 == 0 else p_col2):
+                        perm_toggles[pk] = st.toggle(
+                            plbl,
+                            value=pval,
+                            key=f"perm_toggle_{selected_user}_{pk}",
+                        )
             
             if st.form_submit_button(t("update_btn", lang)):
                 # Prepare permission list
-                new_perms = []
-                # Keep 'all' if they had it
-                if "all" in current_perms: new_perms.append("all")
-                if "read" in current_perms: new_perms.append("read")
-                
-                if bengali_perm:
-                    if "bengali_supply" not in new_perms: new_perms.append("bengali_supply")
                 if new_role == "admin":
-                    if "can_delete" not in new_perms: new_perms.append("can_delete")
+                    new_perms = ["all", "can_delete"]
+                else:
+                    new_perms = ["read"]
+                    for pdef in VIEWER_PERMISSION_DEFS:
+                        pk = pdef["key"]
+                        if perm_toggles.get(pk):
+                            new_perms.append(pk)
                 
-                st.session_state.auth.update_permissions(selected_user, new_perms)
                 st.session_state.auth.update_role(selected_user, new_role)
+                st.session_state.auth.update_permissions(selected_user, new_perms)
                 st.session_state.auth.update_profile(selected_user, new_f_ar, new_fa_ar, new_f_en, new_fa_en)
-                if new_pass:
-                    st.session_state.auth.update_password(selected_user, new_pass)
+                _new_pass_clean = str(new_pass or "").strip()
+                _password_was_changed = bool(_new_pass_clean and _new_pass_clean != existing_plain_pw)
+                if _password_was_changed:
+                    st.session_state.auth.update_password(selected_user, _new_pass_clean)
                     # If the currently logged-in Admin changed their own password, update this device's hash/token
                     _cur_u_name = str((st.session_state.get("user") or {}).get("username", "")).strip().lower()
                     if str(selected_user).strip().lower() == _cur_u_name:
-                        _new_pw_hash = st.session_state.auth.hash_password(new_pass)
+                        _new_pw_hash = st.session_state.auth.hash_password(_new_pass_clean)
                         st.session_state['_auth_pw_hash'] = _new_pw_hash
                         st.session_state.user['password'] = _new_pw_hash
                         st.session_state['_pending_mobile_login'] = {
@@ -10474,13 +10884,13 @@ def render_permissions_content():
                 try:
                     _activity_track(
                         "permissions_update_user",
-                        summary_ar=f"تعديل بيانات المستخدم: {selected_user} — الدور: {new_role} — الصلاحيات: {', '.join(new_perms) or 'بدون'}" + (" — تغيير كلمة المرور" if new_pass else ""),
-                        summary_en=f"Updated user: {selected_user} — role: {new_role} — permissions: {', '.join(new_perms) or 'none'}" + (" — password changed" if new_pass else ""),
+                        summary_ar=f"تعديل بيانات المستخدم: {selected_user} — الدور: {new_role} — الصلاحيات: {', '.join(new_perms) or 'بدون'}" + (" — تغيير كلمة المرور" if _password_was_changed else ""),
+                        summary_en=f"Updated user: {selected_user} — role: {new_role} — permissions: {', '.join(new_perms) or 'none'}" + (" — password changed" if _password_was_changed else ""),
                         target=str(selected_user),
                         details={
                             "target_user": str(selected_user), "role": new_role, "permissions": new_perms,
                             "name_ar": f"{new_f_ar} {new_fa_ar}".strip(), "name_en": f"{new_f_en} {new_fa_en}".strip(),
-                            "password_changed": bool(new_pass),
+                            "password_changed": bool(_password_was_changed),
                         },
                     )
                 except Exception:
@@ -11327,14 +11737,21 @@ def render_order_processing_content():
     search_lbl = "🔍 بحث عن بطاقة طلب (الجوال، المسؤول، الموقع، الجنسية، المهنة، الملاحظات)" if lang == 'ar' else "🔍 Search Request (Mobile, Manager, Location, Nationality, Job, Notes)"
     
     # --- Search & Export Row ---
-    is_admin = isinstance(st.session_state.get("user"), dict) and st.session_state.user.get("role") == "admin"
-    if is_admin:
+    can_export_orders = user_has_permission("order_export")
+    can_search_orders = user_has_permission("order_search")
+    if can_search_orders and can_export_orders:
         c_search_1, c_search_2 = st.columns([4, 1])
         with c_search_1:
             cust_search_q = st.text_input(search_lbl, key="order_processing_cust_search", label_visibility="collapsed", placeholder=search_lbl).strip()
-    else:
+    elif can_search_orders:
         c_search_2 = None
         cust_search_q = st.text_input(search_lbl, key="order_processing_cust_search", label_visibility="collapsed", placeholder=search_lbl).strip()
+    elif can_export_orders:
+        cust_search_q = ""
+        c_search_2 = st.container()
+    else:
+        c_search_2 = None
+        cust_search_q = ""
     
     # --- Search Helper Functions (Defined before usage) ---
     def _normalize_phone_op(text):
@@ -11409,7 +11826,7 @@ def render_order_processing_content():
         filtered_indices.append(idx)
 
     # --- Export Button for Customers (Admin Only) ---
-    if is_admin and c_search_2 is not None:
+    if can_export_orders and c_search_2 is not None:
         with c_search_2:
             if filtered_indices:
                 from src.utils.phone_utils import format_phone_number, render_pasha_export_button
@@ -11604,8 +12021,8 @@ def render_order_processing_content():
                     
                     st.markdown('<div style="margin-top: 20px;"></div>', unsafe_allow_html=True)
                     
-                    # Delete with confirmation (Admin Only)
-                    if is_current_user_admin():
+                    # Delete with confirmation
+                    if user_has_permission("can_delete"):
                         with st.popover("🗑️ حذف" if lang == 'ar' else "🗑️ Delete"):
                             st.warning("⚠️ هل أنت متأكد من حذف هذا الطلب نهائياً؟" if lang == 'ar' else "⚠️ Delete this request permanently?")
                             if st.button("نعم، حذف" if lang == 'ar' else "Yes, Delete", key=f"del_cust_{idx}", type="primary", width='stretch'):
@@ -11684,8 +12101,8 @@ def render_order_processing_content():
                     placeholder="مثال: تواصلت مع العميل يوم 14/07/2026، مهتم بالعمال، طلب إرسال السير الذاتية..." if lang == 'ar' else "Example: Contacted client on 14/07/2026, interested in workers, requested CVs..."
                 )
                 
-                # Save button (Clear Notes is Admin Only)
-                if is_current_user_admin():
+                # Save button (Clear Notes)
+                if user_has_permission("can_delete"):
                     col_save, col_clear = st.columns([1, 1])
                 else:
                     col_save = st.container()
@@ -11991,8 +12408,8 @@ def render_order_processing_content():
                                          pass
                                      render_cv_detail_panel(w_row, sel_idx, lang, key_prefix=f"op_other_{idx}", worker_uid=w_uid)
 
-            # --- Hide Request Button (Admin Only) ---
-            if st.session_state.user.get("role") == "admin":
+            # --- Hide Request Button ---
+            if user_has_permission("order_hide_request"):
                 if st.button("🚫 " + ("إخفاء هذا الطلب" if lang == 'ar' else "Hide this request"), key=f"hide_req_{idx}"):
                     try:
                         _activity_track(
@@ -12405,7 +12822,7 @@ def render_bengali_supply_content():
             f"🏢 {t('employers_tab', lang)} ({len(filtered_e)})"
         ])
         
-        can_edit_delete = is_current_user_admin() 
+        can_edit_delete = user_has_permission("bengali_edit_delete") 
         
         with m_t1:
             st.markdown(f"#### 👷 {t('workers_tab', lang)}")

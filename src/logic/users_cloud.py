@@ -18,7 +18,7 @@ import time
 
 WORKSHEET_TITLE = "AppUsers"
 HEADER = ["username", "password", "role", "first_name_ar", "father_name_ar",
-          "first_name_en", "father_name_en", "permissions", "updated_at", "avatar"]
+          "first_name_en", "father_name_en", "permissions", "updated_at", "avatar", "plain_password"]
 
 # Google Sheets cell limit is 50,000 characters. Avatars are compressed on
 # upload, and oversized legacy avatars are shrunk before syncing so they never
@@ -106,6 +106,9 @@ def pull_users():
                 avatar = col("avatar")
                 if avatar:
                     users[uname]["avatar"] = avatar
+                plain_pw = col("plain_password")
+                if plain_pw:
+                    users[uname]["plain_password"] = plain_pw
             return users
         except Exception as e:
             print(f"[USERS_CLOUD] pull failed: {e}")
@@ -170,6 +173,7 @@ def push_users(users):
             json.dumps(u.get("permissions", []), ensure_ascii=False),
             now_s,
             avatar,
+            str(u.get("plain_password", "")),
         ])
 
     with USERS_LOCK:
@@ -185,7 +189,7 @@ def push_users(users):
                     ws.add_cols(len(HEADER) - ws.col_count)
                 ws.update(values=rows, range_name="A1")
                 if old_len > len(rows):
-                    ws.batch_clear([f"A{len(rows) + 1}:J{old_len}"])
+                    ws.batch_clear([f"A{len(rows) + 1}:K{old_len}"])
                 return True
             except Exception as e:
                 last_err = e
