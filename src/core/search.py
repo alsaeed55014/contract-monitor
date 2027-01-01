@@ -1,5 +1,12 @@
 from .translation import TranslationManager
 from .matcher import _find_city_region, _fuzzy_match, REGION_PROXIMITY, REGION_MAP, CITY_KEYWORDS
+from src.utils.search_utils import (
+    is_phone_search_query,
+    normalize_phone_for_search,
+    normalize_search_text,
+    phone_matches_query,
+    strip_search_noise,
+)
 import re
 import pandas as pd
 from datetime import date
@@ -22,25 +29,11 @@ class SmartSearchEngine:
         050... -> 50...
         +966 59 422 3552 -> 594223552
         """
-        arabic_to_western = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-        s = str(text).translate(arabic_to_western)
-        digits = re.sub(r'\D', '', s)
-        if not digits:
-            return ""
-        if digits.startswith('00'):
-            digits = digits[2:]
-        if digits.startswith('966'):
-            digits = digits[3:]
-        while digits.startswith('0'):
-            digits = digits[1:]
-        return digits
+        return normalize_phone_for_search(text)
 
     def is_phone_query(self, query):
-        """Detects if the query is likely a phone number."""
-        # Strip spaces, plus, dashes first
-        arabic_to_western = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-        clean = re.sub(r'[\s\+\-\(\)]', '', str(query)).translate(arabic_to_western)
-        return clean.isdigit() and len(clean) >= 5
+        """Detects if the query is likely a phone number (ignores invisible WhatsApp Bidi marks)."""
+        return is_phone_search_query(query)
 
     def search(self, query, filters=None):
         """
@@ -62,8 +55,8 @@ class SmartSearchEngine:
             'total_before_search': len(results),
         }
         
-        # Clean query
-        query_clean = str(query).strip() if query else ""
+        # Clean query (strip invisible Bidi marks before edge trimming)
+        query_clean = strip_search_noise(query)
         
         # New: Auto-clean phone numbers from edges (User Request 2026-03-07)
         # Removes anything not a digit or '+' from the beginning and end of the query
@@ -140,8 +133,7 @@ class SmartSearchEngine:
                     # If we found phone columns, search only those
                     if phone_cols:
                         for col in phone_cols:
-                            cell_digits = self.normalize_phone(str(row.get(col, '')))
-                            if target_phone and target_phone in cell_digits:
+                            if phone_matches_query(row.get(col, ''), query_clean):
                                 return True
                     
                     # Fallback: search all columns
@@ -221,12 +213,8 @@ class SmartSearchEngine:
                                     found_city_col = col
                                     row_city_val = val
 
-                        row_text = " ".join(parts).lower()
-                        row_text_norm = (
-                            row_text
-                            .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
-                            .replace("ة", "ه").replace("ى", "ي")
-                        )
+                        row_text = " ".join(parts)
+                        row_text_norm = normalize_search_text(row_text)
                         
                         geo_tier = 99
                         match_count = 0
@@ -270,21 +258,25 @@ class SmartSearchEngine:
                                                 found_bundle = True
                             
                             if not found_bundle:
-                                # Standard keyword match
+                                # Standard keyword match (preserve full normalized word + optional 'ال'-stripped stem)
                                 for syn in bundle:
-                                    syn_norm = self.translator._normalize_query_word(syn)
-                                    syn_flex = re.sub(r'[\s\-]', '', syn_norm)
-                                    row_text_flex = re.sub(r'[\s\-]', '', row_text_norm)
-                                    
-                                    if len(syn_norm) <= 4:
-                                        pattern = r'(?:^|[\s,:;.\-/])' + re.escape(syn_norm) + r'(?:[\s,:;.\-/]|$)'
-                                        if re.search(pattern, row_text_norm):
-                                            found_bundle = True
-                                            break
-                                    else:
-                                        if syn_flex in row_text_flex:
-                                            found_bundle = True
-                                            break
+                                    _raw_norm = normalize_search_text(syn)
+                                    _stem_norm = self.translator._normalize_query_word(_raw_norm)
+                                    for syn_norm in dict.fromkeys(c for c in (_raw_norm, _stem_norm) if c):
+                                        syn_flex = re.sub(r'[\s\-]', '', syn_norm)
+                                        row_text_flex = re.sub(r'[\s\-]', '', row_text_norm)
+
+                                        if len(syn_norm) <= 4:
+                                            pattern = r'(?:^|[\s,:;.\-/])' + re.escape(syn_norm) + r'(?:[\s,:;.\-/]|$)'
+                                            if re.search(pattern, row_text_norm):
+                                                found_bundle = True
+                                                break
+                                        else:
+                                            if syn_flex in row_text_flex:
+                                                found_bundle = True
+                                                break
+                                    if found_bundle:
+                                        break
                             
                             if not found_bundle:
                                 return False, 99

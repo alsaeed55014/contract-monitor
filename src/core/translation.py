@@ -451,7 +451,9 @@ class TranslationManager:
         return out
 
     def analyze_query(self, query):
-        clean_query = query.lower().strip()
+        clean_query = re.sub(
+            r'[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u061c]', '', str(query or '')
+        ).replace('\u00a0', ' ').lower().strip()
         ignore_words = ["جميع", "كل", "دول", "دولة", "قارة", "قاره"]
         bundle_list = []
 

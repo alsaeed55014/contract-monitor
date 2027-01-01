@@ -11252,9 +11252,19 @@ def render_order_processing_content():
         except:
             pass
     
-    c_company = find_cust_col(["company"]) or find_cust_col(["شركه"]) or find_cust_col(["مؤسس"])
-    c_responsible = find_cust_col(["responsible"]) or find_cust_col(["مسؤول"])
-    c_mobile = find_cust_col(["mobile"]) or find_cust_col(["موبيل"])
+    c_company = (
+        find_cust_col(["company"]) or find_cust_col(["شركة"]) or find_cust_col(["شركه"])
+        or find_cust_col(["مؤسسة"]) or find_cust_col(["مؤسسه"]) or find_cust_col(["مؤسس"])
+    )
+    c_responsible = (
+        find_cust_col(["responsible"]) or find_cust_col(["مسؤول"]) or find_cust_col(["مسئول"])
+        or find_cust_col(["اسم العميل"]) or find_cust_col(["client name"])
+    )
+    c_mobile = (
+        find_cust_col(["mobile"]) or find_cust_col(["موبيل"]) or find_cust_col(["موبايل"])
+        or find_cust_col(["جوال"]) or find_cust_col(["تليفون"]) or find_cust_col(["هاتف"])
+        or find_cust_col(["phone"])
+    )
     c_category = find_cust_col(["category"]) or find_cust_col(["فئ"])
     c_nationality = find_cust_col(["nationality"]) or find_cust_col(["جنسي"])
     c_location = find_cust_col(["location"]) or find_cust_col(["موقع"])
@@ -11754,29 +11764,25 @@ def render_order_processing_content():
         cust_search_q = ""
     
     # --- Search Helper Functions (Defined before usage) ---
-    def _normalize_phone_op(text):
-        arabic_to_western = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-        s = str(text).translate(arabic_to_western)
-        digits = re.sub(r'\D', '', s)
-        if not digits: return ""
-        if digits.startswith('00'): digits = digits[2:]
-        if digits.startswith('966'): digits = digits[3:]
-        while digits.startswith('0'): digits = digits[1:]
-        return digits
+    from src.utils.search_utils import (
+        build_phone_searchable_tokens,
+        build_search_bundles,
+        bundles_match_text,
+        is_phone_search_query,
+        phone_matches_query,
+        strip_search_noise,
+    )
 
-    def _is_phone_query_op(q):
-        arabic_to_western = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-        clean = re.sub(r'[\s\+\-\(\)]', '', str(q)).translate(arabic_to_western)
-        return clean.isdigit() and len(clean) >= 5
-
-    # Pre-analyze search query for smart bilingual matching
+    cust_search_q = strip_search_noise(cust_search_q)
     tm_op = st.session_state.get('tm')
     query_bundles = []
     is_phone_search = False
     if cust_search_q:
-        is_phone_search = _is_phone_query_op(cust_search_q)
+        is_phone_search = is_phone_search_query(cust_search_q)
         if not is_phone_search:
-            query_bundles = tm_op.analyze_query(cust_search_q) if tm_op else [[cust_search_q.lower()]]
+            query_bundles = build_search_bundles(cust_search_q, translator=tm_op)
+
+    _cust_search_cols = [c for c in customers_df.columns if not str(c).startswith("__")]
 
     # ---------------- 🚀 PRE-FILTERING FOR PAGINATION ----------------
     filtered_indices = []
@@ -11797,31 +11803,24 @@ def render_order_processing_content():
 
         if cust_search_q:
             if is_phone_search:
-                # Smart phone search
-                q_phone = _normalize_phone_op(cust_search_q)
-                m_phone = _normalize_phone_op(mobile_val)
-                if not (q_phone and q_phone in m_phone):
+                # Smart phone search across mobile column and any secondary phone numbers in the row
+                matched_phone = phone_matches_query(mobile_val, cust_search_q)
+                if not matched_phone:
+                    for col in _cust_search_cols:
+                        if col == c_mobile:
+                            continue
+                        if phone_matches_query(customer_row.get(col, ""), cust_search_q):
+                            matched_phone = True
+                            break
+                if not matched_phone:
                     continue
             else:
-                # Advanced Bilingual Text Search
-                search_text = " ".join([responsible_val, location_val, company_val, nationality_val, category_val, nature_val, notes_val]).lower()
-                
-                if query_bundles:
-                    match_all_words = True
-                    for bundle in query_bundles:
-                        found_synonym = False
-                        for syn in bundle:
-                            if syn.lower() in search_text:
-                                found_synonym = True
-                                break
-                        if not found_synonym:
-                            match_all_words = False
-                            break
-                    if not match_all_words:
-                        continue
-                else:
-                    if cust_search_q.lower() not in search_text:
-                        continue
+                # Advanced Bilingual + Normalized Arabic Text Search across all customer fields
+                all_field_vals = [str(customer_row.get(col, "") or "") for col in _cust_search_cols]
+                phone_tokens = build_phone_searchable_tokens(mobile_val)
+                search_text = " ".join(all_field_vals + ([phone_tokens] if phone_tokens else []))
+                if not bundles_match_text(query_bundles, search_text):
+                    continue
                     
         filtered_indices.append(idx)
 

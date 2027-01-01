@@ -2651,81 +2651,54 @@ def render_whatsapp_page():
                     placeholder="مثال: محمد  أو  0501234567  أو  الرياض  أو  مطعم  أو  Barista"
                 )
 
-                # ── تصفية النتائج باستخدام TranslationManager (مثل معالجة الطلبات) ─────────────────────────────────────
+                # ── تصفية النتائج باستخدام TranslationManager + تطبيع البحث الموحد ─────────────────────────
                 if search_q and search_q.strip():
-                    from src.core.translation import TranslationManager
-                    
-                    def _normalize_phone(text):
-                        """تطبيع رقم الهاتف"""
-                        arabic_to_western = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-                        s = str(text).translate(arabic_to_western)
-                        digits = re.sub(r'\D', '', s)
-                        if not digits: return ""
-                        if digits.startswith('00'): digits = digits[2:]
-                        if digits.startswith('966'): digits = digits[3:]
-                        while digits.startswith('0'): digits = digits[1:]
-                        return digits
+                    from src.utils.search_utils import (
+                        build_phone_searchable_tokens,
+                        build_search_bundles,
+                        bundles_match_text,
+                        is_phone_search_query,
+                        phone_matches_query,
+                        strip_search_noise,
+                    )
 
-                    def _is_phone_query(q):
-                        """التحقق مما إذا كان البحث رقم هاتف"""
-                        arabic_to_western = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-                        clean = re.sub(r'[\s\+\-\(\)]', '', str(q)).translate(arabic_to_western)
-                        return clean.isdigit() and len(clean) >= 5
+                    _clean_sq = strip_search_noise(search_q)
+                    is_phone_search = is_phone_search_query(_clean_sq)
 
-                    is_phone_search = _is_phone_query(search_q)
-                    
                     if is_phone_search:
-                        # البحث برقم الهاتف (يدعم البحث ضمن أي رقم في السجلات متعددة الأرقام)
-                        q_phone = _normalize_phone(search_q)
+                        # البحث برقم الهاتف (يدعم محارف الاتجاه المخفية + الأرقام المتعددة/المتصلة)
                         filtered = [
                             r for r in all_sys_records
-                            if q_phone and (
-                                q_phone in _normalize_phone(r['phone'])
-                                or any(q_phone in _normalize_phone(c) for c in (r.get('phone_candidates') or []))
-                            )
+                            if phone_matches_query(r.get('phone', ''), _clean_sq)
+                            or any(phone_matches_query(c, _clean_sq) for c in (r.get('phone_candidates') or []))
+                            or phone_matches_query(r.get('raw_phone', ''), _clean_sq)
                         ]
                     else:
-                        # استخدام TranslationManager للبحث ثنائي اللغة
                         tm = st.session_state.get('tm')
-                        
-                        # تحليل الاستعلام للحصول على المرادفات
-                        query_bundles = tm.analyze_query(search_q) if tm else [[search_q.lower()]]
-                        
-                        # Debug: عرض المرادفات للتحقق
+                        query_bundles = build_search_bundles(_clean_sq, translator=tm)
+
                         with st.expander("🔍 تفاصيل تحليل البحث (Debug)", expanded=False):
-                            st.write(f"كلمات البحث: {search_q}")
+                            st.write(f"كلمات البحث: {_clean_sq}")
                             st.write(f"المرادفات المحللة: {query_bundles}")
                             st.write(f"عدد السجلات الكلي: {len(all_sys_records)}")
-                        
+
                         filtered = []
                         for r in all_sys_records:
-                            # تجميع جميع الحقول في نص واحد للبحث (مثل معالجة الطلبات)
+                            phone_tokens = build_phone_searchable_tokens(r.get('phone', ''))
                             search_text = " ".join([
-                                r['name'],
-                                r['phone'],
-                                r['city'],
-                                r['job'],
-                                r['source'],
-                                r.get('company', ''),
-                                r.get('responsible', ''),
-                                r.get('nationality', ''),
-                                r.get('salary', ''),
-                                r.get('nature', '')
-                            ]).lower()
-                            
-                            # منطق AND بين جميع الكلمات (مثل معالجة الطلبات)
-                            match_all_words = True
-                            for bundle in query_bundles:
-                                found_synonym = False
-                                for syn in bundle:
-                                    if syn.lower() in search_text:
-                                        found_synonym = True
-                                        break
-                                if not found_synonym:
-                                    match_all_words = False
-                                    break
-                            
-                            if match_all_words:
+                                str(r.get('name', '') or ''),
+                                str(r.get('phone', '') or ''),
+                                phone_tokens,
+                                str(r.get('city', '') or ''),
+                                str(r.get('job', '') or ''),
+                                str(r.get('source', '') or ''),
+                                str(r.get('company', '') or ''),
+                                str(r.get('responsible', '') or ''),
+                                str(r.get('nationality', '') or ''),
+                                str(r.get('salary', '') or ''),
+                                str(r.get('nature', '') or ''),
+                            ])
+                            if bundles_match_text(query_bundles, search_text):
                                 filtered.append(r)
                     
                     if not filtered:
