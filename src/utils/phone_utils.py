@@ -344,3 +344,215 @@ def validate_numbers(text):
             invalid_count += 1
             
     return valid_numbers, invalid_count, len(raw_entries)
+
+
+_AR_TO_EN_DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+_MULTI_SEP_RE = re.compile(
+    r'[\n\r/\\|,،;&]+|\b(?:or|and)\b|(?:أو)|(?<=[\d\s])و(?=[\s+\d])|'
+    r'(?<=\d)\s*[-–—]\s*(?=(?:\+|00|05|966|971|965|974|973|968|962|01|03|07|09)\d{6,})|'
+    r'(?<=\d)\s*(?=\+)',
+    re.IGNORECASE,
+)
+_CONCAT_PHONE_SPECS = (
+    (re.compile(r'009665\d{8}'), 0),
+    (re.compile(r'9665\d{8}'), 0),
+    (re.compile(r'96605\d{8}'), 1),
+    (re.compile(r'009715\d{8}'), 0),
+    (re.compile(r'9715\d{8}'), 0),
+    (re.compile(r'00965[569]\d{7}'), 0),
+    (re.compile(r'965[569]\d{7}'), 0),
+    (re.compile(r'00974\d{8}'), 0),
+    (re.compile(r'974\d{8}'), 0),
+    (re.compile(r'00973\d{8}'), 0),
+    (re.compile(r'973\d{8}'), 0),
+    (re.compile(r'00968\d{8}'), 0),
+    (re.compile(r'968\d{8}'), 0),
+    (re.compile(r'009627\d{8}'), 0),
+    (re.compile(r'9627\d{8}'), 0),
+    (re.compile(r'00201\d{9}'), 0),
+    (re.compile(r'201\d{9}'), 0),
+    (re.compile(r'2001\d{9}'), 1),
+    (re.compile(r'00923\d{9}'), 0),
+    (re.compile(r'923\d{9}'), 0),
+    (re.compile(r'0091[6-9]\d{9}'), 0),
+    (re.compile(r'91[6-9]\d{9}'), 0),
+    (re.compile(r'008801\d{9}'), 0),
+    (re.compile(r'8801\d{9}'), 0),
+    (re.compile(r'00639\d{9}'), 0),
+    (re.compile(r'639\d{9}'), 0),
+    (re.compile(r'009779\d{9}'), 0),
+    (re.compile(r'9779\d{9}'), 0),
+    (re.compile(r'05\d{8}'), 0),
+    (re.compile(r'07\d{8}'), 0),
+    (re.compile(r'01\d{9}'), 0),
+    (re.compile(r'03\d{9}'), 0),
+    (re.compile(r'09\d{9}'), 0),
+    (re.compile(r'5\d{8}'), 2),
+    (re.compile(r'[569]\d{7}'), 3),
+)
+_SUGGEST_MOBILE_RE = re.compile(
+    r'(?:00)?9665\d{8}|(?:00)?9715\d{8}|05\d{8}|01\d{9}|03\d{9}|09\d{9}'
+)
+
+
+def canonical_phone_key(phone: str) -> str:
+    """Return canonical digits key for deduplicating equivalent phone formats."""
+    s = str(phone or '').translate(_AR_TO_EN_DIGITS)
+    digits = re.sub(r'\D', '', s)
+    if digits.startswith('00'):
+        digits = digits[2:]
+    if len(digits) == 10 and digits.startswith('05'):
+        return '966' + digits[1:]
+    if len(digits) == 9 and digits.startswith('5'):
+        return '966' + digits
+    if len(digits) == 13 and digits.startswith('96605'):
+        return '966' + digits[4:]
+    if len(digits) == 11 and digits.startswith('01'):
+        return '20' + digits[1:]
+    if len(digits) == 13 and digits.startswith('2001'):
+        return '20' + digits[3:]
+    return digits
+
+
+def _partition_concatenated_digits(digits: str) -> list:
+    """Split concatenated phone digits (e.g. '9665043364050557251000') into segments."""
+    n = len(digits)
+    if n < 16 or n > 64:
+        return []
+    memo = {}
+
+    def solve(idx: int):
+        if idx == n:
+            return (0, ())
+        if idx in memo:
+            return memo[idx]
+        best = None
+        for rx, penalty in _CONCAT_PHONE_SPECS:
+            m = rx.match(digits, idx)
+            if not m:
+                continue
+            nxt = solve(m.end())
+            if nxt is None:
+                continue
+            score = 10 + penalty + nxt[0]
+            if best is None or score < best[0]:
+                best = (score, (m.group(0),) + nxt[1])
+        memo[idx] = best
+        return best
+
+    res = solve(0)
+    return list(res[1]) if res else []
+
+
+def split_phone_numbers(raw_phone) -> list:
+    """Extract individual clean phone tokens from separated or concatenated input."""
+    text = str(raw_phone or '').translate(_AR_TO_EN_DIGITS)
+    for ch in ('\u200b', '\u200c', '\u200d', '\ufeff', '\u200e', '\u200f', '\u202a', '\u202c', '\u2066', '\u2069'):
+        text = text.replace(ch, '')
+    text = re.sub(r'(?<=\d)\.0(?!\d)', '', text).strip()
+    if not text or text.lower() in ('nan', 'none', 'null'):
+        return []
+
+    raw_chunks = [c.strip() for c in _MULTI_SEP_RE.split(text) if c and c.strip()]
+    # Also split whitespace-separated chunks if combined digits exceed E.164 max (15)
+    expanded_chunks = []
+    for chunk in raw_chunks:
+        chunk_digits = re.sub(r'\D', '', chunk)
+        if len(chunk_digits) > 15 and re.search(r'\s', chunk):
+            ws_parts = [p.strip() for p in re.split(r'\s+', chunk) if p.strip()]
+            ws_valid = all(7 <= len(re.sub(r'\D', '', p)) <= 15 for p in ws_parts)
+            if ws_valid and len(ws_parts) > 1:
+                expanded_chunks.extend(ws_parts)
+                continue
+        expanded_chunks.append(chunk)
+
+    candidates = []
+    seen_keys = set()
+
+    def _add_token(tok: str) -> None:
+        tok = tok.strip()
+        if not tok:
+            return
+        has_plus = tok.startswith('+')
+        digits = re.sub(r'\D', '', tok)
+        if not digits or set(digits) <= {'0'}:
+            return
+        if len(digits) < 8 or len(digits) > 15:
+            return
+        val = f"+{digits}" if has_plus else digits
+        key = canonical_phone_key(val)
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(val)
+
+    for chunk in expanded_chunks:
+        has_plus = chunk.startswith('+')
+        digits = re.sub(r'\D', '', chunk)
+        if not digits:
+            continue
+        if len(digits) > 15:
+            parts = _partition_concatenated_digits(digits)
+            if parts:
+                for p_idx, part in enumerate(parts):
+                    _add_token(f"+{part}" if (p_idx == 0 and has_plus) else part)
+            else:
+                for m in _SUGGEST_MOBILE_RE.finditer(digits):
+                    _add_token(m.group(0))
+        elif 8 <= len(digits) <= 15:
+            _add_token(f"+{digits}" if has_plus else digits)
+
+    return candidates
+
+
+def inspect_phone_value(raw_phone) -> dict:
+    """Analyze a phone field and report status ('ok' | 'multi' | 'invalid') and split candidates."""
+    raw_str = str(raw_phone or '').strip()
+    if raw_str.lower() in ('nan', 'none', 'null'):
+        raw_str = ''
+    norm = raw_str.translate(_AR_TO_EN_DIGITS)
+    norm = re.sub(r'(?<=\d)\.0(?!\d)', '', norm)
+    all_digits = re.sub(r'\D', '', norm)
+    candidates = split_phone_numbers(raw_str)
+
+    if len(candidates) >= 2:
+        return {
+            'raw': raw_str,
+            'candidates': candidates,
+            'display': ' / '.join(candidates),
+            'status': 'multi',
+            'digit_count': len(all_digits),
+        }
+    if len(candidates) == 1:
+        # If raw had >15 digits and couldn't cleanly partition everything (only 1 partial match), flag for review
+        if len(all_digits) > 15 and not _partition_concatenated_digits(all_digits):
+            # Check if raw was separated with non-digit junk or same number repeated
+            key_once = canonical_phone_key(candidates[0])
+            if all_digits == key_once or len(all_digits) >= 16 and key_once and all_digits.count(key_once[-8:]) >= 2:
+                return {
+                    'raw': raw_str,
+                    'candidates': candidates,
+                    'display': candidates[0],
+                    'status': 'ok',
+                    'digit_count': len(all_digits),
+                }
+            return {
+                'raw': raw_str,
+                'candidates': candidates,
+                'display': all_digits,
+                'status': 'invalid',
+                'digit_count': len(all_digits),
+            }
+        return {
+            'raw': raw_str,
+            'candidates': candidates,
+            'display': candidates[0],
+            'status': 'ok',
+            'digit_count': len(all_digits),
+        }
+    return {
+        'raw': raw_str,
+        'candidates': [],
+        'display': all_digits or raw_str,
+        'status': 'invalid',
+        'digit_count': len(all_digits),
+    }

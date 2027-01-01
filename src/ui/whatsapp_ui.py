@@ -7,11 +7,531 @@ import html
 import time
 from datetime import datetime, timedelta
 # WhatsAppService is imported lazily inside render_whatsapp_page() to avoid blocking app startup with selenium
-from src.utils.phone_utils import validate_numbers, format_phone_number
+from src.utils.phone_utils import (
+    validate_numbers,
+    format_phone_number,
+    split_phone_numbers,
+    inspect_phone_value,
+    canonical_phone_key,
+)
 from src.utils.data_utils import build_auto_column_config
 from src.core.i18n import t
 from src.config import WA_HISTORY_FILE, WA_TEMPLATES_FILE
 import random
+
+
+_CUSTOMER_REQUESTS_SHEET_URL = (
+    "https://docs.google.com/spreadsheets/d/1ZlLGXqbFSnKrr2J-PRnxRhxykwrNOgOE6Mb34Zei_FU/edit"
+)
+
+_GENERIC_CUSTOMER_NAMES = {
+    "", "-", "--", "---", "—", ".", "..", "...",
+    "nan", "none", "null", "n/a", "na",
+    "عميل", "العميل", "غير محدد", "غير محددة", "غير معروف",
+    "لا يوجد", "لايوجد", "بدون", "مجهول",
+    "client", "customer", "unknown", "unspecified",
+}
+
+
+def _is_meaningful_customer_label(val) -> bool:
+    """True when a company/responsible/client label has a real non-generic value."""
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if s.lower() in _GENERIC_CUSTOMER_NAMES:
+        return False
+    if not re.sub(r'[\s\-_.,،؛:/\\|]+', '', s):
+        return False
+    return True
+
+
+def _resolve_emp_greeting_name(
+    company: str = "",
+    responsible: str = "",
+    name: str = "",
+    is_ar: bool = True,
+) -> str:
+    """Resolve WhatsApp for Employers greeting name:
+    1) Company / establishment name if present
+    2) Otherwise responsible person's name if present
+    3) Otherwise fallback 'عميلنا العزيز' (or 'Valued Customer' in EN)
+    """
+    for candidate in (company, responsible, name):
+        val = str(candidate or "").strip()
+        if _is_meaningful_customer_label(val):
+            return val
+    return "عميلنا العزيز" if is_ar else "Valued Customer"
+
+
+def _resolve_target_send_name(target: dict, is_ar: bool = True) -> str:
+    """Final greeting name resolution right before sending an Employers message."""
+    if not isinstance(target, dict):
+        return "عميلنا العزيز" if is_ar else "Valued Customer"
+    raw_name = str(target.get("name", "") or "").strip()
+    if target.get("_name_edited") and _is_meaningful_customer_label(raw_name):
+        return raw_name
+    return _resolve_emp_greeting_name(
+        company=target.get("company", ""),
+        responsible=target.get("responsible", ""),
+        name=raw_name,
+        is_ar=is_ar,
+    )
+
+
+def _bump_cust_phone_editor_state() -> None:
+    """Reset multiselect cache and increment table editor version after phone edits/deletes."""
+    st.session_state.pop("wa_emp_sys_multiselect_new", None)
+    st.session_state["wa_cust_editor_ver"] = int(st.session_state.get("wa_cust_editor_ver", 0)) + 1
+
+
+def _is_wa_admin_user() -> bool:
+    u = st.session_state.get("user") or {}
+    return isinstance(u, dict) and u.get("role") == "admin"
+
+
+def _sync_cust_record_to_source(rec: dict, action: str, new_phone: str = "") -> tuple:
+    """Optionally persist phone edits or row deletions to Google Sheets / BengaliDataManager (Admin only)."""
+    if not _is_wa_admin_user():
+        return False, "Admin required"
+    stype = rec.get("source_type", "")
+    try:
+        if stype == "gsheet":
+            db = getattr(st.session_state, "db", None)
+            sheet_row = rec.get("sheet_row")
+            phone_col = rec.get("phone_col")
+            if not db or not sheet_row:
+                return False, "Missing sheet row"
+            if action == "edit":
+                if not phone_col:
+                    return False, "Missing phone column"
+                res = db.update_row(int(sheet_row), phone_col, str(new_phone or "").strip(), url=_CUSTOMER_REQUESTS_SHEET_URL)
+                if isinstance(res, tuple):
+                    return bool(res[0]), str(res[1])
+                return bool(res), ""
+            if action == "delete":
+                res = db.delete_row(int(sheet_row), url=_CUSTOMER_REQUESTS_SHEET_URL)
+                ok = res[0] if isinstance(res, tuple) else bool(res)
+                if ok:
+                    # Sheet row numbers shift after row deletion — reset gsheet session overrides
+                    for k in list((st.session_state.get("wa_cust_phone_overrides") or {}).keys()):
+                        if str(k).startswith("gsheet_"):
+                            st.session_state["wa_cust_phone_overrides"].pop(k, None)
+                    for k in list((st.session_state.get("wa_cust_name_overrides") or {}).keys()):
+                        if str(k).startswith("gsheet_"):
+                            st.session_state["wa_cust_name_overrides"].pop(k, None)
+                    for k in list((st.session_state.get("wa_cust_extra_records") or {}).keys()):
+                        if str(k).startswith("gsheet_"):
+                            st.session_state["wa_cust_extra_records"].pop(k, None)
+                    del_s = st.session_state.get("wa_cust_deleted_uids")
+                    if isinstance(del_s, set):
+                        st.session_state["wa_cust_deleted_uids"] = {u for u in del_s if not str(u).startswith("gsheet_")}
+                return bool(ok), "" if ok else str(res[1] if isinstance(res, tuple) else "Delete failed")
+        elif stype == "bengali":
+            emp_id = rec.get("emp_id")
+            if not emp_id:
+                return False, "Missing employer id"
+            from src.data.bengali_manager import BengaliDataManager
+            bm = BengaliDataManager()
+            if action == "edit":
+                for emp in (bm.get_employers() or []):
+                    if str(emp.get("id", "")) == str(emp_id):
+                        updated = dict(emp)
+                        updated["mobile"] = str(new_phone or "").strip()
+                        ok = bm.update_employer(emp_id, updated)
+                        return bool(ok), ""
+                return False, "Employer not found"
+            if action == "delete":
+                ok = bm.delete_employer(emp_id)
+                return bool(ok), ""
+    except Exception as exc:
+        return False, str(exc)
+    return False, "Unsupported source"
+
+
+def _apply_cust_record_edit(
+    rec: dict,
+    new_phone: str,
+    new_name: str = None,
+    sync_source: bool = False,
+    is_ar: bool = True,
+) -> None:
+    """Apply an edited phone (and optional name) to session state and optionally persist to source."""
+    clean_phone = str(new_phone or "").strip()
+    if not clean_phone:
+        return
+    uid = str(rec.get("uid", ""))
+    parent_uid = rec.get("parent_uid")
+    if parent_uid:
+        extras = st.session_state.setdefault("wa_cust_extra_records", {})
+        items = extras.get(parent_uid, [])
+        for it in items:
+            if it.get("uid") == uid:
+                it["raw_phone"] = clean_phone
+                if new_name is not None and str(new_name).strip():
+                    it["name"] = str(new_name).strip()
+    else:
+        overrides = st.session_state.setdefault("wa_cust_phone_overrides", {})
+        overrides[uid] = clean_phone
+        if new_name is not None and str(new_name).strip():
+            n_overrides = st.session_state.setdefault("wa_cust_name_overrides", {})
+            n_overrides[uid] = str(new_name).strip()
+        if sync_source:
+            _sync_cust_record_to_source(rec, "edit", clean_phone)
+
+    _bump_cust_phone_editor_state()
+    try:
+        track_current_action(
+            "whatsapp_load_targets",
+            summary_ar=f"تعديل رقم العميل ({rec.get('name', 'عميل')}): {clean_phone}",
+            summary_en=f"Edited customer phone ({rec.get('name', 'Client')}): {clean_phone}",
+            target=f"{rec.get('name', 'عميل')} — {clean_phone}",
+            details={"action": "edit_phone", "uid": uid, "new_phone": clean_phone, "synced": bool(sync_source)},
+            page_override="whatsapp_marketing",
+        )
+    except Exception:
+        pass
+
+
+def _split_cust_record_into_two(rec: dict, candidates: list) -> None:
+    """Split a multi-phone record into separate individual rows."""
+    uid = str(rec.get("uid", ""))
+    extras = st.session_state.setdefault("wa_cust_extra_records", {})
+    sub_rows = []
+    for k, cand in enumerate(candidates):
+        sub_rows.append({
+            **rec,
+            "uid": f"{uid}__split_{k}",
+            "parent_uid": uid,
+            "raw_phone": str(cand).strip(),
+        })
+    extras[uid] = sub_rows
+    st.session_state.get("wa_cust_phone_overrides", {}).pop(uid, None)
+    _bump_cust_phone_editor_state()
+
+
+def _delete_cust_record(rec: dict, sync_source: bool = False) -> None:
+    """Remove a customer record from the session search results (and optionally from source)."""
+    uid = str(rec.get("uid", ""))
+    parent_uid = rec.get("parent_uid")
+    if parent_uid:
+        extras = st.session_state.setdefault("wa_cust_extra_records", {})
+        items = [it for it in extras.get(parent_uid, []) if it.get("uid") != uid]
+        if items:
+            extras[parent_uid] = items
+        else:
+            extras.pop(parent_uid, None)
+            st.session_state.setdefault("wa_cust_deleted_uids", set()).add(parent_uid)
+    else:
+        st.session_state.setdefault("wa_cust_deleted_uids", set()).add(uid)
+        if sync_source:
+            _sync_cust_record_to_source(rec, "delete")
+    _bump_cust_phone_editor_state()
+
+
+def _dedup_customer_records_by_phone(
+    records: list,
+    overrides: dict = None,
+    name_overrides: dict = None,
+) -> tuple:
+    """Remove duplicate phone numbers from customer search results, keeping the best/newest single copy."""
+    if not records:
+        return [], 0
+    overrides = overrides or {}
+    name_overrides = name_overrides or {}
+
+    def _dkey(r: dict):
+        cands = r.get("phone_candidates") or []
+        if len(cands) == 1:
+            ck = canonical_phone_key(cands[0])
+            return ("single", ck) if ck else None
+        if len(cands) >= 2:
+            cks = tuple(sorted({canonical_phone_key(c) for c in cands if canonical_phone_key(c)}))
+            return ("multi", cks) if cks else None
+        digs = re.sub(r"\D", "", str(r.get("phone", "") or ""))
+        return ("raw", digs) if digs else None
+
+    def _score(r: dict) -> tuple:
+        uid = str(r.get("uid", ""))
+        is_edited = 1 if (uid in overrides or uid in name_overrides or r.get("parent_uid")) else 0
+        name_v = str(r.get("name", "") or "").strip()
+        richness = (
+            (2 if name_v and name_v not in ("عميل", "-", "nan", "None") else 0)
+            + (1 if str(r.get("city", "") or "").strip() else 0)
+            + (1 if str(r.get("job", "") or "").strip() else 0)
+            + (1 if str(r.get("company", "") or "").strip() else 0)
+        )
+        is_gsheet = 1 if r.get("source_type") == "gsheet" else 0
+        try:
+            row_num = int(r.get("sheet_row") or 0)
+        except Exception:
+            row_num = 0
+        return (is_edited, richness, is_gsheet, row_num)
+
+    out = []
+    pos_by_key = {}
+    score_by_key = {}
+    for r in records:
+        k = _dkey(r)
+        if k is None:
+            out.append(r)
+            continue
+        sc = _score(r)
+        if k not in pos_by_key:
+            pos_by_key[k] = len(out)
+            score_by_key[k] = sc
+            out.append(r)
+        elif sc > score_by_key[k]:
+            out[pos_by_key[k]] = r
+            score_by_key[k] = sc
+
+    removed = len(records) - len(out)
+    return out, int(removed)
+
+
+def _dedup_workers_by_phone_keep_newest(df, ts_col_hint=None):
+    """حذف المكرر برقم الجوال في نتائج بحث العمال مع الاحتفاظ بالأحدث بتاريخ التسجيل."""
+    if df is None or getattr(df, "empty", True):
+        return df, 0
+    cols = list(df.columns)
+    phone_col = _find_df_col(cols, ["whatsapp", "phone number", "mobile number", "رقم الجوال", "رقم الهاتف", "رقم الموبايل"])
+    if not phone_col:
+        phone_col = _find_df_col(cols, ["phone", "mobile", "جوال", "هاتف", "واتساب"])
+    if not phone_col:
+        return df, 0
+
+    def _p_key(v):
+        if v is None:
+            return ""
+        try:
+            if pd.isna(v):
+                return ""
+        except Exception:
+            pass
+        s = str(v).strip()
+        if not s or s.lower() == "nan":
+            return ""
+        cands = split_phone_numbers(s)
+        k = canonical_phone_key(cands[0]) if cands else canonical_phone_key(s)
+        return k if len(k) >= 7 else ""
+
+    ordered = _sort_df_by_registration_newest(df, ts_col_hint)
+    work = ordered.copy()
+    work["__phone_dedup_k"] = work[phone_col].apply(_p_key)
+    valid_mask = work["__phone_dedup_k"].astype(str).str.len() > 0
+    valid_df = work[valid_mask].copy()
+    empty_df = work[~valid_mask].copy()
+    if valid_df.empty:
+        return df, 0
+
+    before = len(valid_df)
+    valid_df = valid_df.drop_duplicates(subset=["__phone_dedup_k"], keep="first")
+    removed = before - len(valid_df)
+
+    valid_df = valid_df.drop(columns=["__phone_dedup_k"], errors="ignore")
+    empty_df = empty_df.drop(columns=["__phone_dedup_k"], errors="ignore")
+    deduped = pd.concat([valid_df, empty_df], ignore_index=False)
+    deduped = deduped.drop(columns=["__phone_dedup_k"], errors="ignore")
+    return deduped, int(removed)
+
+
+def _apply_sys_record_state(
+    base_rec: dict,
+    overrides: dict,
+    name_overrides: dict,
+    extra_splits: dict,
+    deleted_uids: set,
+    is_ar: bool = True,
+) -> list:
+    """Apply session overrides/splits/deletions and multi-phone analysis to a source record."""
+    uid = base_rec["uid"]
+    if uid in deleted_uids:
+        return []
+    raw_items = extra_splits[uid] if uid in extra_splits else [base_rec]
+    out = []
+    for item in raw_items:
+        i_uid = item["uid"]
+        if i_uid in deleted_uids:
+            continue
+        effective_raw = overrides.get(i_uid, item["raw_phone"])
+        info = inspect_phone_value(effective_raw)
+        rec_copy = dict(item)
+        if i_uid in name_overrides and _is_meaningful_customer_label(name_overrides[i_uid]):
+            rec_copy["name"] = name_overrides[i_uid]
+            rec_copy["_name_edited"] = True
+        else:
+            rec_copy["name"] = _resolve_emp_greeting_name(
+                company=item.get("company", ""),
+                responsible=item.get("responsible", ""),
+                name=item.get("name", ""),
+                is_ar=is_ar,
+            )
+        rec_copy["phone"] = info["display"]
+        rec_copy["phone_status"] = info["status"]
+        rec_copy["phone_candidates"] = info["candidates"]
+        rec_copy["digit_count"] = info["digit_count"]
+        out.append(rec_copy)
+    return out
+
+
+@st.dialog("✏️ استوديو تعديل وحذف الأرقام (2026)", width="large")
+def _wa_customer_phone_studio_dialog() -> None:
+    """Modern enterprise modal to inspect, split, edit, or delete any customer phone number."""
+    ctx = st.session_state.get("_wa_cust_studio_ctx") or {}
+    records = ctx.get("records") or []
+    is_ar = bool(ctx.get("is_ar", True))
+    sync_source = bool(ctx.get("sync_source", False))
+    if not records:
+        st.info("لا توجد سجلات حالياً." if is_ar else "No records available.")
+        return
+
+    labels = []
+    for idx, r in enumerate(records):
+        st_icon = "✅" if r.get("phone_status") == "ok" else ("⚠️" if r.get("phone_status") == "multi" else "❌")
+        labels.append(f"#{idx + 1} {st_icon} {r.get('name', 'عميل')} | {r.get('phone', '')} ({r.get('city', '')})")
+
+    default_idx = 0
+    for idx, r in enumerate(records):
+        if r.get("phone_status") in ("multi", "invalid"):
+            default_idx = idx
+            break
+
+    sel_label = st.selectbox(
+        "اختر السجل للتعديل أو الحذف" if is_ar else "Select record to edit or delete",
+        options=labels,
+        index=default_idx,
+        key="wa_studio_dlg_select",
+    )
+    sel_idx = labels.index(sel_label)
+    rec = records[sel_idx]
+    cands = rec.get("phone_candidates") or []
+    status = rec.get("phone_status", "ok")
+
+    badge = (
+        '<span style="background:rgba(255,179,0,0.16);color:#FCD34D;border:1px solid rgba(255,179,0,0.4);padding:3px 10px;border-radius:999px;font-size:0.78rem;font-weight:700;">⚠️ يحتوي على أكثر من رقم</span>'
+        if status == "multi" else
+        ('<span style="background:rgba(239,68,68,0.16);color:#FCA5A5;border:1px solid rgba(239,68,68,0.4);padding:3px 10px;border-radius:999px;font-size:0.78rem;font-weight:700;">❌ طول غير صالح</span>'
+         if status == "invalid" else
+         '<span style="background:rgba(37,211,102,0.15);color:#4ADE80;border:1px solid rgba(37,211,102,0.35);padding:3px 10px;border-radius:999px;font-size:0.78rem;font-weight:700;">✅ رقم صالح</span>')
+    )
+    st.markdown(
+        f'<div style="background:linear-gradient(160deg,#0d1520,#081018);border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:16px 18px;margin:6px 0 14px 0;">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">'
+        f'<div style="color:#F8FAFC;font-weight:800;font-size:1.05rem;">#{sel_idx + 1} · {html.escape(str(rec.get("name", "عميل")))}</div>'
+        f'{badge}'
+        f'</div>'
+        f'<div style="color:#94A3B8;font-size:0.86rem;margin-top:6px;">📍 {html.escape(str(rec.get("city", "") or "—"))} · {html.escape(str(rec.get("source", "")))}</div>'
+        f'<div style="color:#CBD5E1;font-size:0.84rem;margin-top:8px;font-family:monospace;">القيمة الحالية: <b>{html.escape(str(rec.get("phone", "")))}</b></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    if len(cands) >= 2:
+        st.markdown("**⚡ " + ("اختيار سريع — أبقِ رقماً واحداً واحذف الآخر:" if is_ar else "Quick Pick — Keep one number & drop the other:") + "**")
+        pick_cols = st.columns(min(len(cands) + 1, 4))
+        for k_i, cand in enumerate(cands[:3]):
+            fmt_cand = _format_whatsapp_phone(cand)
+            with pick_cols[k_i]:
+                if st.button(f"✅ إبقاء #{k_i + 1}: {fmt_cand}", key=f"dlg_keep_{rec['uid']}_{k_i}", type="primary" if k_i == 0 else "secondary", width="stretch"):
+                    _apply_cust_record_edit(rec, cand, sync_source=sync_source, is_ar=is_ar)
+                    flash_toast(f"✅ تم الإبقاء على {fmt_cand} وحذف الرقم الآخر", "success")
+                    st.rerun()
+        if not rec.get("parent_uid") and len(cands) == 2:
+            with pick_cols[min(len(cands), 3)]:
+                if st.button("🔀 فصل لرقمين" if is_ar else "🔀 Split Both", key=f"dlg_split_{rec['uid']}", width="stretch"):
+                    _split_cust_record_into_two(rec, cands)
+                    flash_toast("✅ تم فصل الرقمين إلى سجلين منفصلين", "success")
+                    st.rerun()
+
+    st.markdown("---")
+    c_in1, c_in2 = st.columns(2)
+    with c_in1:
+        ed_name = st.text_input("الاسم" if is_ar else "Name", value=str(rec.get("name", "عميل")), key=f"dlg_name_{rec['uid']}")
+    with c_in2:
+        default_ph = cands[0] if len(cands) == 1 else str(rec.get("phone", ""))
+        ed_phone = st.text_input("📱 رقم التليفون" if is_ar else "📱 Phone Number", value=default_ph, key=f"dlg_phone_{rec['uid']}")
+
+    preview_fmt = _format_whatsapp_phone(ed_phone)
+    preview_info = inspect_phone_value(ed_phone)
+    if preview_info["status"] == "ok":
+        st.caption(f"📱 {'صيغة الإرسال في واتساب:' if is_ar else 'WhatsApp format:'} `{preview_fmt}` ✅")
+    elif preview_info["status"] == "multi":
+        st.warning("⚠️ " + ("الرقم المدخل ما زال يحتوي على أكثر من رقم — يُنصح بإبقاء رقم واحد فقط." if is_ar else "Input still contains multiple numbers — keep only one."))
+    else:
+        st.error("❌ " + ("الرقم المدخل غير صالح للإرسال عبر واتساب." if is_ar else "Phone number is not valid for WhatsApp."))
+
+    b_save, b_del = st.columns(2)
+    with b_save:
+        if st.button("💾 " + ("حفظ التعديل" if is_ar else "Save Changes"), type="primary", width="stretch", key=f"dlg_save_{rec['uid']}"):
+            _apply_cust_record_edit(rec, ed_phone, new_name=ed_name, sync_source=sync_source, is_ar=is_ar)
+            flash_toast(f"✅ {'تم تحديث الرقم إلى' if is_ar else 'Updated to'} {preview_fmt}", "success")
+            st.rerun()
+    with b_del:
+        if st.button("🗑️ " + ("حذف هذا الرقم/السجل" if is_ar else "Delete Record"), width="stretch", key=f"dlg_del_{rec['uid']}"):
+            _delete_cust_record(rec, sync_source=sync_source)
+            flash_toast("🗑️ " + ("تم حذف السجل من القائمة" if is_ar else "Record deleted"), "success")
+            st.rerun()
+
+
+@st.dialog("✏️ تعديل أو تقسيم رقم العميل", width="medium")
+def _wa_target_edit_dialog() -> None:
+    """Modal editor for editing, splitting, or deleting a number inside target lists."""
+    ctx = st.session_state.get("_wa_target_edit_ctx") or {}
+    list_key = ctx.get("list_key", "")
+    idx = int(ctx.get("idx", -1))
+    is_ar = bool(ctx.get("is_ar", True))
+    targets = st.session_state.get(list_key) or []
+    if idx < 0 or idx >= len(targets):
+        st.info("السجل غير موجود.")
+        return
+    trg = targets[idx]
+    raw_val = str(trg.get("phone", "") or "")
+    alts = list(trg.get("_alt_phones") or [])
+    cands = []
+    seen_k = set()
+    for c in split_phone_numbers(raw_val) + alts:
+        k = canonical_phone_key(c)
+        if k and k not in seen_k:
+            seen_k.add(k)
+            cands.append(_format_whatsapp_phone(c))
+
+    st.markdown(f"**👤 {trg.get('name', 'عميل')}**")
+    if len(cands) >= 2:
+        st.info("⚡ " + ("تم اكتشاف أكثر من رقم — اختر الرقم الصحيح لإبقائه وحذف الآخر:" if is_ar else "Multiple numbers detected — pick one to keep:"))
+        pcols = st.columns(min(len(cands), 3))
+        for k_i, cand in enumerate(cands[:3]):
+            with pcols[k_i]:
+                if st.button(f"✅ إبقاء #{k_i + 1}: {cand}", key=f"trg_dlg_keep_{list_key}_{idx}_{k_i}", type="primary" if k_i == 0 else "secondary", width="stretch"):
+                    trg["phone"] = cand
+                    trg.pop("_alt_phones", None)
+                    flash_toast(f"✅ تم اختيار {cand}", "success")
+                    st.rerun()
+
+    new_name = st.text_input("الاسم" if is_ar else "Name", value=str(trg.get("name", "عميل")), key=f"trg_dlg_name_{list_key}_{idx}")
+    new_phone = st.text_input("📱 رقم الجوال" if is_ar else "📱 Mobile", value=raw_val, key=f"trg_dlg_phone_{list_key}_{idx}")
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("💾 " + ("حفظ" if is_ar else "Save"), type="primary", width="stretch", key=f"trg_dlg_save_{list_key}_{idx}"):
+            fmt = _format_whatsapp_phone(new_phone)
+            cleaned_n = str(new_name or "").strip()
+            if _is_meaningful_customer_label(cleaned_n):
+                trg["name"] = cleaned_n
+                trg["_name_edited"] = True
+            else:
+                trg["name"] = _resolve_emp_greeting_name(
+                    company=trg.get("company", ""),
+                    responsible=trg.get("responsible", ""),
+                    is_ar=is_ar,
+                )
+                trg["_name_edited"] = False
+            trg["phone"] = fmt
+            trg.pop("_alt_phones", None)
+            flash_toast(f"✅ {'تم تحديث الرقم إلى' if is_ar else 'Updated to'} {fmt}", "success")
+            st.rerun()
+    with c2:
+        if st.button("🗑️ " + ("حذف الرقم" if is_ar else "Delete"), width="stretch", key=f"trg_dlg_del_{list_key}_{idx}"):
+            targets.pop(idx)
+            flash_toast("🗑️ " + ("تم حذف الرقم من القائمة" if is_ar else "Number removed"), "success")
+            st.rerun()
 
 
 def _format_whatsapp_phone(raw_phone: str) -> str:
@@ -44,12 +564,14 @@ except Exception:
         return None
 
 try:
-    from src.ui.flash_toast import flash_toast
+    from src.ui.flash_toast import flash_toast, pop_flash_toast
 except Exception:
     try:
-        from ui.flash_toast import flash_toast
+        from ui.flash_toast import flash_toast, pop_flash_toast
     except Exception:
         def flash_toast(*args, **kwargs):
+            return None
+        def pop_flash_toast():
             return None
 
 # --- Smart Message Templates (Updated 2026-03-20) ---
@@ -379,7 +901,7 @@ def ensure_wa_service():
     """
     import importlib
     import src.services.whatsapp_service as _wa_mod
-    if getattr(_wa_mod.WhatsAppService, "_wa_engine_ver", 0) < 202607:
+    if getattr(_wa_mod.WhatsAppService, "_wa_engine_ver", 0) < 202608:
         try:
             _wa_mod = importlib.reload(_wa_mod)
         except Exception:
@@ -1121,6 +1643,461 @@ def _render_mobile_quick_send_list(queue_items, selected_pkg: str, is_ar: bool, 
                     st.link_button("💬 " + ("واتساب" if is_ar else "WhatsApp"), _wa_href, use_container_width=True)
 
 
+def _on_wa_qr_refresh_click(mode_name: str) -> None:
+    """Clear QR cache and attempt QR reload before the fragment re-renders."""
+    st.session_state.pop("_wa_qr_poll_cache", None)
+    svc = st.session_state.get("wa_service")
+    if svc is not None:
+        try:
+            svc._auto_click_qr_reload()
+        except Exception:
+            pass
+    try:
+        track_current_action(
+            "whatsapp_refresh_qr",
+            summary_ar=f"تحديث رمز QR للواتساب ({'العملاء' if mode_name == 'customers' else 'ماركتنج'})",
+            summary_en=f"Refreshed WhatsApp QR code ({mode_name})",
+            target="رمز QR",
+            details={"mode": mode_name},
+            page_override="whatsapp_marketing",
+        )
+    except Exception:
+        pass
+
+
+_WA_QR_ENTERPRISE_CSS = """<style>
+@keyframes waEntLineScan {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(260%); }
+}
+@keyframes waEntPulse {
+    0% { box-shadow: 0 0 0 0 rgba(37, 211, 102, 0.70); }
+    70% { box-shadow: 0 0 0 8px rgba(37, 211, 102, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(37, 211, 102, 0); }
+}
+@keyframes waEntOrbit {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+}
+@keyframes waEntShimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+}
+@keyframes waEntSlideBar {
+    0% { transform: translateX(-65%); }
+    50% { transform: translateX(65%); }
+    100% { transform: translateX(-65%); }
+}
+.wa-ent-card {
+    position: relative;
+    max-width: 500px;
+    margin: 14px auto 18px auto;
+    padding: 26px 24px 22px 24px;
+    border-radius: 22px;
+    background: linear-gradient(160deg, rgba(13, 22, 34, 0.96) 0%, rgba(8, 14, 22, 0.98) 100%);
+    border: 1px solid rgba(37, 211, 102, 0.28);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.52), 0 0 36px rgba(37, 211, 102, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    text-align: center;
+    overflow: hidden;
+    font-family: 'Cairo', 'Inter', system-ui, -apple-system, sans-serif;
+}
+.wa-ent-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 42%;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, #25D366, #00E5FF, transparent);
+    animation: waEntLineScan 2.8s linear infinite;
+}
+.wa-ent-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 14px;
+    border-radius: 999px;
+    background: rgba(37, 211, 102, 0.11);
+    border: 1px solid rgba(37, 211, 102, 0.30);
+    color: #5EEAD4;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+}
+.wa-ent-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #25D366;
+    display: inline-block;
+    animation: waEntPulse 1.8s infinite;
+}
+.wa-ent-title {
+    color: #F8FAFC;
+    font-size: 1.18rem;
+    font-weight: 800;
+    margin: 14px 0 6px 0;
+    line-height: 1.4;
+}
+.wa-ent-sub {
+    color: #94A3B8;
+    font-size: 0.89rem;
+    line-height: 1.55;
+    margin: 0 auto 14px auto;
+    max-width: 410px;
+}
+.wa-ent-qr-frame {
+    display: inline-block;
+    background: #FFFFFF;
+    padding: 18px;
+    border-radius: 18px;
+    margin: 6px auto 14px auto;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45), 0 0 0 2px rgba(37, 211, 102, 0.38);
+}
+.wa-ent-qr-img {
+    width: 310px;
+    max-width: 100%;
+    height: auto;
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+}
+.wa-ent-orbit {
+    position: relative;
+    width: 78px;
+    height: 78px;
+    margin: 16px auto 14px auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.wa-ent-orbit-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 2.5px solid rgba(37, 211, 102, 0.14);
+    border-top-color: #25D366;
+    border-right-color: #00E5FF;
+    animation: waEntOrbit 1.05s linear infinite;
+}
+.wa-ent-orbit-core {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, rgba(37, 211, 102, 0.22), rgba(0, 229, 255, 0.12));
+    border: 1px solid rgba(37, 211, 102, 0.42);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 0 22px rgba(37, 211, 102, 0.22);
+}
+.wa-ent-bar-track {
+    width: 100%;
+    max-width: 360px;
+    height: 6px;
+    margin: 14px auto 18px auto;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+}
+.wa-ent-bar-fill {
+    width: 58%;
+    height: 100%;
+    margin: 0 auto;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #25D366, #00E5FF, #4ADE80, #25D366);
+    background-size: 200% 100%;
+    animation: waEntSlideBar 1.6s ease-in-out infinite, waEntShimmer 1.8s linear infinite;
+}
+.wa-ent-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 360px;
+    margin: 0 auto 14px auto;
+    text-align: start;
+}
+.wa-ent-step {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+.wa-ent-step-done {
+    background: rgba(37, 211, 102, 0.10);
+    border: 1px solid rgba(37, 211, 102, 0.28);
+    color: #86EFAC;
+}
+.wa-ent-step-active {
+    background: rgba(0, 229, 255, 0.09);
+    border: 1px solid rgba(0, 229, 255, 0.34);
+    color: #F8FAFC;
+}
+.wa-ent-step-wait {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #64748B;
+}
+.wa-ent-step-badge {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.74rem;
+    font-weight: 800;
+    flex-shrink: 0;
+}
+.wa-ent-footer {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #94A3B8;
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+</style>"""
+
+
+def _build_wa_enterprise_qr_html(src: str, is_ar: bool, scan_title: str) -> str:
+    dir_attr = "rtl" if is_ar else "ltr"
+    pill = "ربط واتساب للأعمال • اتصال مشفّر ومباشر" if is_ar else "WhatsApp Pairing • Encrypted Live Session"
+    sub = (
+        "افتح واتساب على جوالك ← الأجهزة المرتبطة ← ربط جهاز"
+        if is_ar else
+        "Open WhatsApp on your phone → Linked Devices → Link a Device"
+    )
+    footer = (
+        "التحقق التلقائي نشط — سيتم الدخول مباشرة فور مسح الباركود"
+        if is_ar else
+        "Auto-verification active — enters automatically once scanned"
+    )
+    return (
+        f'{_WA_QR_ENTERPRISE_CSS}'
+        f'<div class="wa-ent-card" dir="{dir_attr}">'
+        f'<div class="wa-ent-pill"><span class="wa-ent-dot"></span><span>{pill}</span></div>'
+        f'<div class="wa-ent-title">{html.escape(scan_title)}</div>'
+        f'<div class="wa-ent-sub">{sub}</div>'
+        f'<div class="wa-ent-qr-frame"><img class="wa-ent-qr-img" src="{src}" /></div>'
+        f'<div><span class="wa-ent-footer"><span class="wa-ent-dot"></span><span>{footer}</span></span></div>'
+        f'</div>'
+    )
+
+
+def _build_wa_enterprise_linking_html(is_ar: bool) -> str:
+    dir_attr = "rtl" if is_ar else "ltr"
+    pill = "جاري الربط الآمن الآن" if is_ar else "Establishing Secure Link"
+    title = "تم التعرّف على الباركود — جاري الربط الآمن" if is_ar else "QR Recognized — Linking Workspace"
+    sub = (
+        "تتم الآن مصادقة جلسة الواتساب ومزامنة الحساب للدخول المباشر تلقائياً"
+        if is_ar else
+        "Authenticating your WhatsApp session and syncing for automatic entry"
+    )
+    s1 = "تم مسح الباركود والتعرّف عليه" if is_ar else "QR code scanned & verified"
+    s2 = "مصادقة الجلسة ومزامنة حساب واتساب" if is_ar else "Authenticating & syncing WhatsApp session"
+    s3 = "الدخول المباشر إلى مساحة العمل" if is_ar else "Opening WhatsApp Marketing workspace"
+    footer = (
+        "اتصال مشفّر بالكامل بين الطرفين • لا يلزم الضغط على أي زر"
+        if is_ar else
+        "End-to-end encrypted connection • Zero-click auto-entry"
+    )
+    check_svg = (
+        '<svg width="28" height="28" viewBox="0 0 24 24" fill="none">'
+        '<path d="M20 6L9 17L4 12" stroke="#25D366" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>'
+        '</svg>'
+    )
+    lock_svg = (
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none">'
+        '<rect x="5" y="11" width="14" height="10" rx="2" stroke="#25D366" stroke-width="2"/>'
+        '<path d="M8 11V7a4 4 0 1 1 8 0v4" stroke="#25D366" stroke-width="2" stroke-linecap="round"/>'
+        '</svg>'
+    )
+    return (
+        f'{_WA_QR_ENTERPRISE_CSS}'
+        f'<div class="wa-ent-card" dir="{dir_attr}">'
+        f'<div class="wa-ent-pill"><span class="wa-ent-dot"></span><span>{pill}</span></div>'
+        f'<div class="wa-ent-orbit"><div class="wa-ent-orbit-ring"></div><div class="wa-ent-orbit-core">{check_svg}</div></div>'
+        f'<div class="wa-ent-title">{title}</div>'
+        f'<div class="wa-ent-sub">{sub}</div>'
+        f'<div class="wa-ent-bar-track"><div class="wa-ent-bar-fill"></div></div>'
+        f'<div class="wa-ent-steps">'
+        f'<div class="wa-ent-step wa-ent-step-done"><span class="wa-ent-step-badge" style="background:#25D366;color:#04120A;">✓</span><span>{s1}</span></div>'
+        f'<div class="wa-ent-step wa-ent-step-active"><span class="wa-ent-step-badge" style="background:rgba(0,229,255,0.18);color:#00E5FF;border:1px solid #00E5FF;"><span class="wa-ent-dot"></span></span><span>{s2}</span></div>'
+        f'<div class="wa-ent-step wa-ent-step-wait"><span class="wa-ent-step-badge" style="border:1px solid #475569;color:#64748B;">3</span><span>{s3}</span></div>'
+        f'</div>'
+        f'<div class="wa-ent-footer">{lock_svg}<span>{footer}</span></div>'
+        f'</div>'
+    )
+
+
+def _build_wa_enterprise_loading_html(is_ar: bool, reloading: bool = False) -> str:
+    dir_attr = "rtl" if is_ar else "ltr"
+    if reloading:
+        pill = "تحديث تلقائي للرمز" if is_ar else "Auto-Refreshing Code"
+        title = "جاري تجديد رمز الباركود الآمن..." if is_ar else "Refreshing Secure QR Code..."
+        sub = "انتهت صلاحية الرمز السابق، يتم توليد رمز جديد تلقائياً الآن" if is_ar else "Previous code expired — generating a fresh pairing code automatically"
+    else:
+        pill = "تهيئة الجلسة الآمنة" if is_ar else "Initializing Secure Session"
+        title = "جاري تحضير رمز الباركود من واتساب..." if is_ar else "Preparing WhatsApp Pairing Code..."
+        sub = "يتم الآن تجهيز الاتصال المشفّر وعرض الباركود تلقائياً" if is_ar else "Establishing encrypted session and loading QR code automatically"
+    qr_svg = (
+        '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">'
+        '<rect x="3" y="3" width="7" height="7" rx="1.5" stroke="#25D366" stroke-width="2"/>'
+        '<rect x="14" y="3" width="7" height="7" rx="1.5" stroke="#25D366" stroke-width="2"/>'
+        '<rect x="3" y="14" width="7" height="7" rx="1.5" stroke="#25D366" stroke-width="2"/>'
+        '<path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3v2h-3zM14 19h2v2h-2z" fill="#00E5FF"/>'
+        '</svg>'
+    )
+    return (
+        f'{_WA_QR_ENTERPRISE_CSS}'
+        f'<div class="wa-ent-card" dir="{dir_attr}">'
+        f'<div class="wa-ent-pill"><span class="wa-ent-dot"></span><span>{pill}</span></div>'
+        f'<div class="wa-ent-orbit"><div class="wa-ent-orbit-ring"></div><div class="wa-ent-orbit-core">{qr_svg}</div></div>'
+        f'<div class="wa-ent-title">{title}</div>'
+        f'<div class="wa-ent-sub">{sub}</div>'
+        f'<div class="wa-ent-bar-track"><div class="wa-ent-bar-fill"></div></div>'
+        f'</div>'
+    )
+
+
+def _render_wa_qr_auto_connect_body(mode_key: str, mode_name: str, is_ar: bool, lbl: dict) -> None:
+    """Render WhatsApp QR code and auto-verify/enter WhatsApp immediately once linked."""
+    svc = st.session_state.get("wa_service")
+    drv = getattr(svc, "driver", None) if svc else None
+    if not svc or not drv:
+        st.session_state.pop("_wa_qr_poll_cache", None)
+        st.rerun(scope="app")
+        return
+
+    drv_token = getattr(drv, "session_id", None) or id(drv)
+    cache = st.session_state.get("_wa_qr_poll_cache") or {}
+    if cache.get("drv_token") != drv_token:
+        cache = {
+            "drv_token": drv_token,
+            "ref": "",
+            "raw_hash": "",
+            "b64": "",
+            "had_qr": False,
+            "start_ts": time.time(),
+        }
+
+    has_cached_img = bool(cache.get("b64"))
+    poll = svc.get_qr_poll_state(
+        cached_ref=cache.get("ref", "") if has_cached_img else "",
+        cached_raw_hash=cache.get("raw_hash", "") if has_cached_img else "",
+    )
+    qr_state = poll.get("qr_state", "loading")
+
+    if qr_state == "connected":
+        if svc.get_status() == "Connected":
+            st.session_state.pop("_wa_qr_poll_cache", None)
+            if st.session_state.get("_wa_verify_tracked_token") != drv_token:
+                st.session_state["_wa_verify_tracked_token"] = drv_token
+                try:
+                    track_current_action(
+                        "whatsapp_verify",
+                        summary_ar="التحقق التلقائي من اتصال الواتساب: متصل ✅",
+                        summary_en="Auto-verified WhatsApp connection: connected",
+                        target="اتصال الواتساب",
+                        details={"connected": True, "auto": True, "mode": mode_name},
+                        page_override="whatsapp_marketing",
+                    )
+                except Exception:
+                    pass
+            _conn_banner = (
+                "تم ربط الواتساب بنجاح — جاري الدخول إلى البرنامج"
+                if is_ar else
+                "WhatsApp linked successfully — Welcome!"
+            )
+            flash_toast(_conn_banner, "success")
+            st.session_state["_wa_just_connected_toast"] = True
+            st.rerun(scope="app")
+            return
+        qr_state = "linking"
+
+    if qr_state == "disconnected":
+        st.session_state.pop("_wa_qr_poll_cache", None)
+        st.rerun(scope="app")
+        return
+
+    scan_title = lbl.get('wa_scan_msg', "امسح الكود باستخدام الواتساب في جوالك" if is_ar else "Scan with WhatsApp on your phone")
+
+    if qr_state in ("qr", "qr_fallback"):
+        cache["had_qr"] = True
+        if qr_state == "qr" and not poll.get("unchanged"):
+            cache["ref"] = poll.get("ref", "")
+            cache["raw_hash"] = poll.get("raw_hash", "")
+            if poll.get("b64"):
+                cache["b64"] = poll["b64"]
+        elif qr_state == "qr_fallback":
+            try:
+                from selenium.webdriver.common.by import By
+                elems = drv.find_elements(
+                    By.XPATH,
+                    '//canvas | //div[@data-ref] | //div[contains(@data-testid, "qr")] | //*[contains(@aria-label, "QR")] | //*[contains(@aria-label, "Scan")]'
+                )
+                for elem in elems:
+                    b64_str = elem.screenshot_as_base64
+                    if b64_str and len(b64_str) > 100:
+                        cache["b64"] = b64_str
+                        break
+            except Exception:
+                pass
+        st.session_state["_wa_qr_poll_cache"] = cache
+
+        qr_b64 = cache.get("b64", "")
+        if qr_b64:
+            src = qr_b64 if qr_b64.startswith("data:") else f"data:image/png;base64,{qr_b64}"
+            st.markdown(_build_wa_enterprise_qr_html(src, is_ar, scan_title), unsafe_allow_html=True)
+        else:
+            st.markdown(_build_wa_enterprise_loading_html(is_ar, reloading=False), unsafe_allow_html=True)
+    elif qr_state == "linking" or (cache.get("had_qr") and qr_state in ("preparing", "loading")):
+        st.session_state["_wa_qr_poll_cache"] = cache
+        st.markdown(_build_wa_enterprise_linking_html(is_ar), unsafe_allow_html=True)
+    elif qr_state == "reloading":
+        st.session_state["_wa_qr_poll_cache"] = cache
+        st.markdown(_build_wa_enterprise_loading_html(is_ar, reloading=True), unsafe_allow_html=True)
+    else:
+        st.session_state["_wa_qr_poll_cache"] = cache
+        st.markdown(_build_wa_enterprise_loading_html(is_ar, reloading=False), unsafe_allow_html=True)
+        if (time.time() - float(cache.get("start_ts") or 0)) > 8:
+            diag_b64 = svc.get_diagnostic_screenshot()
+            if diag_b64:
+                d_src = diag_b64 if diag_b64.startswith("data:") else f"data:image/png;base64,{diag_b64}"
+                with st.expander("📸 " + ("لقطة شاشة تشخيصية من المتصفح" if is_ar else "Diagnostic Browser Screenshot"), expanded=False):
+                    st.image(d_src, caption="Browser Screen State", use_container_width=True)
+
+    _, c_refresh, _ = st.columns([1, 2, 1])
+    with c_refresh:
+        st.button(
+            lbl['refresh_qr'],
+            width='stretch',
+            key=f"{mode_key}_refresh_qr",
+            on_click=_on_wa_qr_refresh_click,
+            args=(mode_name,),
+        )
+
+
+@st.fragment(run_every=1.5)
+def _wa_qr_auto_connect_fragment_emp(is_ar: bool, lbl: dict) -> None:
+    _render_wa_qr_auto_connect_body("emp", "customers", is_ar, lbl)
+
+
+@st.fragment(run_every=1.5)
+def _wa_qr_auto_connect_fragment_mkt(is_ar: bool, lbl: dict) -> None:
+    _render_wa_qr_auto_connect_body("mkt", "marketing", is_ar, lbl)
+
+
 def render_whatsapp_page():
     from src.services.whatsapp_service import WhatsAppService, wa_session_id_for, parse_safety_pause
     from src.services.wa_worker_manager import WAWorkerManager
@@ -1263,10 +2240,7 @@ def render_whatsapp_page():
         'starting': "جاري التشغيل... (30 ثانية)" if is_ar else "Starting... (30 sec)",
         'resetting': "جاري المسح والإعادة..." if is_ar else "Resetting...",
         'refresh_qr': "🔄 تحديث الباركود" if is_ar else "🔄 Refresh QR",
-        'verify': "✅ تم المسح - تحقق" if is_ar else "✅ Scanned - Verify",
-        'verifying': "جاري التحقق... (30 ثانية)" if is_ar else "Verifying... (30 sec)",
         'connected_ok': "🎉 تم الاتصال بنجاح!" if is_ar else "🎉 Connected successfully!",
-        'not_connected': "❌ لم يتم الاتصال. جرب إعادة التعيين" if is_ar else "❌ Not connected. Try Full Reset",
         'qr_loading': "⏳ جاري توليد الباركود..." if is_ar else "⏳ Generating QR...",
         'tab_manual': "🔢 أرقام يدوية" if is_ar else "🔢 Manual Numbers",
         'tab_excel': "📊 ملف إكسل" if is_ar else "📊 Excel File",
@@ -1381,6 +2355,8 @@ def render_whatsapp_page():
             with ec2:
                 if st.button(lbl['start_engine'], type="primary", width='stretch', key="emp_start_engine"):
                     with st.spinner(lbl['starting']):
+                        for _qk in ("_wa_qr_poll_cache", "_wa_just_connected_toast", "_wa_verify_tracked_token"):
+                            st.session_state.pop(_qk, None)
                         # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
                         st.session_state.wa_service = ensure_wa_service()
                         if hasattr(st.session_state.wa_service, 'close'):
@@ -1407,6 +2383,8 @@ def render_whatsapp_page():
                 if st.button(lbl['full_reset'], width='stretch', key="emp_full_reset",
                              help="سيتم مسح بيانات تسجيل الدخول بالكامل. ستحتاج لمسح الباركود مرة أخرى." if is_ar else "This will clear all login data. You'll need to scan the QR again."):
                     with st.spinner(lbl['resetting']):
+                        for _qk in ("_wa_qr_poll_cache", "_wa_just_connected_toast", "_wa_verify_tracked_token"):
+                            st.session_state.pop(_qk, None)
                         # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
                         st.session_state.wa_service = ensure_wa_service()
                         if hasattr(st.session_state.wa_service, 'close'):
@@ -1433,64 +2411,14 @@ def render_whatsapp_page():
                         else:
                             st.error(f"❌ {msg}")
 
-        # ── QR Code (Desktop PC only) ──
+        # ── QR Code (Desktop PC only — automatic verification on link) ──
         if (not is_mobile_app) and (status_emp in ["Awaiting Login", "Loading..."]) and st.session_state.wa_service and st.session_state.wa_service.driver:
-            scan_title = lbl.get('wa_scan_msg', "امسح الكود باستخدام الواتساب في جوالك" if is_ar else "Scan with WhatsApp on your phone")
-            st.markdown(f'<div style="text-align:center; padding:10px 0;"><h4 style="color:#00FF88;">📱 {scan_title}</h4></div>', unsafe_allow_html=True)
-            qr_b64 = st.session_state.wa_service.get_qr_hd()
-            if qr_b64:
-                src = qr_b64 if qr_b64.startswith("data:") else f"data:image/png;base64,{qr_b64}"
-                st.markdown(
-                    f'<div style="background:#FFFFFF;padding:25px;border-radius:20px;max-width:420px;'
-                    f'margin:15px auto;text-align:center;box-shadow:0 0 40px rgba(0,255,136,0.3);border:2px solid #00FF88;">'
-                    f'<img src="{src}" style="width:350px;height:350px;image-rendering:pixelated;image-rendering:crisp-edges;" />'
-                    f'</div>',
-                    unsafe_allow_html=True
-                )
-            else:
-                st.warning("⏳ " + ("جاري تحضير رمز الباركود من واتساب..." if is_ar else "Preparing QR code from WhatsApp..."))
-                diag_b64 = st.session_state.wa_service.get_diagnostic_screenshot()
-                if diag_b64:
-                    d_src = diag_b64 if diag_b64.startswith("data:") else f"data:image/png;base64,{diag_b64}"
-                    with st.expander("📸 " + ("لقطة شاشة تشخيصية من المتصفح" if is_ar else "Diagnostic Browser Screenshot"), expanded=True):
-                        st.image(d_src, caption="Browser Screen State", use_container_width=True)
+            _wa_qr_auto_connect_fragment_emp(is_ar, lbl)
 
-            qb1, qb2 = st.columns(2)
-            with qb1:
-                if st.button(lbl['refresh_qr'], width='stretch', key="emp_refresh_qr"):
-                    try:
-                        track_current_action(
-                            "whatsapp_refresh_qr",
-                            summary_ar="تحديث رمز QR للواتساب (العملاء)",
-                            summary_en="Refreshed WhatsApp QR code (customers)",
-                            target="رمز QR",
-                            details={"mode": "customers"},
-                            page_override="whatsapp_marketing",
-                        )
-                    except Exception:
-                        pass
-                    st.rerun()
-            with qb2:
-                if st.button(lbl['verify'], width='stretch', type="primary", key="emp_verify"):
-                    with st.spinner(lbl['verifying']):
-                        connected = st.session_state.wa_service.wait_for_connection(timeout=30)
-                    try:
-                        track_current_action(
-                            "whatsapp_verify",
-                            summary_ar=f"التحقق من اتصال الواتساب: {'متصل ✅' if connected else 'غير متصل ❌'}",
-                            summary_en=f"Verified WhatsApp connection: {'connected' if connected else 'not connected'}",
-                            target="اتصال الواتساب",
-                            details={"connected": bool(connected), "mode": "customers"},
-                            page_override="whatsapp_marketing",
-                        )
-                    except Exception:
-                        pass
-                    if connected:
-                        st.toast(lbl['connected_ok'])
-                        st.balloons()
-                    else:
-                        st.error(lbl['not_connected'])
-                    st.rerun()
+        if status_emp == "Connected" and st.session_state.pop("_wa_just_connected_toast", False):
+            _pending_toast = pop_flash_toast()
+            if _pending_toast:
+                st.toast(_pending_toast[0])
 
         # ── إذا لم يتصل، أوقف ولا تكمل (إلا إذا كان الإرسال جاري بالفعل) ──
         if status_emp != "Connected" and not st.session_state.get('wa_emp_running', False):
@@ -1568,15 +2496,37 @@ def render_whatsapp_page():
                         phone_col = st.selectbox("عمود رقم الجوال" if is_ar else "Phone column", df.columns.tolist(), key="wa_emp_phone_col")
 
                     if st.button("📥 " + ("استخراج وحفظ قائمة العملاء" if is_ar else "Extract & Load Customers"), type="primary", key="btn_extract_emp_excel"):
+                        _xl_cols = list(df.columns)
+                        _xl_comp_c = _find_df_col(_xl_cols, ["شركة", "شركه", "مؤسسة", "مؤسسه", "مؤسس", "company", "establishment", "منشأة", "منشاة", "كوفي"])
+                        _xl_resp_c = _find_df_col(_xl_cols, ["مسؤول", "مسئول", "responsible", "manager", "مدير"])
                         extracted = []
                         seen_phones = set()
                         for _, row in df.iterrows():
-                            c_name = str(row[name_col]).strip() if pd.notna(row[name_col]) else "عميل"
+                            raw_name = str(row[name_col]).strip() if pd.notna(row[name_col]) else ""
+                            raw_comp = str(row[_xl_comp_c]).strip() if _xl_comp_c and pd.notna(row[_xl_comp_c]) else ""
+                            raw_resp = str(row[_xl_resp_c]).strip() if _xl_resp_c and pd.notna(row[_xl_resp_c]) else ""
+                            c_name = _resolve_emp_greeting_name(
+                                company=raw_comp,
+                                responsible=raw_resp,
+                                name=raw_name,
+                                is_ar=is_ar,
+                            )
                             raw_p = str(row[phone_col]).strip() if pd.notna(row[phone_col]) else ""
-                            c_phone = "".join(filter(str.isdigit, raw_p))
-                            if c_phone and len(c_phone) >= 8 and c_phone not in seen_phones:
+                            cands = split_phone_numbers(raw_p)
+                            c_phone = _format_whatsapp_phone(cands[0] if cands else "".join(filter(str.isdigit, raw_p)))
+                            c_digits = "".join(filter(str.isdigit, c_phone))
+                            if c_digits and len(c_digits) >= 8 and c_phone not in seen_phones:
                                 seen_phones.add(c_phone)
-                                extracted.append({'name': c_name if c_name != 'nan' else 'عميل', 'phone': c_phone, 'is_sent': False})
+                                t_obj = {
+                                    'name': c_name,
+                                    'company': raw_comp if raw_comp.lower() != 'nan' else '',
+                                    'responsible': raw_resp if raw_resp.lower() != 'nan' else '',
+                                    'phone': c_phone,
+                                    'is_sent': False,
+                                }
+                                if len(cands) > 1:
+                                    t_obj['_alt_phones'] = [_format_whatsapp_phone(c) for c in cands[1:]]
+                                extracted.append(t_obj)
                         st.session_state.wa_emp_targets = extracted
                         try:
                             track_current_action(
@@ -1598,8 +2548,15 @@ def render_whatsapp_page():
             from src.data.bengali_manager import BengaliDataManager
             from src.core.search import SmartSearchEngine
 
+            _cust_overrides = st.session_state.get("wa_cust_phone_overrides", {}) or {}
+            _cust_name_overrides = st.session_state.get("wa_cust_name_overrides", {}) or {}
+            _cust_extra_splits = st.session_state.get("wa_cust_extra_records", {}) or {}
+            _cust_deleted_uids = st.session_state.get("wa_cust_deleted_uids", set()) or set()
+            if not isinstance(_cust_deleted_uids, set):
+                _cust_deleted_uids = set(_cust_deleted_uids)
+
             # ── جلب البيانات من المصدرين ──────────────────────────────
-            all_sys_records = []  # list of dicts: {name, phone, city, job, source, company, responsible, nationality, salary, nature}
+            all_sys_records = []  # list of dicts with uid, raw_phone, phone, phone_status, phone_candidates, ...
 
             # 1) طلبات العملاء (Google Sheet) - مع المزيد من الحقول
             try:
@@ -1607,25 +2564,24 @@ def render_whatsapp_page():
                     cust_df = st.session_state.db.fetch_customer_requests()
                     if cust_df is not None and not cust_df.empty:
                         cols = cust_df.columns.tolist()
-                        # محاولة تحديد أعمدة الاسم، الجوال، المدينة، الوظيفة، إضافة المزيد من الحقول
                         def _find_col(keywords):
                             for kw in keywords:
                                 for c in cols:
                                     if kw.lower() in str(c).lower():
                                         return c
                             return None
-                        name_c  = _find_col(["اسم", "name", "شركة", "company", "عميل"])
+                        company_c = _find_col(["شركة", "شركه", "مؤسسة", "مؤسسه", "مؤسس", "company", "establishment", "منشأة", "منشاة"])
+                        responsible_c = _find_col(["مسؤول", "مسئول", "responsible", "manager", "مدير"])
+                        name_c  = _find_col(["شركة", "شركه", "مؤسسة", "مؤسسه", "مؤسس", "company", "اسم", "name", "عميل"])
                         phone_c = _find_col(["جوال", "موبايل", "تليفون", "هاتف", "phone", "mobile"])
                         city_c  = _find_col(["مدينة", "city", "منطقة", "location"])
                         job_c   = _find_col(["وظيفة", "مهنة", "طلب", "job", "category", "profession"])
-                        company_c = _find_col(["شركة", "company", "مؤسس"])
-                        responsible_c = _find_col(["مسؤول", "responsible"])
                         nationality_c = _find_col(["جنسي", "nationality"])
                         salary_c = _find_col(["راتب", "salary"])
                         nature_c = _find_col(["طبيعة", "nature"])
-                        
-                        for _, row in cust_df.iterrows():
-                            r_name  = str(row[name_c]).strip()  if name_c  and pd.notna(row[name_c])  else "عميل"
+
+                        for row_idx_gs, row in cust_df.iterrows():
+                            r_name  = str(row[name_c]).strip()  if name_c  and pd.notna(row[name_c])  else ""
                             r_phone = str(row[phone_c]).strip() if phone_c and pd.notna(row[phone_c]) else ""
                             r_city  = str(row[city_c]).strip()  if city_c  and pd.notna(row[city_c])  else ""
                             r_job   = str(row[job_c]).strip()   if job_c   and pd.notna(row[job_c])   else ""
@@ -1634,41 +2590,70 @@ def render_whatsapp_page():
                             r_nationality = str(row[nationality_c]).strip() if nationality_c and pd.notna(row[nationality_c]) else ""
                             r_salary = str(row[salary_c]).strip() if salary_c and pd.notna(row[salary_c]) else ""
                             r_nature = str(row[nature_c]).strip() if nature_c and pd.notna(row[nature_c]) else ""
-                            r_phone_clean = "".join(filter(str.isdigit, r_phone))
-                            if r_phone_clean and len(r_phone_clean) >= 8:
-                                all_sys_records.append({
-                                    'name': r_name if r_name not in ('', 'nan') else 'عميل',
-                                    'phone': r_phone_clean,
+                            sheet_row = row.get('__sheet_row') if '__sheet_row' in cust_df.columns else row.get('__sheet_row_backup')
+                            uid = f"gsheet_{sheet_row}" if sheet_row is not None and str(sheet_row).strip() else f"gsheet_idx_{row_idx_gs}"
+                            r_phone_digits = "".join(filter(str.isdigit, r_phone.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'))))
+                            if (r_phone_digits and len(r_phone_digits) >= 7) or uid in _cust_overrides or uid in _cust_extra_splits:
+                                resolved_name = _resolve_emp_greeting_name(
+                                    company=r_company,
+                                    responsible=r_responsible,
+                                    name=r_name,
+                                    is_ar=is_ar,
+                                )
+                                base_rec = {
+                                    'uid': uid,
+                                    'source_type': 'gsheet',
+                                    'sheet_row': sheet_row,
+                                    'phone_col': phone_c,
+                                    'emp_id': '',
+                                    'name': resolved_name,
+                                    'raw_phone': r_phone,
                                     'city': r_city,
                                     'job': r_job,
                                     'source': '📋 طلبات العملاء',
-                                    'company': r_company,
-                                    'responsible': r_responsible,
+                                    'company': r_company if r_company.lower() != 'nan' else '',
+                                    'responsible': r_responsible if r_responsible.lower() != 'nan' else '',
                                     'nationality': r_nationality,
                                     'salary': r_salary,
-                                    'nature': r_nature
-                                })
+                                    'nature': r_nature,
+                                }
+                                all_sys_records.extend(
+                                    _apply_sys_record_state(base_rec, _cust_overrides, _cust_name_overrides, _cust_extra_splits, _cust_deleted_uids, is_ar=is_ar)
+                                )
             except Exception as _ce:
                 st.warning(f"⚠️ تعذّر جلب طلبات العملاء: {_ce}")
 
             # 2) Bengali Supply - مع المزيد من الحقول
             try:
                 bm = BengaliDataManager()
-                for e in (bm.get_employers() or []):
-                    raw_p = "".join(filter(str.isdigit, str(e.get('mobile', ''))))
-                    if raw_p and len(raw_p) >= 8:
-                        all_sys_records.append({
-                            'name': str(e.get('name', 'عميل')).strip(),
-                            'phone': raw_p,
+                for idx_b, e in enumerate(bm.get_employers() or []):
+                    raw_mobile = str(e.get('mobile', '') or '').strip()
+                    emp_id = str(e.get('id', '') or '').strip()
+                    uid = f"bengali_{emp_id or idx_b}"
+                    raw_p = "".join(filter(str.isdigit, raw_mobile.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'))))
+                    if (raw_p and len(raw_p) >= 7) or uid in _cust_overrides or uid in _cust_extra_splits:
+                        b_comp = str(e.get('cafe', '') or '').strip()
+                        b_resp = str(e.get('name', '') or '').strip()
+                        base_rec = {
+                            'uid': uid,
+                            'source_type': 'bengali',
+                            'sheet_row': None,
+                            'phone_col': None,
+                            'emp_id': emp_id,
+                            'name': _resolve_emp_greeting_name(company=b_comp, responsible=b_resp, is_ar=is_ar),
+                            'raw_phone': raw_mobile,
                             'city': str(e.get('city', '')).strip(),
-                            'job': str(e.get('cafe', '')).strip(),
+                            'job': b_comp,
                             'source': '🏢 Bengali Supply',
-                            'company': str(e.get('cafe', '')).strip(),
-                            'responsible': '',
+                            'company': b_comp,
+                            'responsible': b_resp,
                             'nationality': '',
                             'salary': '',
-                            'nature': ''
-                        })
+                            'nature': '',
+                        }
+                        all_sys_records.extend(
+                            _apply_sys_record_state(base_rec, _cust_overrides, _cust_name_overrides, _cust_extra_splits, _cust_deleted_uids, is_ar=is_ar)
+                        )
             except Exception as _be:
                 st.warning(f"⚠️ تعذّر جلب Bengali Supply: {_be}")
 
@@ -1677,11 +2662,9 @@ def render_whatsapp_page():
             else:
                 # ── عرض عينة من البيانات للتحقق (Debug) ──────────────────────────────
                 with st.expander("🔍 عينة من البيانات (للتأكد من المحتوى)", expanded=False):
-                    sample_df = pd.DataFrame(all_sys_records[:5])
+                    _sample_cols = ['name', 'phone', 'city', 'job', 'source', 'company']
+                    sample_df = pd.DataFrame([{k: r.get(k, '') for k in _sample_cols} for r in all_sys_records[:5]])
                     st.dataframe(sample_df, width='content', hide_index=True, column_config=build_auto_column_config(sample_df))
-                
-                # ─ـ تحويل البيانات إلى DataFrame لاستخدام SmartSearchEngine ──────────────────────────────
-                sys_df = pd.DataFrame(all_sys_records)
                 
                 # ── خانة البحث ────────────────────────────────────────
                 st.markdown(f"**📊 إجمالي السجلات:** {len(all_sys_records)} سجل")
@@ -1715,11 +2698,14 @@ def render_whatsapp_page():
                     is_phone_search = _is_phone_query(search_q)
                     
                     if is_phone_search:
-                        # البحث برقم الهاتف
+                        # البحث برقم الهاتف (يدعم البحث ضمن أي رقم في السجلات متعددة الأرقام)
                         q_phone = _normalize_phone(search_q)
                         filtered = [
                             r for r in all_sys_records
-                            if q_phone and q_phone in _normalize_phone(r['phone'])
+                            if q_phone and (
+                                q_phone in _normalize_phone(r['phone'])
+                                or any(q_phone in _normalize_phone(c) for c in (r.get('phone_candidates') or []))
+                            )
                         ]
                     else:
                         # استخدام TranslationManager للبحث ثنائي اللغة
@@ -1771,17 +2757,196 @@ def render_whatsapp_page():
                 else:
                     filtered = all_sys_records
 
+                filtered, dup_phone_removed = _dedup_customer_records_by_phone(
+                    filtered,
+                    overrides=_cust_overrides,
+                    name_overrides=_cust_name_overrides,
+                )
+
                 st.markdown(f"**🔎 نتائج البحث:** {len(filtered)} سجل")
 
                 if not filtered:
                     pass  # تم عرض الرسالة أعلاه
                 else:
-                    # ── عرض النتائج كجدول قابل للاختيار ─────────────
-                    # بناء DataFrame للعرض مع جميع البيانات
+                    # ── 2026 Enterprise Phone Health & Smart Cleanup Bar ──────────
+                    ok_cnt = sum(1 for r in filtered if r.get('phone_status') == 'ok')
+                    multi_cnt = sum(1 for r in filtered if r.get('phone_status') == 'multi')
+                    invalid_cnt = sum(1 for r in filtered if r.get('phone_status') == 'invalid')
+                    flagged_rows = [(i, r) for i, r in enumerate(filtered) if r.get('phone_status') in ('multi', 'invalid')]
+                    deleted_cnt = len(_cust_deleted_uids)
+                    is_admin_u = _is_wa_admin_user()
+
+                    _hygiene_badge_color = "#F59E0B" if flagged_rows else "#22C55E"
+                    _hygiene_badge_bg = "rgba(245,158,11,0.14)" if flagged_rows else "rgba(34,197,94,0.14)"
+                    _hygiene_msg = (
+                        f"⚠️ {len(flagged_rows)} سجل يحتاج مراجعة (رقمين أو صيغة غير قياسية)"
+                        if flagged_rows else
+                        "✅ جميع الأرقام سليمة وجاهزة للإرسال"
+                    )
+                    if not is_ar:
+                        _hygiene_msg = (
+                            f"⚠️ {len(flagged_rows)} record(s) need review (2 numbers or invalid)"
+                            if flagged_rows else
+                            "✅ All numbers valid and ready"
+                        )
+
+                    _dup_pill_html = (
+                        f'<span style="background:rgba(56,189,248,0.13);color:#38BDF8;border:1px solid rgba(56,189,248,0.35);padding:4px 12px;border-radius:999px;font-size:0.83rem;font-weight:700;">🧹 {"مكرر محذوف:" if is_ar else "Duplicates removed:"} {dup_phone_removed}</span>'
+                        if dup_phone_removed else ''
+                    )
+
+                    st.markdown(
+                        f'<div style="background:linear-gradient(160deg,rgba(13,22,34,0.95),rgba(8,14,22,0.97));'
+                        f'border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:14px 18px;margin:10px 0 12px 0;'
+                        f'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">'
+                        f'<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">'
+                        f'<span style="background:rgba(37,211,102,0.14);color:#4ADE80;border:1px solid rgba(37,211,102,0.35);padding:4px 12px;border-radius:999px;font-size:0.83rem;font-weight:700;">✅ {"جاهز:" if is_ar else "Ready:"} {ok_cnt}</span>'
+                        f'<span style="background:{_hygiene_badge_bg};color:{_hygiene_badge_color};border:1px solid {_hygiene_badge_color}55;padding:4px 12px;border-radius:999px;font-size:0.83rem;font-weight:700;">{_hygiene_msg}</span>'
+                        + _dup_pill_html
+                        + (f'<span style="background:rgba(239,68,68,0.12);color:#FCA5A5;border:1px solid rgba(239,68,68,0.3);padding:4px 12px;border-radius:999px;font-size:0.83rem;font-weight:700;">🗑️ {"محذوف:" if is_ar else "Removed:"} {deleted_cnt}</span>' if deleted_cnt else '')
+                        + f'</div>'
+                        f'<div style="color:#94A3B8;font-size:0.8rem;">{"💡 يمكنك تعديل أي رقم مباشرة في الجدول أو اختيار رقم واحد من البطاقات بالأسفل" if is_ar else "💡 Edit any cell inline or pick 1 number below"}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                    tb_cols = st.columns([1.4, 1.3, 1.0] if deleted_cnt else [1.6, 1.4])
+                    with tb_cols[0]:
+                        only_flagged = st.checkbox(
+                            f"⚠️ {'عرض الأرقام المزدوجة أو غير الصالحة فقط' if is_ar else 'Show multi/invalid numbers only'} ({len(flagged_rows)})",
+                            value=False,
+                            disabled=(len(flagged_rows) == 0),
+                            key="wa_cust_only_flagged",
+                        )
+                    with tb_cols[1]:
+                        if st.button(
+                            "✏️ " + ("استوديو تعديل / حذف أي سجل" if is_ar else "Phone Edit / Delete Studio"),
+                            key="wa_open_phone_studio_btn",
+                            width="stretch",
+                        ):
+                            _sync_now = bool(st.session_state.get("wa_cust_sync_source_chk", False)) if is_admin_u else False
+                            st.session_state["_wa_cust_studio_ctx"] = {
+                                "records": filtered,
+                                "is_ar": is_ar,
+                                "sync_source": _sync_now,
+                            }
+                            _wa_customer_phone_studio_dialog()
+                    if deleted_cnt:
+                        with tb_cols[2]:
+                            if st.button("↩️ " + (f"استعادة المحذوف ({deleted_cnt})" if is_ar else f"Restore ({deleted_cnt})"), key="wa_restore_deleted_cust_btn", width="stretch"):
+                                st.session_state.wa_cust_deleted_uids = set()
+                                _bump_cust_phone_editor_state()
+                                flash_toast("✅ تم استعادة جميع السجلات المحذوفة", "success")
+                                st.rerun()
+
+                    sync_source = False
+                    if is_admin_u:
+                        sync_source = st.checkbox(
+                            "☁️ " + ("حفظ التعديلات والحذف في المصدر الأصلي أيضاً (Google Sheets / القاعدة)" if is_ar else "Also persist edits/deletes to source (Google Sheets / DB)"),
+                            value=False,
+                            key="wa_cust_sync_source_chk",
+                        )
+
+                    # ── ⚡ بطاقات المعالجة الذكية الفورية للأرقام المزدوجة / غير الصالحة ──
+                    if flagged_rows:
+                        with st.expander(
+                            f"⚡ {'معالجة سريعة بنقرة واحدة للأرقام المزدوجة أو غير الصالحة' if is_ar else '1-Click Smart Multi-Number Resolver'} ({len(flagged_rows)})",
+                            expanded=True,
+                        ):
+                            st.caption(
+                                "اختر الرقم الصحيح للإبقاء عليه وحذف الآخر بنقرة واحدة، أو افصل الرقمين، أو عدّل/احذف السجل:"
+                                if is_ar else
+                                "Pick the right number to keep (and drop the other) in 1 click, split both, or edit/delete:"
+                            )
+                            for orig_idx, f_rec in flagged_rows[:12]:
+                                f_uid = f_rec['uid']
+                                f_cands = f_rec.get('phone_candidates') or []
+                                f_status = f_rec.get('phone_status', 'invalid')
+                                f_title_badge = (
+                                    f"رقمين مكتشفين ({f_rec.get('digit_count', 0)} خانة)"
+                                    if f_status == 'multi' else
+                                    f"صيغة غير صالحة ({f_rec.get('digit_count', 0)} خانة)"
+                                )
+                                st.markdown(
+                                    f'<div style="background:rgba(15,23,42,0.75);border:1px solid rgba(245,158,11,0.38);'
+                                    f'border-radius:14px;padding:12px 16px;margin:8px 0 6px 0;">'
+                                    f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">'
+                                    f'<span style="color:#F8FAFC;font-weight:800;">#{orig_idx + 1} · {html.escape(f_rec["name"])}'
+                                    f' <span style="color:#94A3B8;font-weight:500;font-size:0.85rem;">({html.escape(f_rec.get("city") or "—")} · {html.escape(f_rec.get("source", ""))})</span></span>'
+                                    f'<span style="background:rgba(245,158,11,0.16);color:#FCD34D;border:1px solid rgba(245,158,11,0.4);padding:2px 10px;border-radius:999px;font-size:0.78rem;font-weight:700;">⚠️ {f_title_badge}</span>'
+                                    f'</div>'
+                                    f'<div style="color:#CBD5E1;font-size:0.83rem;margin-top:5px;font-family:monospace;">الرقم الحالي: <b>{html.escape(f_rec["phone"])}</b></div>'
+                                    f'</div>',
+                                    unsafe_allow_html=True,
+                                )
+                                if len(f_cands) >= 2:
+                                    act_cols = st.columns(min(len(f_cands) + 2, 5))
+                                    for c_k, cand_val in enumerate(f_cands[:3]):
+                                        fmt_c = _format_whatsapp_phone(cand_val)
+                                        with act_cols[c_k]:
+                                            if st.button(
+                                                f"✅ إبقاء #{c_k + 1}: {fmt_c}",
+                                                key=f"res_keep_{f_uid}_{c_k}",
+                                                type="primary" if c_k == 0 else "secondary",
+                                                width="stretch",
+                                            ):
+                                                _apply_cust_record_edit(f_rec, cand_val, sync_source=sync_source, is_ar=is_ar)
+                                                flash_toast(f"✅ تم الإبقاء على {fmt_c} وحذف الرقم الآخر", "success")
+                                                st.rerun()
+                                    if not f_rec.get("parent_uid") and len(f_cands) == 2:
+                                        with act_cols[min(len(f_cands), 3)]:
+                                            if st.button("🔀 فصل لرقمين", key=f"res_split_{f_uid}", width="stretch"):
+                                                _split_cust_record_into_two(f_rec, f_cands)
+                                                flash_toast("✅ تم فصل الرقمين إلى سجلين منفصلين", "success")
+                                                st.rerun()
+                                    with act_cols[min(len(f_cands) + 1, 4)]:
+                                        if st.button("🗑️ حذف السجل", key=f"res_del_{f_uid}", width="stretch"):
+                                            _delete_cust_record(f_rec, sync_source=sync_source)
+                                            flash_toast("🗑️ تم حذف السجل", "success")
+                                            st.rerun()
+
+                                man_c1, man_c2, man_c3 = st.columns([3, 1, 1])
+                                with man_c1:
+                                    man_val = st.text_input(
+                                        "تعديل الرقم يدوياً",
+                                        value=f_cands[0] if len(f_cands) == 1 else f_rec["phone"],
+                                        key=f"res_man_inp_{f_uid}",
+                                        label_visibility="collapsed",
+                                        placeholder="أدخل الرقم الصحيح مثال: 0557251000",
+                                    )
+                                with man_c2:
+                                    if st.button("💾 حفظ التعديل", key=f"res_man_save_{f_uid}", width="stretch"):
+                                        _apply_cust_record_edit(f_rec, man_val, sync_source=sync_source, is_ar=is_ar)
+                                        flash_toast(f"✅ تم تعديل الرقم إلى {_format_whatsapp_phone(man_val)}", "success")
+                                        st.rerun()
+                                if len(f_cands) < 2:
+                                    with man_c3:
+                                        if st.button("🗑️ حذف", key=f"res_man_del_{f_uid}", width="stretch"):
+                                            _delete_cust_record(f_rec, sync_source=sync_source)
+                                            flash_toast("🗑️ تم حذف السجل", "success")
+                                            st.rerun()
+                            if len(flagged_rows) > 12:
+                                st.info(f"💡 يتم عرض أول 12 سجل يحتاج مراجعة من أصل {len(flagged_rows)} — يمكنك معالجة البقية من الاستوديو أو الجدول أدناه.")
+
+                    # ── عرض النتائج كجدول تفاعلي حديث قابل للتعديل والحذف ─────────────
+                    table_pairs = flagged_rows if (only_flagged and flagged_rows) else list(enumerate(filtered))
                     display_rows = []
-                    for i, r in enumerate(filtered):
+                    table_recs = []
+                    for orig_i, r in table_pairs:
+                        st_lbl = (
+                            "✅ جاهز" if r.get('phone_status') == 'ok' else
+                            ("⚠️ رقمين" if r.get('phone_status') == 'multi' else "❌ غير صالح")
+                        )
+                        if not is_ar:
+                            st_lbl = (
+                                "✅ Ready" if r.get('phone_status') == 'ok' else
+                                ("⚠️ 2 Numbers" if r.get('phone_status') == 'multi' else "❌ Invalid")
+                            )
+                        table_recs.append(r)
                         display_rows.append({
-                            '#': i + 1,
+                            '🗑️ حذف': False,
+                            '#': orig_i + 1,
+                            'حالة الرقم': st_lbl,
                             'الاسم': r['name'],
                             '📱 رقم التليفون': r['phone'],
                             'المدينة': r['city'],
@@ -1795,7 +2960,70 @@ def render_whatsapp_page():
                         })
                     disp_df = pd.DataFrame(display_rows)
 
+                    # إظهار الجدول التفاعلي القابل للتعديل المباشر
+                    st.markdown("### 📊 جدول نتائج البحث الشامل")
+                    editor_ver = int(st.session_state.get("wa_cust_editor_ver", 0))
+                    editor_key = f"wa_cust_table_editor_{editor_ver}"
+                    table_cfg = build_auto_column_config(disp_df, {
+                        '🗑️ حذف': st.column_config.CheckboxColumn('🗑️ حذف', default=False),
+                        '#': st.column_config.NumberColumn('#'),
+                        'حالة الرقم': st.column_config.TextColumn('حالة الرقم'),
+                        'الاسم': st.column_config.TextColumn('الاسم'),
+                        '📱 رقم التليفون': st.column_config.TextColumn('📱 رقم التليفون'),
+                        'المدينة': st.column_config.TextColumn('المدينة'),
+                        'المهنة / النشاط': st.column_config.TextColumn('المهنة / النشاط'),
+                        'المصدر': st.column_config.TextColumn('المصدر'),
+                        'الشركة': st.column_config.TextColumn('الشركة'),
+                        'المسؤول': st.column_config.TextColumn('المسؤول'),
+                        'الجنسية': st.column_config.TextColumn('الجنسية'),
+                        'الراتب': st.column_config.TextColumn('الراتب'),
+                        'طبيعة العمل': st.column_config.TextColumn('طبيعة العمل'),
+                    })
+                    edited_df = st.data_editor(
+                        disp_df,
+                        width='content',
+                        hide_index=True,
+                        disabled=['#', 'حالة الرقم', 'المدينة', 'المهنة / النشاط', 'المصدر', 'الشركة', 'المسؤول', 'الجنسية', 'الراتب', 'طبيعة العمل'],
+                        column_config=table_cfg,
+                        key=editor_key,
+                    )
+
+                    def _collect_pending_table_changes():
+                        edits = []
+                        deletes = []
+                        for r_i in range(len(disp_df)):
+                            rec_obj = table_recs[r_i]
+                            if bool(edited_df.iloc[r_i]['🗑️ حذف']):
+                                deletes.append(rec_obj)
+                                continue
+                            new_p = str(edited_df.iloc[r_i]['📱 رقم التليفون'] or '').strip()
+                            old_p = str(disp_df.iloc[r_i]['📱 رقم التليفون'] or '').strip()
+                            new_n = str(edited_df.iloc[r_i]['الاسم'] or '').strip()
+                            old_n = str(disp_df.iloc[r_i]['الاسم'] or '').strip()
+                            if new_p != old_p or new_n != old_n:
+                                edits.append((rec_obj, new_p, new_n))
+                        return edits, deletes
+
+                    pending_edits, pending_deletes = _collect_pending_table_changes()
+                    if pending_edits or pending_deletes:
+                        if st.button(
+                            f"💾 {'تطبيق تعديلات وحذف الجدول' if is_ar else 'Apply Table Edits & Deletes'} ({len(pending_edits)} {'تعديل' if is_ar else 'edits'} · {len(pending_deletes)} {'حذف' if is_ar else 'deletes'})",
+                            type="primary",
+                            key="wa_apply_table_changes_btn",
+                            width="stretch",
+                        ):
+                            for rec_obj, new_p, new_n in pending_edits:
+                                _apply_cust_record_edit(rec_obj, new_p, new_name=new_n, sync_source=sync_source, is_ar=is_ar)
+                            for rec_obj in pending_deletes:
+                                _delete_cust_record(rec_obj, sync_source=sync_source)
+                            flash_toast(
+                                f"✅ تم حفظ {len(pending_edits)} تعديل وحذف {len(pending_deletes)} سجل",
+                                "success",
+                            )
+                            st.rerun()
+
                     options_list = []
+                    label_to_rec = {}
                     for r in filtered:
                         name = str(r.get('name', '') or '').strip()
                         phone = str(r.get('phone', '') or '').strip()
@@ -1803,29 +3031,9 @@ def render_whatsapp_page():
                             label = f"📱 {phone}"
                         else:
                             label = f"{name} | 📱 {phone}"
-                        if label not in options_list:
+                        if label not in label_to_rec:
                             options_list.append(label)
-
-                    # إظهار الجدول للمعاينة مع العنوان
-                    st.markdown("### 📊 جدول نتائج البحث الشامل")
-                    st.dataframe(
-                        disp_df,
-                        width='content',
-                        hide_index=True,
-                        column_config=build_auto_column_config(disp_df, {
-                            '#': st.column_config.NumberColumn('#'),
-                            'الاسم': st.column_config.TextColumn('الاسم'),
-                            '📱 رقم التليفون': st.column_config.TextColumn('📱 رقم التليفون'),
-                            'المدينة': st.column_config.TextColumn('المدينة'),
-                            'المهنة / النشاط': st.column_config.TextColumn('المهنة / النشاط'),
-                            'المصدر': st.column_config.TextColumn('المصدر'),
-                            'الشركة': st.column_config.TextColumn('الشركة'),
-                            'المسؤول': st.column_config.TextColumn('المسؤول'),
-                            'الجنسية': st.column_config.TextColumn('الجنسية'),
-                            'الراتب': st.column_config.TextColumn('الراتب'),
-                            'طبيعة العمل': st.column_config.TextColumn('طبيعة العمل'),
-                        })
-                    )
+                            label_to_rec[label] = r
 
                     st.markdown("**اختر السجلات للإضافة:**")
                     st.markdown(
@@ -1855,6 +3063,55 @@ def render_whatsapp_page():
                         format_func=lambda x: x
                     )
 
+                    def _build_emp_targets_from_records(recs_list):
+                        extracted = []
+                        seen_phones = set()
+                        multi_cnt = 0
+                        for rec_item in recs_list:
+                            try:
+                                if rec_item.get('_name_edited') and _is_meaningful_customer_label(rec_item.get('name', '')):
+                                    c_name = str(rec_item.get('name', '')).strip()
+                                else:
+                                    c_name = _resolve_emp_greeting_name(
+                                        company=rec_item.get('company', ''),
+                                        responsible=rec_item.get('responsible', ''),
+                                        name=rec_item.get('name', ''),
+                                        is_ar=is_ar,
+                                    )
+                                cands = rec_item.get('phone_candidates') or split_phone_numbers(rec_item.get('phone', ''))
+                                if len(cands) > 1:
+                                    multi_cnt += 1
+                                primary_raw = cands[0] if cands else str(rec_item.get('phone', '') or '')
+                                c_phone = _format_whatsapp_phone(primary_raw)
+                                c_digits = "".join(filter(str.isdigit, c_phone))
+                                if c_digits and len(c_digits) >= 8 and c_phone not in seen_phones:
+                                    seen_phones.add(c_phone)
+                                    t_obj = {
+                                        'name': c_name,
+                                        'company': str(rec_item.get('company', '') or '').strip(),
+                                        'responsible': str(rec_item.get('responsible', '') or '').strip(),
+                                        'phone': c_phone,
+                                        'is_sent': False,
+                                    }
+                                    if rec_item.get('_name_edited'):
+                                        t_obj['_name_edited'] = True
+                                    if len(cands) > 1:
+                                        t_obj['_alt_phones'] = [_format_whatsapp_phone(c) for c in cands[1:]]
+                                    extracted.append(t_obj)
+                            except Exception:
+                                pass
+                        return extracted, multi_cnt
+
+                    def _flush_pending_before_load():
+                        p_edits, p_deletes = _collect_pending_table_changes()
+                        if not p_edits and not p_deletes:
+                            return False
+                        for rec_obj, new_p, new_n in p_edits:
+                            _apply_cust_record_edit(rec_obj, new_p, new_name=new_n, sync_source=sync_source, is_ar=is_ar)
+                        for rec_obj in p_deletes:
+                            _delete_cust_record(rec_obj, sync_source=sync_source)
+                        return True
+
                     btn_col1, btn_col2 = st.columns(2)
                     with btn_col1:
                         if st.button(
@@ -1863,24 +3120,33 @@ def render_whatsapp_page():
                             key="btn_load_sys_selected",
                             use_container_width=True
                         ):
-                            extracted = []
-                            seen_phones = set()
+                            _had_table_changes = _flush_pending_before_load()
+                            _edit_map = {r_obj['uid']: (new_p, new_n) for r_obj, new_p, new_n in pending_edits}
+                            _del_uids = {r_obj['uid'] for r_obj in pending_deletes}
+                            chosen_recs = []
                             for opt in selected_sys:
-                                try:
+                                r_match = label_to_rec.get(opt)
+                                if r_match is not None:
+                                    if r_match['uid'] in _del_uids:
+                                        continue
+                                    if r_match['uid'] in _edit_map:
+                                        np, nn = _edit_map[r_match['uid']]
+                                        r_copy = dict(r_match)
+                                        info = inspect_phone_value(np)
+                                        r_copy['name'] = nn or r_copy['name']
+                                        r_copy['phone'] = info['display']
+                                        r_copy['phone_candidates'] = info['candidates']
+                                        chosen_recs.append(r_copy)
+                                    else:
+                                        chosen_recs.append(r_match)
+                                else:
+                                    # Fallback if label didn't match map
                                     if '|' in opt:
                                         parts = opt.split('|', 1)
-                                        raw_name = parts[0].strip()
-                                        raw_phone = parts[1].replace('📱', '').strip()
+                                        chosen_recs.append({'name': parts[0].strip(), 'phone': parts[1].replace('📱', '').strip()})
                                     else:
-                                        raw_name = 'عميل'
-                                        raw_phone = opt.replace('📱', '').strip()
-                                    c_phone = _format_whatsapp_phone(raw_phone)
-                                    c_digits = "".join(filter(str.isdigit, c_phone))
-                                    if c_digits and len(c_digits) >= 8 and c_phone not in seen_phones:
-                                        seen_phones.add(c_phone)
-                                        extracted.append({'name': raw_name or 'عميل', 'phone': c_phone, 'is_sent': False})
-                                except Exception:
-                                    pass
+                                        chosen_recs.append({'name': 'عميل', 'phone': opt.replace('📱', '').strip()})
+                            extracted, _m_warn = _build_emp_targets_from_records(chosen_recs)
                             st.session_state.wa_emp_targets = extracted
                             try:
                                 track_current_action(
@@ -1893,7 +3159,10 @@ def render_whatsapp_page():
                                 )
                             except Exception:
                                 pass
-                            st.toast(f"✅ تم اعتماد {len(extracted)} عميل")
+                            if _m_warn:
+                                st.toast(f"✅ تم اعتماد {len(extracted)} عميل (⚠️ {_m_warn} سجل برقمين — يمكنك التبديل من قائمة العملاء)")
+                            else:
+                                st.toast(f"✅ تم اعتماد {len(extracted)} عميل")
                             st.rerun()
                     with btn_col2:
                         if st.button(
@@ -1901,14 +3170,24 @@ def render_whatsapp_page():
                             key="btn_load_sys_all_filtered",
                             use_container_width=True
                         ):
-                            extracted = []
-                            seen_phones = set()
+                            _flush_pending_before_load()
+                            _edit_map = {r_obj['uid']: (new_p, new_n) for r_obj, new_p, new_n in pending_edits}
+                            _del_uids = {r_obj['uid'] for r_obj in pending_deletes}
+                            clean_filtered = []
                             for r in filtered:
-                                c_phone = _format_whatsapp_phone(r.get('phone', ''))
-                                c_digits = "".join(filter(str.isdigit, c_phone))
-                                if c_digits and len(c_digits) >= 8 and c_phone not in seen_phones:
-                                    seen_phones.add(c_phone)
-                                    extracted.append({'name': str(r.get('name', '') or '').strip() or 'عميل', 'phone': c_phone, 'is_sent': False})
+                                if r['uid'] in _del_uids:
+                                    continue
+                                if r['uid'] in _edit_map:
+                                    np, nn = _edit_map[r['uid']]
+                                    r_copy = dict(r)
+                                    info = inspect_phone_value(np)
+                                    r_copy['name'] = nn or r_copy['name']
+                                    r_copy['phone'] = info['display']
+                                    r_copy['phone_candidates'] = info['candidates']
+                                    clean_filtered.append(r_copy)
+                                else:
+                                    clean_filtered.append(r)
+                            extracted, _m_warn = _build_emp_targets_from_records(clean_filtered)
                             st.session_state.wa_emp_targets = extracted
                             try:
                                 track_current_action(
@@ -1921,14 +3200,18 @@ def render_whatsapp_page():
                                 )
                             except Exception:
                                 pass
-                            st.toast(f"✅ تم اعتماد كافة {len(extracted)} نتيجة بحث")
+                            if _m_warn:
+                                st.toast(f"✅ تم اعتماد {len(extracted)} عميل (⚠️ {_m_warn} سجل برقمين — يمكنك التبديل من قائمة العملاء)")
+                            else:
+                                st.toast(f"✅ تم اعتماد كافة {len(extracted)} نتيجة بحث")
                             st.rerun()
 
         else: # Manual input
             raw_txt = st.text_area(lbl['paste_numbers'], placeholder="05XXXXXXXX\n05YYYYYYYY...", height=120, key="wa_emp_manual_raw")
             if st.button("📥 " + ("اعتماد الأرقام" if is_ar else "Load Numbers"), key="btn_load_manual_emp"):
                 m_list, _, _ = validate_numbers(raw_txt)
-                extracted = [{'name': 'عميل', 'phone': p, 'is_sent': False} for p in m_list]
+                _def_cli_name = "عميلنا العزيز" if is_ar else "Valued Customer"
+                extracted = [{'name': _def_cli_name, 'phone': p, 'is_sent': False} for p in m_list]
                 st.session_state.wa_emp_targets = extracted
                 try:
                     track_current_action(
@@ -1980,13 +3263,23 @@ def render_whatsapp_page():
 
             with st.expander("👁️ " + ("عرض وتعديل قائمة العملاء المستخرجين" if is_ar else "View & Edit Target List"), expanded=False):
                 for idx_t, trg in enumerate(targets):
-                    trg['phone'] = _format_whatsapp_phone(trg.get('phone', ''))
-                    col_t1, col_t2, col_t3 = st.columns([3, 2, 1])
+                    if not trg.get('_alt_phones') and len(split_phone_numbers(trg.get('phone', ''))) <= 1:
+                        trg['phone'] = _format_whatsapp_phone(trg.get('phone', ''))
+                    col_t1, col_t2, col_t_edit, col_t3 = st.columns([2.6, 2, 0.7, 0.7])
                     with col_t1:
                         status_mark = "✅ تم الإرسال" if trg.get('is_sent') else "⏳ بانتظار الإرسال"
-                        st.write(f"**{trg['name']}** ({status_mark})")
+                        alt_badge = " · ⚠️ رقمين" if trg.get('_alt_phones') else ""
+                        st.write(f"**{trg['name']}** ({status_mark}{alt_badge})")
                     with col_t2:
                         st.code(trg['phone'], language=None)
+                    with col_t_edit:
+                        if st.button("✏️", key=f"edit_emp_trg_{idx_t}", help="تعديل أو اختيار رقم" if is_ar else "Edit or pick phone"):
+                            st.session_state["_wa_target_edit_ctx"] = {
+                                "list_key": "wa_emp_targets",
+                                "idx": idx_t,
+                                "is_ar": is_ar,
+                            }
+                            _wa_target_edit_dialog()
                     with col_t3:
                         if st.button("❌", key=f"del_emp_trg_{idx_t}", help="حذف من القائمة"):
                             st.session_state.wa_emp_targets.pop(idx_t)
@@ -2012,7 +3305,9 @@ def render_whatsapp_page():
 
             # 👀 معاينة حية كما ستظهر في واتساب: رسالة واحدة (المتن + التوقيع)
             try:
-                _pv = emp_message.replace("{Name}", "مثال").replace("{name}", "مثال").replace("{الاسم}", "مثال")
+                _pv_target = next((t for t in targets if not t.get('is_sent', False)), targets[0] if targets else {})
+                _pv_name = _resolve_target_send_name(_pv_target, is_ar=is_ar)
+                _pv = emp_message.replace("{Name}", _pv_name).replace("{name}", _pv_name).replace("{الاسم}", _pv_name)
                 _pv = _pv.replace("\u202A", "").replace("\u202C", "").replace("\u2066", "").replace("\u2069", "")
                 _m = re.search(
                     r'\n*((?:مع خالص التحية والتقدير|مع جزيل الشكر والتقدير|مع أطيب التحيات|مع فائق الاحترام|مع فائق الاحترام والتقدير|مع الفائق الاحترام والتقدير|مع خالص التقدير والاحترام|شاكرين ومقدرين|دمتم بخير)[،,]?\nأبو فهد\nHR)\s*$',
@@ -2324,7 +3619,7 @@ def render_whatsapp_page():
                             for cl in st.session_state.get('wa_emp_targets', []):
                                 if cl.get('is_sent', False):
                                     continue
-                                cl_name = str(cl.get('name', 'عميل') or 'عميل').strip()
+                                cl_name = _resolve_target_send_name(cl, is_ar=is_ar)
                                 cl_phone = str(cl.get('phone', '') or '').strip()
                                 if not cl_phone:
                                     continue
@@ -2398,7 +3693,7 @@ def render_whatsapp_page():
                     st.rerun()
                 else:
                     current_client = targets_to_send[curr_idx]
-                    c_name = current_client.get('name', 'عميل')
+                    c_name = _resolve_target_send_name(current_client, is_ar=is_ar)
                     c_phone = current_client.get('phone', '')
                     saved_attachments = st.session_state.get('wa_emp_saved_attachments', [])
 
@@ -2648,6 +3943,8 @@ def render_whatsapp_page():
         with c2:
             if st.button(lbl['start_engine'], type="primary", width='stretch'):
                 with st.spinner(lbl['starting']):
+                    for _qk in ("_wa_qr_poll_cache", "_wa_just_connected_toast", "_wa_verify_tracked_token"):
+                        st.session_state.pop(_qk, None)
                     # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
                     st.session_state.wa_service = ensure_wa_service()
                     if hasattr(st.session_state.wa_service, 'close'):
@@ -2674,6 +3971,8 @@ def render_whatsapp_page():
             help_msg = "سيتم مسح بيانات تسجيل الدخول بالكامل. ستحتاج لمسح الباركود مرة أخرى." if is_ar else "This will clear all login data. You will need to scan the QR code again."
             if st.button(lbl['full_reset'], width='stretch', help=help_msg):
                 with st.spinner(lbl['resetting']):
+                    for _qk in ("_wa_qr_poll_cache", "_wa_just_connected_toast", "_wa_verify_tracked_token"):
+                        st.session_state.pop(_qk, None)
                     # خدمة المستخدم الحالي (تُنشأ ببروفايله الخاص عند الحاجة)
                     st.session_state.wa_service = ensure_wa_service()
                     if hasattr(st.session_state.wa_service, 'close'):
@@ -2700,58 +3999,14 @@ def render_whatsapp_page():
                     else:
                         st.error(f"❌ {msg}")
 
-    # 2. QR CODE SECTION
-    if (status in ["Awaiting Login", "Loading..."]) and st.session_state.wa_service and st.session_state.wa_service.driver:
-        scan_title = lbl.get('wa_scan_msg', "امسح الكود باستخدام الواتساب في جوالك" if is_ar else "Scan with WhatsApp on your phone")
-        st.markdown(f'<div style="text-align:center; padding:10px 0;"><h4 style="color:#00FF88;">📱 {scan_title}</h4></div>', unsafe_allow_html=True)
-        qr_b64 = st.session_state.wa_service.get_qr_hd()
-        if qr_b64:
-            src = qr_b64 if qr_b64.startswith("data:") else f"data:image/png;base64,{qr_b64}"
-            st.markdown(f'<div style="background: #FFFFFF; padding: 25px; border-radius: 20px; max-width: 420px; margin: 15px auto; text-align: center; box-shadow: 0 0 40px rgba(0,255,136,0.3); border: 2px solid #00FF88;"><img src="{src}" style="width: 350px; height: 350px; image-rendering: pixelated; image-rendering: crisp-edges;" /></div>', unsafe_allow_html=True)
-        else:
-            st.warning("⏳ " + ("جاري تحضير رمز الباركود من واتساب..." if is_ar else "Preparing QR code from WhatsApp..."))
-            diag_b64 = st.session_state.wa_service.get_diagnostic_screenshot()
-            if diag_b64:
-                d_src = diag_b64 if diag_b64.startswith("data:") else f"data:image/png;base64,{diag_b64}"
-                with st.expander("📸 " + ("لقطة شاشة تشخيصية من المتصفح" if is_ar else "Diagnostic Browser Screenshot"), expanded=True):
-                    st.image(d_src, caption="Browser Screen State", use_container_width=True)
-        
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button(lbl['refresh_qr'], width='stretch', key="refresh_qr_main"):
-                try:
-                    track_current_action(
-                        "whatsapp_refresh_qr",
-                        summary_ar="تحديث رمز QR للواتساب (ماركتنج)",
-                        summary_en="Refreshed WhatsApp QR code (marketing)",
-                        target="رمز QR",
-                        details={"mode": "marketing"},
-                        page_override="whatsapp_marketing",
-                    )
-                except Exception:
-                    pass
-                st.rerun()
-        with b2:
-            if st.button(lbl['verify'], width='stretch', type="primary", key="verify_qr_main"):
-                with st.spinner(lbl['verifying']):
-                    connected = st.session_state.wa_service.wait_for_connection(timeout=30)
-                try:
-                    track_current_action(
-                        "whatsapp_verify",
-                        summary_ar=f"التحقق من اتصال الواتساب: {'متصل ✅' if connected else 'غير متصل ❌'}",
-                        summary_en=f"Verified WhatsApp connection: {'connected' if connected else 'not connected'}",
-                        target="اتصال الواتساب",
-                        details={"connected": bool(connected), "mode": "marketing"},
-                        page_override="whatsapp_marketing",
-                    )
-                except Exception:
-                    pass
-                if connected:
-                    st.toast(lbl['connected_ok'])
-                    st.balloons()
-                else:
-                    st.error(lbl['not_connected'])
-                st.rerun()
+    # 2. QR CODE SECTION (Desktop PC only — automatic verification on link)
+    if (not is_mobile_app) and (status in ["Awaiting Login", "Loading..."]) and st.session_state.wa_service and st.session_state.wa_service.driver:
+        _wa_qr_auto_connect_fragment_mkt(is_ar, lbl)
+
+    if status == "Connected" and st.session_state.pop("_wa_just_connected_toast", False):
+        _pending_toast = pop_flash_toast()
+        if _pending_toast:
+            st.toast(_pending_toast[0])
 
     # 3. INPUT + BROADCAST
     if status == "Connected" or st.session_state.get('wa_running', False):
@@ -2817,13 +4072,20 @@ def render_whatsapp_page():
                             with st.container(height=350):
                                 for i, trg in enumerate(st.session_state.wa_review_targets):
                                     if trg['is_sent']: continue
-                                    r_c1, r_c2 = st.columns([4, 1])
+                                    r_c1, r_c_edit, r_c2 = st.columns([3.6, 0.7, 0.7])
                                     # Use simplified display for sidebar
                                     if r_c1.checkbox(f"{trg['name']} ({trg['phone'][-4:]})", value=False, key=f"trg_pending_{i}_{trg['phone']}"):
                                         st.session_state.wa_review_targets[i]['is_sent'] = True
                                         st.session_state.wa_history.add(trg['phone'])
                                         save_wa_history(st.session_state.wa_history)
                                         st.rerun()
+                                    if r_c_edit.button("✏️", key=f"trg_edit_p_{i}_{trg['phone']}", help="تعديل أو حذف الرقم" if is_ar else "Edit or delete phone"):
+                                        st.session_state["_wa_target_edit_ctx"] = {
+                                            "list_key": "wa_review_targets",
+                                            "idx": i,
+                                            "is_ar": is_ar,
+                                        }
+                                        _wa_target_edit_dialog()
                                     if r_c2.button("🗑️", key=f"trg_del_p_{i}_{trg['phone']}"):
                                         to_delete.append(i)
                             
@@ -3150,13 +4412,17 @@ def render_whatsapp_page():
                                 st.warning(t("no_results", lang))
                                 st.session_state.wa_worker_search_res = pd.DataFrame()
                             else:
-                                # 🗑️ حذف المكرر برقم الإقامة — الاحتفاظ بالأحدث بتاريخ التسجيل
+                                # 🗑️ حذف المكرر برقم الإقامة ثم برقم الجوال — الاحتفاظ بالأحدث بتاريخ التسجيل
                                 _iq_col = None
                                 _ts_col = None
                                 try:
                                     res, iqama_removed, _iq_col, _ts_col = _dedup_workers_by_iqama_keep_newest(res)
                                 except Exception:
                                     iqama_removed = 0
+                                try:
+                                    res, phone_removed = _dedup_workers_by_phone_keep_newest(res, _ts_col)
+                                except Exception:
+                                    phone_removed = 0
                                 # 📅 ترتيب دائم: الأحدث بتاريخ التسجيل أولاً
                                 try:
                                     res = _sort_df_by_registration_newest(res, _ts_col)
@@ -3169,8 +4435,10 @@ def render_whatsapp_page():
                                 )
                                 if True:
                                     st.caption(
-                                        f"🗑️ {'المكرر المحذوف برقم الإقامة' if is_ar else 'Duplicates removed by Iqama'}: {iqama_removed}"
-                                        + (f" {'(تم الاحتفاظ بالأحدث بتاريخ التسجيل)' if is_ar else '(kept newest by registration date)'}" if iqama_removed > 0 else "")
+                                        f"🗑️ {'المكرر المحذوف' if is_ar else 'Duplicates removed'} — "
+                                        f"{'الإقامة' if is_ar else 'Iqama'}: {iqama_removed} · "
+                                        f"{'الجوال' if is_ar else 'Phone'}: {phone_removed}"
+                                        + (f" {'(تم الاحتفاظ بالأحدث بتاريخ التسجيل)' if is_ar else '(kept newest by registration date)'}" if (iqama_removed + phone_removed) > 0 else "")
                                     )
 
                                 cols = list(res.columns)
@@ -3261,7 +4529,7 @@ def render_whatsapp_page():
                                     options_list.append(opt)
                                     option_map[opt] = i
 
-                                st.markdown("### 📊 " + ("جدول نتائج البحث" if is_ar else "Search Results") + f"  —  🗑️ {'المحذوف' if is_ar else 'Removed'}: {iqama_removed}")
+                                st.markdown("### 📊 " + ("جدول نتائج البحث" if is_ar else "Search Results") + f"  —  🗑️ {'المحذوف' if is_ar else 'Removed'}: {iqama_removed + phone_removed}")
                                 try:
                                     _disp_df = pd.DataFrame(display_rows)
 

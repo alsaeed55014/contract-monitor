@@ -7,6 +7,7 @@ import random
 import subprocess
 import re
 import json
+import hashlib
 import logging
 from datetime import datetime, date, timedelta
 
@@ -220,7 +221,7 @@ def obfuscate_message(text: str) -> str:
 
 
 class WhatsAppService:
-    _wa_engine_ver = 202607
+    _wa_engine_ver = 202608
 
     def __init__(self, session_id="wa_pasha_stable"):
         # 2026 Persistent Session: support BOTH folders (visible & hidden)
@@ -1064,10 +1065,161 @@ class WhatsAppService:
                 time.sleep(1.0)
         except Exception: pass
 
+    def _enhance_qr_data_url(self, data_url: str):
+        """Convert a raw canvas dataURL into an autocontrasted crisp QR PNG (base64)."""
+        if not data_url or "," not in data_url or len(data_url) <= 100:
+            return None
+        try:
+            from PIL import Image, ImageOps
+            _header, b64data = data_url.split(",", 1)
+            raw_bytes = base64.b64decode(b64data)
+            img = Image.open(io.BytesIO(raw_bytes))
+            img = img.convert("L")  # Greyscale
+            lo, hi = img.getextrema()
+            if lo == hi:
+                # Blank / unpainted canvas
+                return None
+            img = ImageOps.autocontrast(img, cutoff=2)
+            new_size = (img.width * 4, img.height * 4)
+            img_big = img.resize(new_size, Image.NEAREST)
+            border = 30
+            final = Image.new("RGB", (img_big.width + border * 2, img_big.height + border * 2), "white")
+            final.paste(img_big, (border, border))
+            buf = io.BytesIO()
+            final.save(buf, format="PNG", optimize=True)
+            buf.seek(0)
+            return base64.b64encode(buf.read()).decode()
+        except Exception:
+            return None
+
+    def get_qr_poll_state(self, cached_ref: str = "", cached_raw_hash: str = "") -> dict:
+        """Fast single-round-trip poll for QR display and automatic post-scan login detection.
+
+        Returns a dict with ``qr_state`` in:
+        - 'connected': WhatsApp Web main workspace is ready
+        - 'qr': QR canvas is visible (includes 'ref', 'raw_hash', 'b64', 'unchanged')
+        - 'qr_fallback': QR canvas exists but needs element screenshot fallback
+        - 'reloading': Expired QR reload button was auto-clicked
+        - 'linking': Post-scan sync/progress screen is active
+        - 'preparing': QR container exists but canvas not painted yet
+        - 'loading': Initial WhatsApp Web boot before QR or chats appear
+        - 'disconnected': Driver closed or crashed
+        """
+        if not self.driver:
+            return {"qr_state": "disconnected"}
+        try:
+            _ = self.driver.window_handles
+        except Exception:
+            self.driver = None
+            return {"qr_state": "disconnected"}
+
+        try:
+            res = self.driver.execute_script(
+                """
+                const cachedRef = arguments[0] || '';
+                const connected = Boolean(
+                    document.querySelector('#side') ||
+                    document.querySelector('div#main') ||
+                    document.querySelector('div[contenteditable="true"]') ||
+                    document.querySelector('div[data-tab="3"]')
+                );
+                if (connected) {
+                    return { qr_state: 'connected' };
+                }
+
+                // Auto-click expired QR reload button if visible
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r && r.width > 0 && r.height > 0;
+                };
+                let reloadBtn = null;
+                const directReload = document.querySelectorAll('div[data-ref] button, span[data-icon="refresh"]');
+                for (const el of directReload) {
+                    if (isVis(el)) {
+                        reloadBtn = (el.tagName === 'SPAN' && el.closest('button')) ? el.closest('button') : el;
+                        break;
+                    }
+                }
+                if (!reloadBtn) {
+                    const buttons = document.querySelectorAll('button');
+                    for (const btn of buttons) {
+                        if (!isVis(btn)) continue;
+                        const txt = (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
+                        if (txt.includes('reload') || txt.includes('إعادة') || txt.includes('انقر لإعادة')) {
+                            reloadBtn = btn;
+                            break;
+                        }
+                    }
+                }
+                if (reloadBtn) {
+                    try { reloadBtn.click(); } catch (e) {}
+                    return { qr_state: 'reloading' };
+                }
+
+                const refEl = document.querySelector('div[data-ref]');
+                const refVal = refEl ? (refEl.getAttribute('data-ref') || '') : '';
+                const qrContainer = refEl || document.querySelector('div[data-testid="qrcode"], [aria-label*="QR"], [aria-label*="Scan"]');
+                const canvas = (qrContainer && qrContainer.querySelector('canvas')) || document.querySelector('canvas');
+                if (canvas && canvas.width > 40 && canvas.height > 40) {
+                    if (refVal && cachedRef && refVal === cachedRef) {
+                        return { qr_state: 'qr', ref: refVal, unchanged: true };
+                    }
+                    try {
+                        const dataUrl = canvas.toDataURL('image/png');
+                        if (dataUrl && dataUrl.length > 100) {
+                            return { qr_state: 'qr', ref: refVal, data_url: dataUrl, unchanged: false };
+                        }
+                    } catch (e) {}
+                    return { qr_state: 'qr_fallback', ref: refVal };
+                }
+
+                const hasProgress = Boolean(document.querySelector('progress, [role="progressbar"]'));
+                const bodyTxt = ((document.body && (document.body.innerText || '')) || '').toLowerCase();
+                const linkingKeywords = [
+                    'loading your chats', 'logging in', 'organizing', 'syncing',
+                    'جاري تحميل', 'تسجيل الدخول', 'مزامنة', 'جاري الربط'
+                ];
+                if (hasProgress || linkingKeywords.some((k) => bodyTxt.includes(k))) {
+                    return { qr_state: 'linking' };
+                }
+
+                if (qrContainer) {
+                    return { qr_state: 'preparing' };
+                }
+                return { qr_state: 'loading' };
+                """,
+                cached_ref or "",
+            )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(k in msg for k in self._DEAD_SESSION_MARKERS):
+                self.driver = None
+                return {"qr_state": "disconnected"}
+            return {"qr_state": "loading"}
+
+        if not isinstance(res, dict):
+            return {"qr_state": "loading"}
+
+        state = res.get("qr_state", "loading")
+        if state == "qr":
+            ref_val = res.get("ref", "") or ""
+            if res.get("unchanged"):
+                return {"qr_state": "qr", "ref": ref_val, "raw_hash": cached_raw_hash, "unchanged": True}
+            data_url = res.get("data_url", "") or ""
+            raw_hash = hashlib.sha1(data_url.encode("utf-8", "ignore")).hexdigest()
+            if cached_raw_hash and raw_hash == cached_raw_hash:
+                return {"qr_state": "qr", "ref": ref_val, "raw_hash": raw_hash, "unchanged": True}
+            b64 = self._enhance_qr_data_url(data_url)
+            if not b64:
+                return {"qr_state": "preparing"}
+            return {"qr_state": "qr", "ref": ref_val, "raw_hash": raw_hash, "b64": b64, "unchanged": False}
+
+        return {"qr_state": state, "ref": res.get("ref", "") or ""}
+
     def get_qr_hd(self):
         if not self.driver: return None
         from selenium.webdriver.common.by import By
-        from PIL import Image, ImageOps
 
         # Check & auto-click QR reload button if expired
         self._auto_click_qr_reload()
@@ -1087,23 +1239,9 @@ class WhatsAppService:
                     return null;
                     """
                 )
-                if data_url and len(data_url) > 100:
-                    header, b64data = data_url.split(",", 1)
-                    raw_bytes = base64.b64decode(b64data)
-                    img = Image.open(io.BytesIO(raw_bytes))
-                    
-                    img = img.convert("L") # Greyscale
-                    img = ImageOps.autocontrast(img, cutoff=2)
-                    
-                    new_size = (img.width * 4, img.height * 4)
-                    img_big = img.resize(new_size, Image.NEAREST)
-                    border = 30
-                    final = Image.new("RGB", (img_big.width + border*2, img_big.height + border*2), "white")
-                    final.paste(img_big, (border, border))
-                    buf = io.BytesIO()
-                    final.save(buf, format="PNG", optimize=True)
-                    buf.seek(0)
-                    return base64.b64encode(buf.read()).decode()
+                enhanced = self._enhance_qr_data_url(data_url)
+                if enhanced:
+                    return enhanced
             except Exception: pass
             
             # --- Method 2: Element Screenshot ---
