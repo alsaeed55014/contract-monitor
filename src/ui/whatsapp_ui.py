@@ -17,6 +17,21 @@ from src.utils.phone_utils import (
 from src.utils.data_utils import build_auto_column_config
 from src.core.i18n import t
 from src.config import WA_HISTORY_FILE, WA_TEMPLATES_FILE
+from src.services.message_variation import (
+    DEFAULT_EMP_MESSAGE,
+    DEFAULT_EMP_SIGNATURE_BLOCK,
+    EMP_SIG_RE,
+    GENERIC_CUSTOMER_LABELS as _GENERIC_CUSTOMER_NAMES,
+    OLD_DEFAULT_EMP_MESSAGE,
+    classify_employer_target,
+    compose_employer_message,
+    employer_body_hash,
+    format_employer_greeting_line,
+    is_meaningful_customer_label as _is_meaningful_customer_label,
+    looks_like_company_name,
+    resolve_employer_display_name as _resolve_emp_greeting_name,
+)
+import hashlib
 import random
 
 
@@ -24,58 +39,20 @@ _CUSTOMER_REQUESTS_SHEET_URL = (
     "https://docs.google.com/spreadsheets/d/1ZlLGXqbFSnKrr2J-PRnxRhxykwrNOgOE6Mb34Zei_FU/edit"
 )
 
-_GENERIC_CUSTOMER_NAMES = {
-    "", "-", "--", "---", "—", ".", "..", "...",
-    "nan", "none", "null", "n/a", "na",
-    "عميل", "العميل", "غير محدد", "غير محددة", "غير معروف",
-    "لا يوجد", "لايوجد", "بدون", "مجهول",
-    "client", "customer", "unknown", "unspecified",
-}
 
-
-def _is_meaningful_customer_label(val) -> bool:
-    """True when a company/responsible/client label has a real non-generic value."""
-    s = str(val or "").strip()
-    if not s:
-        return False
-    if s.lower() in _GENERIC_CUSTOMER_NAMES:
-        return False
-    if not re.sub(r'[\s\-_.,،؛:/\\|]+', '', s):
-        return False
-    return True
-
-
-def _resolve_emp_greeting_name(
-    company: str = "",
-    responsible: str = "",
-    name: str = "",
-    is_ar: bool = True,
-) -> str:
-    """Resolve WhatsApp for Employers greeting name:
-    1) Company / establishment name if present
-    2) Otherwise responsible person's name if present
-    3) Otherwise fallback 'عميلنا العزيز' (or 'Valued Customer' in EN)
-    """
-    for candidate in (company, responsible, name):
-        val = str(candidate or "").strip()
-        if _is_meaningful_customer_label(val):
-            return val
+def _resolve_target_send_name(target: dict, is_ar: bool = True) -> str:
+    """Final short display name for WhatsApp for Employers targets."""
+    kind, label = classify_employer_target(target, is_ar=is_ar)
+    if kind in ("company", "responsible") and label:
+        return label
     return "عميلنا العزيز" if is_ar else "Valued Customer"
 
 
-def _resolve_target_send_name(target: dict, is_ar: bool = True) -> str:
-    """Final greeting name resolution right before sending an Employers message."""
-    if not isinstance(target, dict):
-        return "عميلنا العزيز" if is_ar else "Valued Customer"
-    raw_name = str(target.get("name", "") or "").strip()
-    if target.get("_name_edited") and _is_meaningful_customer_label(raw_name):
-        return raw_name
-    return _resolve_emp_greeting_name(
-        company=target.get("company", ""),
-        responsible=target.get("responsible", ""),
-        name=raw_name,
-        is_ar=is_ar,
-    )
+def _wa_preview_html(msg_text: str) -> str:
+    """Render WhatsApp single-asterisk *bold* safely inside the HTML preview bubble."""
+    escaped = html.escape(str(msg_text or ""))
+    escaped = re.sub(r'\*([^\n*]+?)\*', r'<strong>\1</strong>', escaped)
+    return "<br>".join(escaped.split("\n"))
 
 
 def _bump_cust_phone_editor_state() -> None:
@@ -2570,7 +2547,7 @@ def render_whatsapp_page():
                                     if kw.lower() in str(c).lower():
                                         return c
                             return None
-                        company_c = _find_col(["شركة", "شركه", "مؤسسة", "مؤسسه", "مؤسس", "company", "establishment", "منشأة", "منشاة"])
+                        company_c = _find_col(["شركة", "شركه", "مؤسسة", "مؤسسه", "مؤسس", "company", "establishment", "منشأة", "منشاة", "كوفي", "مقهى", "كافيه", "مطعم"])
                         responsible_c = _find_col(["مسؤول", "مسئول", "responsible", "manager", "مدير"])
                         name_c  = _find_col(["شركة", "شركه", "مؤسسة", "مؤسسه", "مؤسس", "company", "اسم", "name", "عميل"])
                         phone_c = _find_col(["جوال", "موبايل", "تليفون", "هاتف", "phone", "mobile"])
@@ -3145,7 +3122,7 @@ def render_whatsapp_page():
                                         parts = opt.split('|', 1)
                                         chosen_recs.append({'name': parts[0].strip(), 'phone': parts[1].replace('📱', '').strip()})
                                     else:
-                                        chosen_recs.append({'name': 'عميل', 'phone': opt.replace('📱', '').strip()})
+                                        chosen_recs.append({'name': 'عميلنا العزيز' if is_ar else 'Valued Customer', 'phone': opt.replace('📱', '').strip()})
                             extracted, _m_warn = _build_emp_targets_from_records(chosen_recs)
                             st.session_state.wa_emp_targets = extracted
                             try:
@@ -3292,35 +3269,66 @@ def render_whatsapp_page():
             # 📝 Message Composition
             st.markdown("---")
             st.markdown(f"#### 📝 {'نص الرسالة' if is_ar else 'Message Content'}")
-            st.caption("💡 يمكنك استخدام `{Name}` أو `{الاسم}` لإدراج اسم العميل تلقائياً، والـ Spintax مثل `{مرحباً|أهلاً|السلام عليكم}` لتنويع الرسائل وتجنب الحظر.")
-            
-            default_emp_msg = "مرحباً {Name}،\n\nنأمل أن تكونوا بخير.\nيسعدنا خدمتكم في توفير أفضل الكوادر المهنية والعمالة المناسبة لمتطلباتكم بأسرع وقت.\n\nللتواصل والاستفسار يرجى الرد على هذه الرسالة.\n\nمع خالص التحية والتقدير،\nأبو فهد\nHR"
+            st.caption(
+                "💡 قواعد الترحيب التلقائية: **شركة/مؤسسة** ← «عميلنا العزيز + اسم الشركة» | **اسم مسؤول/ة فقط** ← «مرحباً أستاذ/ة {الاسم}» | **بدون اسم** ← «عميلنا العزيز» فقط — وتتنوع الصياغة تلقائياً بنفس المعنى مع كل عميل لمنع الحظر."
+                if is_ar else
+                "💡 Dynamic greeting rules: Company -> Valued Client + Company | Contact -> Hello Mr./Ms. {Name} | Neither -> Valued Customer — body automatically varies per recipient."
+            )
+
+            default_emp_msg = DEFAULT_EMP_MESSAGE
+            _saved_emp_msg = st.session_state.get("wa_emp_last_msg")
+            if _saved_emp_msg is None or str(_saved_emp_msg).strip() == OLD_DEFAULT_EMP_MESSAGE.strip():
+                st.session_state.wa_emp_last_msg = default_emp_msg
+                st.session_state.wa_emp_msg_input = default_emp_msg
+
+            _ctrl_c1, _ctrl_c2, _ctrl_c3 = st.columns([2.4, 1.0, 1.0])
+            with _ctrl_c1:
+                auto_vary_emp = st.checkbox(
+                    "🛡️ تنويع صياغة الرسالة تلقائياً بنفس المعنى مع كل عميل (ضد حظر واتساب)" if is_ar else "🛡️ Auto-vary phrasing per recipient (Anti-Ban)",
+                    value=True,
+                    key="wa_emp_auto_vary_chk",
+                )
+            with _ctrl_c2:
+                if st.button("🎲 " + ("معاينة صياغة بديلة" if is_ar else "Next Variant"), key="wa_emp_preview_next_btn", width="stretch"):
+                    st.session_state.wa_emp_preview_idx = int(st.session_state.get("wa_emp_preview_idx", 0)) + 1
+            with _ctrl_c3:
+                if st.button("🔄 " + ("استعادة الافتراضي" if is_ar else "Reset Default"), key="wa_emp_reset_default_btn", width="stretch"):
+                    st.session_state.wa_emp_last_msg = default_emp_msg
+                    st.session_state.wa_emp_msg_input = default_emp_msg
+                    st.session_state.wa_emp_preview_idx = 0
+                    st.rerun()
+
             emp_message = st.text_area(
                 "الرسالة" if is_ar else "Message",
                 value=st.session_state.get('wa_emp_last_msg', default_emp_msg),
-                height=160,
+                height=260,
                 key="wa_emp_msg_input"
             )
             st.session_state.wa_emp_last_msg = emp_message
 
-            # 👀 معاينة حية كما ستظهر في واتساب: رسالة واحدة (المتن + التوقيع)
+            # 👀 معاينة حية كما ستظهر في واتساب: رسالة واحدة (الترحيب حسب نوع العميل + صياغة متنوعة + التوقيع)
             try:
                 _pv_target = next((t for t in targets if not t.get('is_sent', False)), targets[0] if targets else {})
-                _pv_name = _resolve_target_send_name(_pv_target, is_ar=is_ar)
-                _pv = emp_message.replace("{Name}", _pv_name).replace("{name}", _pv_name).replace("{الاسم}", _pv_name)
-                _pv = _pv.replace("\u202A", "").replace("\u202C", "").replace("\u2066", "").replace("\u2069", "")
-                _m = re.search(
-                    r'\n*((?:مع خالص التحية والتقدير|مع جزيل الشكر والتقدير|مع أطيب التحيات|مع فائق الاحترام|مع فائق الاحترام والتقدير|مع الفائق الاحترام والتقدير|مع خالص التقدير والاحترام|شاكرين ومقدرين|دمتم بخير)[،,]?\nأبو فهد\nHR)\s*$',
-                    _pv,
+                _pv_var_idx = int(st.session_state.get("wa_emp_preview_idx", 0))
+                _pv_kind, _, _ = format_employer_greeting_line(_pv_target, is_ar=is_ar)
+                _pv_kind_badge = (
+                    "🏢 شركة/مؤسسة" if _pv_kind == "company" else
+                    ("👤 مسؤول/ة" if _pv_kind == "responsible" else "💬 بدون شركة/مسؤول")
                 )
-                if not _m and _pv.strip():
-                    _pv = _pv.rstrip() + "\n\nمع خالص التحية والتقدير،\nأبو فهد\nHR"
-                _bh = "<br>".join(html.escape(_pv).split("\n"))
+                _pv = compose_employer_message(
+                    emp_message,
+                    _pv_target,
+                    vary=bool(auto_vary_emp),
+                    msg_index=_pv_var_idx,
+                    seed_key="preview",
+                    is_ar=is_ar,
+                )
+                _bh = _wa_preview_html(_pv)
                 st.markdown(
                     f"""<div style="background:#0b141a; border:1px solid rgba(255,255,255,0.12); border-radius:12px; padding:14px 16px; margin:6px 0 2px 0;">
 <div style="background:#005c4b; color:#e7ffdb; border-radius:8px; padding:10px 12px; font-size:0.92rem; line-height:1.9;">
 <div dir="rtl" style="text-align:right;">{_bh}</div></div>
-<div style="color:rgba(255,255,255,0.45); font-size:0.72rem; margin-top:6px;">{"👁️ رسالة واحدة كما ستصل في واتساب" if is_ar else "👁️ Single message as delivered in WhatsApp"}</div></div>""",
+<div style="color:rgba(255,255,255,0.55); font-size:0.74rem; margin-top:6px;">{"👁️ معاينة رسالة واحدة كما ستصل في واتساب" if is_ar else "👁️ Live WhatsApp preview"} · {_pv_kind_badge} · {("تنويع تلقائي نشط" if auto_vary_emp else "نص ثابت")} (#{_pv_var_idx + 1})</div></div>""",
                     unsafe_allow_html=True,
                 )
             except Exception:
@@ -3616,15 +3624,25 @@ def render_whatsapp_page():
                                 )
                                 st.stop()
                             mob_emp_queue = []
-                            for cl in st.session_state.get('wa_emp_targets', []):
+                            _mob_seen_hashes = set()
+                            _mob_nonce = f"mob_{int(time.time())}"
+                            for _mq_i, cl in enumerate(st.session_state.get('wa_emp_targets', [])):
                                 if cl.get('is_sent', False):
                                     continue
                                 cl_name = _resolve_target_send_name(cl, is_ar=is_ar)
                                 cl_phone = str(cl.get('phone', '') or '').strip()
                                 if not cl_phone:
                                     continue
-                                cl_msg = str(emp_message or '')
-                                cl_msg = cl_msg.replace("{Name}", cl_name).replace("{name}", cl_name).replace("{الاسم}", cl_name)
+                                cl_msg = compose_employer_message(
+                                    emp_message,
+                                    cl,
+                                    vary=bool(auto_vary_emp),
+                                    msg_index=_mq_i,
+                                    seed_key=f"{_mob_nonce}:{cl_phone}",
+                                    exclude_hashes=_mob_seen_hashes,
+                                    is_ar=is_ar,
+                                )
+                                _mob_seen_hashes.add(employer_body_hash(cl_msg))
                                 _q_item = {"name": cl_name, "phone": cl_phone, "message": cl_msg.strip()}
                                 if _mob_emp_att_payload:
                                     _q_item["attachments"] = _mob_emp_att_payload
@@ -3649,6 +3667,9 @@ def render_whatsapp_page():
                             else:
                                 st.session_state.wa_emp_running = True
                                 st.session_state.wa_emp_idx = 0
+                                st.session_state.wa_emp_campaign_nonce = f"{int(time.time())}_{random.randint(1000, 9999)}"
+                                st.session_state.wa_emp_sent_body_hashes = set()
+                                st.session_state.wa_emp_cached_msgs = {}
                                 try:
                                     _att_n = len(st.session_state.get('wa_emp_saved_attachments', []) or [])
                                     _phones_prev = [f"{t.get('name', '')} — {t.get('phone', '')}" for t in st.session_state.get('wa_emp_targets', []) if not t.get('is_sent', False)][:5]
@@ -3721,15 +3742,26 @@ def render_whatsapp_page():
                     </div>
                     """, unsafe_allow_html=True)
 
-                    # تجهيز نص الرسالة وتخصيصه للعميل — رسالة واحدة (المتن + التوقيع)
-                    personalized_msg = emp_message.replace("{Name}", c_name).replace("{name}", c_name).replace("{الاسم}", c_name)
-                    personalized_msg = personalized_msg.replace("\u202A", "").replace("\u202C", "").replace("\u2066", "").replace("\u2069", "")
-                    _has_sig = re.search(
-                        r'(?:مع خالص التحية والتقدير|مع جزيل الشكر والتقدير|مع أطيب التحيات|مع فائق الاحترام|مع فائق الاحترام والتقدير|مع الفائق الاحترام والتقدير|مع خالص التقدير والاحترام|شاكرين ومقدرين|دمتم بخير)[،,]?\nأبو فهد\nHR',
-                        personalized_msg,
-                    )
-                    if not _has_sig and personalized_msg.strip():
-                        personalized_msg = personalized_msg.rstrip() + "\n\nمع خالص التحية والتقدير،\nأبو فهد\nHR"
+                    # تجهيز نص الرسالة وتخصيصه للعميل — الترحيب حسب النوع + تنويع مضاد للحظر بنفس المعنى
+                    _camp_nonce = str(st.session_state.get("wa_emp_campaign_nonce") or "emp_run")
+                    _sent_body_hashes = st.session_state.setdefault("wa_emp_sent_body_hashes", set())
+                    _cached_msgs = st.session_state.setdefault("wa_emp_cached_msgs", {})
+                    _msg_tpl_hash = hashlib.sha256(str(emp_message or "").encode("utf-8")).hexdigest()[:10]
+                    _cache_key = f"{_camp_nonce}:{curr_idx}:{c_phone}:{_msg_tpl_hash}:{int(bool(auto_vary_emp))}"
+                    if _cache_key in _cached_msgs:
+                        personalized_msg = _cached_msgs[_cache_key]
+                    else:
+                        personalized_msg = compose_employer_message(
+                            emp_message,
+                            current_client,
+                            vary=bool(auto_vary_emp),
+                            msg_index=curr_idx,
+                            seed_key=f"{_camp_nonce}:{c_phone}",
+                            exclude_hashes=_sent_body_hashes,
+                            is_ar=is_ar,
+                        )
+                        _cached_msgs[_cache_key] = personalized_msg
+                        _sent_body_hashes.add(employer_body_hash(personalized_msg))
 
                     # إرسال الرسالة والمرفقات عبر محرك واتساب
                     spin_text = f"🚀 {'جاري إرسال الرسالة والمرفقات إلى' if is_ar else 'Sending message & attachments to'} {c_name} ({c_phone})..." if saved_attachments else f"🚀 {'جاري الإرسال إلى' if is_ar else 'Sending to'} {c_name} ({c_phone})..."

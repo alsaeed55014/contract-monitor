@@ -137,32 +137,22 @@ def strip_zero_width_chars(text: str) -> str:
         text = text.replace(ch, '')
     return text
 
+from src.services.message_variation import EMP_SIG_CLOSINGS as _MV_EMP_CLOSINGS, EMP_SIG_RE as _MV_EMP_SIG_RE
+
 # --- توقيع العملاء العربي: نص ثابت حرفياً + محاذاة لليسار في آخر الرسالة ---
-EMP_SIG_CORE = "مع خالص التحية والتقدير،\nأبو فهد\nHR"
+EMP_SIG_CORE = "وتفضلوا بقبول خالص التحية والتقدير،\n\n*أبو فهد*\nHR | الموارد البشرية"
 # LRI (U+2066) ... PDI (U+2069): عزل باتجاه LTR ثابت — يجعل واتساب يعرض
 # الكتلة يساراً. (كانت LRE/PDF لكن بعض العملاء يتجاهلها؛ العوازل أحدث وأثبت)
-EMP_SIG_LEFT = "\n\n\u2066مع خالص التحية والتقدير،\nأبو فهد\nHR\u2069"
+EMP_SIG_LEFT = "\n\nوتفضلوا بقبول خالص التحية والتقدير،\n\n\u2066*أبو فهد*\nHR | الموارد البشرية\u2069"
 
 # عائلة صيغ الخاتمة المعتمدة (أي واحدة + أبو فهد + HR تُحفظ حرفياً ولا تُنوَّع)
-_EMP_CLOSINGS = (
-    "مع خالص التحية والتقدير",
-    "مع جزيل الشكر والتقدير",
-    "مع أطيب التحيات",
-    "مع فائق الاحترام",
-    "مع فائق الاحترام والتقدير",
-    "مع الفائق الاحترام والتقدير",
-    "مع خالص التقدير والاحترام",
-    "شاكرين ومقدرين",
-    "دمتم بخير",
-)
-_EMP_SIG_RE = re.compile(
-    r'\n*((?:' + '|'.join(_EMP_CLOSINGS) + r')[،,]?\nأبو فهد\nHR)\s*$'
-)
+_EMP_CLOSINGS = _MV_EMP_CLOSINGS
+_EMP_SIG_RE = _MV_EMP_SIG_RE
 
 def split_emp_signature(message: str):
     """يفصل التوقيع العربي من نهاية الرسالة (أي صيغة معتمدة) ليعاد إرفاقه
     حرفياً بمحاذاة يسارية بعد التنويع والتنظيف (اللذين يعيدان صياغته أو يجردانه).
-    يُرجع (النص_بدون_التوقيع, كتلة_التوقيع_اليسارية أو "")."""
+    يُرجع (النص_بدون_التوقيع, كتلة_التوقيع_المعزولة أو "")."""
     if not message:
         return message, ""
     body = message
@@ -172,7 +162,14 @@ def split_emp_signature(message: str):
     if not m:
         return message, ""
     core = m.group(1)
-    return body[:m.start()].rstrip(), "\n\n\u2066" + core + "\u2069"
+    # إذا فصل سطر فارغ بين الخاتمة وكتلة التوقيع (*أبو فهد*\nHR...) نعزل كتلة التوقيع فقط
+    parts = re.split(r'\n\s*\n', core, maxsplit=1)
+    if len(parts) == 2:
+        closing_part, author_part = parts
+        sig_block = f"\n\n{closing_part.strip()}\n\n\u2066{author_part.strip()}\u2069"
+    else:
+        sig_block = "\n\n\u2066" + core + "\u2069"
+    return body[:m.start()].rstrip(), sig_block
 
 _EN_SIG_RE = re.compile(
     r'\n*((?:Best regards|Kind regards|Warm regards|Sincerely|With respect),?\nAbu Fahd\nHR Manager)\s*$'
